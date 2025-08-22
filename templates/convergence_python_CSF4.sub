@@ -1,0 +1,19 @@
+#!/bin/bash --login
+
+#SBATCH -n 2
+#SBATCH -p multicore
+#SBATCH -J VASP_conv
+
+module load anaconda3/2022.10          # Python 3.9.13
+module load vasp/5.4.4-iomkl-2020.02
+
+# Activate the environment. Note: You must use the 'source' keyword, not 'conda'.
+# CHANGE NAME TO YOUR PHONO3PY ENVIRONMENT
+source activate Phono3py
+
+# Python now has access to any packages installed in your conda env
+python Conv.py
+
+# You can deactivate the environment at the end of the batch job, although this
+# step is optional if you are not running any more commands in your jobscript.
+source deactivate

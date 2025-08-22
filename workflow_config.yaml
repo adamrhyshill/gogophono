@@ -1,0 +1,93 @@
+csf3:
+
+  hpc:
+
+    parallel_environments:
+      amd.pe: [2, 32]
+
+  software:
+    vasp_std:
+      executable_cmd: "vasp_std_par"
+      modules: ["apps/intel-19.1/vasp/5.4.4"]
+    vasp_gam:
+      executable_cmd: "vasp_gam_par"
+      modules: ["apps/intel-19.1/vasp/5.4.4"]
+    anaconda:
+      executable_cmd: "python"
+      modules: ["apps/binapps/anaconda3/2023.03"]
+
+csf4:
+
+  hpc:
+
+    parallel_environments:
+      serial: [1, 1]
+      multicore: [2, 40]
+
+  software:
+    vasp_std:
+      executable_cmd: "vasp_std_par"
+      modules: ["apps/intel-19.1/vasp/5.4.4"]
+    vasp_gam:
+      executable_cmd: "vasp_gam_par"
+      modules: ["apps/intel-19.1/vasp/5.4.4"]
+    anaconda:
+      executable_cmd: "python"
+      modules: ["apps/binapps/anaconda3/2023.03"]
+
+ARCHER:
+
+  hpc:
+
+    parallel_environments:
+      NAME_SERIAL: [1, 1]
+      NAME_MULTICORE: [2, 40]
+
+  software:
+    vasp_std:
+      executable_cmd: "vasp_std_par"
+      modules: ["PATH"]
+    vasp_gam:
+      executable_cmd: "vasp_gam_par"
+      modules: ["PATH"]
+    anaconda:
+      executable_cmd: "python"
+      modules: ["PATH"]
+
+GENERIC_SLURM:
+
+  hpc:
+
+    parallel_environments:
+      NAME_SERIAL: [1, 1]
+      NAME_MULTICORE: [2, 40]
+
+  software:
+    vasp_std:
+      executable_cmd: "vasp_std_par"
+      modules: ["PATH"]
+    vasp_gam:
+      executable_cmd: "vasp_gam_par"
+      modules: ["PATH"]
+    anaconda:
+      executable_cmd: "python"
+      modules: ["PATH"]
+
+GENERIC_SGE:
+
+  hpc:
+
+    parallel_environments:
+      NAME_SERIAL: [1, 1]
+      NAME_MULTICORE: [2, 40]
+
+  software:
+    vasp_std:
+      executable_cmd: "vasp_std_par"
+      modules: ["PATH"]
+    vasp_gam:
+      executable_cmd: "vasp_gam_par"
+      modules: ["PATH"]
+    anaconda:
+      executable_cmd: "python"
+      modules: ["PATH"]

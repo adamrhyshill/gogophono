@@ -1,0 +1,58 @@
+ SYSTEM =  Sr2CuWO6 
+
+ Startparameter for this Run: 
+#  NWRITE =      2    
+#  LPETIM =      F    
+#  ISTART =      1   
+#  ICHARG =      1  
+#  NPAR =        8  
+   NCORE =       16 
+   KPAR  =       1  
+
+ Electronic Relaxation 1  
+   PREC   = Accurate 
+   ALGO   = Normal
+   NELM   = 250      
+   NELMIN = 1  
+   EDIFF  = 1E-06   
+#  INIWAV = 1      
+   GGA    = PS    
+   ISPIN  = 2   
+   HFSCREEN = 0.2
+   LHFCALC = .FALSE.
+   PRECFOCK = Fast
+
+
+ Ionic Relaxation 
+   EDIFFG =  -0.001   
+   NSW    =      0 
+   NBLOCK =      1;   KBLOCK =     50  
+   IBRION =      2   
+   ISIF   =      3  
+#  IWAVPR =      1   
+#  ISYM   =      0  
+   LCORR  =      F  
+#  POTIM  =     
+
+ DOS realted values 
+   ISMEAR =     -5  
+   SIGMA  =     0.10  
+
+ Miscellaneous: 
+   LORBIT =     10  
+   LASPH  = .TRUE. 
+
+ DFT+U Calculations: 
+   LDAU   = .FALSE.     Activate DFT+U 
+   LDAUTYPE = 2        2-Dudarev, 1-Liechtenstein 
+   LDAUL  = -1 -1 -1    Orbital of each species, -1:none 1=p, 2=d, 3=f 
+   LDAUU  = 0.00 0.00 0.00 U for each species 
+   LDAUJ  = 0.00 0.00 0.00 J for each species 
+   LDAUPRINT = 2       verbosity of +U 
+   LMAXMIX = 4         Mixing cuttoff: 4-d,6-f 
+
+LEPSILON = .FALSE. 
+LREAL = .FALSE. 
+LCHARG = .FALSE. 
+LWAVE = .FALSE.
+
