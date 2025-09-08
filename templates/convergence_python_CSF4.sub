@@ -12,7 +12,7 @@ module load vasp/5.4.4-iomkl-2020.02
 source activate Phono3py
 
 # Python now has access to any packages installed in your conda env
-python Conv.py
+python run_conv.py
 
 # You can deactivate the environment at the end of the batch job, although this
 # step is optional if you are not running any more commands in your jobscript.

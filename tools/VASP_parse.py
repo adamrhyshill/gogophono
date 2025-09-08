@@ -1,32 +1,126 @@
-# Conv.py
+import math
+import re
+import numpy as np
+
+
+def parse_incar(filepath):
+    incar_dict = {}
+    with open(filepath, "r", encoding="utf-8") as file:
+        for raw_line in file:
+            # Strip out comments (`#` or `!`) and handle multiple segments via `;`
+            comment_split = raw_line.split("#")[0].split("!")[0].strip()
+            if not comment_split:
+                continue
+
+            segments = [seg.strip() for seg in comment_split.split(";") if seg.strip()]
+            for segment in segments:
+                if "=" in segment:
+                    key, value = segment.split("=", 1)
+                    key = key.strip().upper()
+                    value = value.strip()
+
+                    # Try to convert value to number or list
+                    if " " in value:
+                        tokens = value.split()
+                        try:
+                            value = [
+                                (
+                                    float(tok)
+                                    if "." in tok
+                                    else int(tok) if tok.isdigit() else tok
+                                )
+                                for tok in tokens
+                            ]
+                        except ValueError:
+                            pass  # Fallback to list of strings
+                    else:
+                        try:
+                            value = int(value)
+                        except ValueError:
+                            try:
+                                value = float(value)
+                            except ValueError:
+                                pass  # Keep as string
+
+                    incar_dict[key] = value
+    return incar_dict
+
+
+def error_catch(incar_data):
+    if (
+        incar_data.get("LHFCALC") in [".TRUE.", True]
+        and str(incar_data.get("ALGO")).upper() == "FAST"
+    ):
+        print(
+            "Hybrid functional calculation with FAST algorithm selected, swap to NORMAL to avoid issues"
+        )
+
+
+def read_poscar_coords(filepath):
+    with open(filepath, "r") as f:
+        lines = f.readlines()
+
+    scale = float(lines[1].strip())
+    lattice = (
+        np.array([list(map(float, line.strip().split())) for line in lines[2:5]])
+        * scale
+    )
+
+    atom_counts = list(map(int, lines[6].strip().split()))
+    coord_type = lines[7].strip().lower()
+    total_atoms = sum(atom_counts)
+    coord_lines = lines[8 : 8 + total_atoms]
+
+    coords = np.array(
+        [list(map(float, line.strip().split()[:3])) for line in coord_lines]
+    )
+    if coord_type.startswith("d"):  # Direct coordinates
+        coords = np.dot(coords, lattice)
+    return coords
+
+
+def check_all_overlaps(coords, tol=1e-3):
+    n_atoms = len(coords)
+    overlaps = []
+
+    for i in range(n_atoms):
+        for j in range(i + 1, n_atoms):
+            dist = np.linalg.norm(coords[i] - coords[j])
+            if dist < tol:
+                overlaps.append((i + 1, j + 1, dist))
+
+    if overlaps:
+        print(f"Found {len(overlaps)} overlapping atom pairs within {tol} Å:\n")
+        for i, j, d in overlaps:
+            print(f"  Atoms {i} and {j} are {d:.6f} Å apart")
+        return False
+    else:
+        print("No overlapping atoms found.")
+        return True
+
+
+def create_POSCAR(POSCAR_path):
+    print("FUNCTION TO CREATE POTCAR FOR POSCAR")
+
+
+# Check INCAR:
+def check_INCAR(INCAR_path):
+    incar_data = parse_incar(INCAR_path)
+    print(incar_data.keys())
+    print(incar_data.values())
+    error_catch(incar_data)
+
+
+# Check POSCAR
+def check_POSCAR(POSCAR_path):
+    coords = read_poscar_coords(POSCAR_path)
+    no_overlap = check_all_overlaps(coords)
+
+    if no_overlap:
+        return True
 
 
 # TODO: Read magnetisation from OSZICAR file (if present).
-
-
-InputFilesDir = None
-
-CutoffMinMax = None
-CutoffStep = None
-
-KSpacingMaxMin = (1.250, 0.100)
-
-VASPBinaries = {
-    "gam": r"mpirun -n 12 vasp_gam_par",
-    "std": r"mpirun -n 12 vasp_std_par",
-}
-
-
-import csv
-import math
-import os
-import re
-import shutil
-
-import numpy as np
-import pandas as pd
-
-
 def ReadIBZKPT(file_path=r"IBZKPT"):
     # Read k-point coordinates and weights from IBZKPT files.
 
@@ -46,7 +140,7 @@ def ReadIBZKPT(file_path=r"IBZKPT"):
         if next(input_reader).strip()[0] != "R":
             raise Exception(
                 'Error: IBZKPT file "{0}" does not appear to specify k-point coordinates in terms of the reiprocal lattice.'.format(
-                    filePath
+                    file_path
                 )
             )
 
@@ -69,16 +163,14 @@ def ReadIBZKPT(file_path=r"IBZKPT"):
     return (len(k_pts), sum(w for _, w in k_pts), k_pts)
 
 
-_ReadOUTCAR_ExternalPressureRegex = re.compile(
-    r"external\s+pressure\s*=\s*(?P<p_ext>[+-]?\d+\.\d+)"
-)
-
-_ReadOUTCAR_ElapsedTimeRegex = re.compile(
-    r"Elapsed time \(sec\)\:\s*(?P<t_elapsed>\d+\.\d+)"
-)
-
-
 def ReadOUTCAR(file_path=r"OUTCAR"):
+    _ReadOUTCAR_ExternalPressureRegex = re.compile(
+        r"external\s+pressure\s*=\s*(?P<p_ext>[+-]?\d+\.\d+)"
+    )
+
+    _ReadOUTCAR_ElapsedTimeRegex = re.compile(
+        r"Elapsed time \(sec\)\:\s*(?P<t_elapsed>\d+\.\d+)"
+    )
     p_ext, t_elapsed = None, None
     job_ok = False
 
@@ -106,13 +198,12 @@ def ReadOUTCAR(file_path=r"OUTCAR"):
         return None
 
 
-_ReadOSZICAR_E0Regex = re.compile(r"E0\s*=\s*(?P<e_0>[+-]?(\d+)?(\.\d*)?(E[+-]?\d+)?)")
-
-_ReadOSZICAR_NumStepsRegex = re.compile(r"^[A-Z]{3}:\s*(?P<step_num>\d+)")
-
-
 def ReadOSZICAR(file_path=r"OSZICAR"):
     # Read an OSZICAR file and return the total energy and number of electronic steps in each ionic step.
+    _ReadOSZICAR_E0Regex = re.compile(
+        r"E0\s*=\s*(?P<e_0>[+-]?(\d+)?(\.\d*)?(E[+-]?\d+)?)"
+    )
+    _ReadOSZICAR_NumStepsRegex = re.compile(r"^[A-Z]{3}:\s*(?P<step_num>\d+)")
 
     total_energies, scf_step_counts = [], []
 
@@ -148,12 +239,10 @@ def ReadOSZICAR(file_path=r"OSZICAR"):
     return (total_energies, scf_step_counts)
 
 
-_GetDefaultCutoffsFromPOTCAR_DefaultCutoffRegex = re.compile(
-    "ENMAX  =  (?P<enmax>\d+\.\d+); ENMIN  =  (?P<enmin>\d+\.\d+) eV"
-)
-
-
 def GetDefaultCutoffsFromPOTCAR(file_path=r"POTCAR"):
+    _GetDefaultCutoffsFromPOTCAR_DefaultCutoffRegex = re.compile(
+        "ENMAX  =  (?P<enmax>\d+\.\d+); ENMIN  =  (?P<enmin>\d+\.\d+) eV"
+    )
     max_enmin, max_enmax = 0.0, 0.0
 
     with open(file_path, "r") as input_reader:
@@ -168,14 +257,14 @@ def GetDefaultCutoffsFromPOTCAR(file_path=r"POTCAR"):
                 else:
                     raise Exception(
                         'Error: Unable to parse cutoffs line in POTCAR file "{0}".'.format(
-                            filePath
+                            file_path
                         )
                     )
 
     if not (max_enmin > 0.0 and max_enmax > 0.0):
         raise Exception(
             'Error: Unable to extract ENMIN/ENMAX values from POTCAR file "{0}".'.format(
-                filePath
+                file_path
             )
         )
 
@@ -283,180 +372,3 @@ def GenerateKPointMeshes(b_v, b_norm, k_spacing_max, k_spacing_min, eq_tol=1.0e-
         kpt_meshes[i] = (n1, n2, n3, (n1 * n2 * n3) / bz_vol)
 
     return kpt_meshes
-
-
-# Default values.
-
-_DefaultCutoffMax = 1000.0
-_DefaultCutoffStep = 50.0
-
-_DefaultKSpacingMax = 0.50
-_DefaultKSpacingMin = 0.05
-
-
-# Main.
-
-if __name__ == "__main__":
-    # Default values.
-
-    if InputFilesDir == None:
-        InputFilesDir = "./"
-
-    k_spacing_max, k_spacing_min = None, None
-
-    if KSpacingMaxMin != None:
-        k_spacing_max, k_spacing_min = max(KSpacingMaxMin), min(KSpacingMaxMin)
-    else:
-        k_spacing_max = _DefaultKSpacingMax
-        k_spacing_min = _DefaultKSpacingMin
-
-    cutoff_step = CutoffStep if CutoffStep is not None else _DefaultCutoffStep
-
-    cutoff_min, cutoff_max = None, None
-
-    if CutoffMinMax != None:
-        cutoff_min, cutoff_max = min(CutoffMinMax), max(CutoffMinMax)
-    else:
-        _, cutoff_min = GetDefaultCutoffsFromPOTCAR(
-            os.path.join(InputFilesDir, r"POTCAR")
-        )
-
-        cutoff_min = cutoff_step * math.ceil(cutoff_min / cutoff_step)
-
-        cutoff_max = _DefaultCutoffMax
-
-    # Obtain range of plane-wave cutoffs to test.
-
-    cutoffs = np.arange(cutoff_min, cutoff_max + 1.0e-5, cutoff_step)
-
-    # Obtain list of k-point meshes to test.
-
-    b_v, b_norm = GetReciprocalLatticeVectorsFromPOSCAR(
-        os.path.join(InputFilesDir, r"POSCAR")
-    )
-
-    kpt_meshes = GenerateKPointMeshes(b_v, b_norm, k_spacing_max, k_spacing_min)
-
-    # Prepare and run tests.
-
-    n1, n2, n3, rho = kpt_meshes[0]
-
-    tests = [(cutoff, (n1, n2, n3), rho) for cutoff in cutoffs]
-
-    for n1, n2, n3, rho in kpt_meshes[1:]:
-        tests.append((cutoffs[0], (n1, n2, n3), rho))
-
-    with open(r"Conv.csv", "w") as output_writer:
-        output_writer_csv = csv.writer(
-            output_writer, delimiter=",", quotechar='"', quoting=csv.QUOTE_ALL
-        )
-
-        output_writer_csv.writerow(
-            [
-                "Cutoff [eV]",
-                "nk_1",
-                "nk_2",
-                "nk_3",
-                "n_k,red",
-                "n_k",
-                r"\rho_k [A^-3]",
-                "E_0 [eV]",
-                "p_ext [kbar]",
-                "# SCF",
-                "t [s]",
-            ]
-        )
-
-    for i, (cutoff, (n1, n2, n3), rho) in enumerate(tests):
-        dir_name = r"{0:0>7.2f}eV_{1:0>2}x{2:0>2}x{3:0>2}".format(cutoff, n1, n2, n3)
-
-        if not os.path.isdir(dir_name):
-            os.mkdir(dir_name)
-
-            for input_file in r"POSCAR", r"POTCAR":
-                shutil.copy(
-                    os.path.join(InputFilesDir, input_file),
-                    os.path.join(dir_name, input_file),
-                )
-
-            with open(os.path.join(dir_name, "INCAR"), "w") as output_writer:
-                with open(os.path.join(InputFilesDir, r"INCAR"), "r") as input_reader:
-                    for line in input_reader:
-                        output_writer.write(line)
-
-                output_writer.write("! Added by ConvergenceTest.py\n")
-                output_writer.write("\n")
-
-                output_writer.write("ENCUT = {0:.3f}\n".format(cutoff))
-
-            with open(os.path.join(dir_name, "KPOINTS"), "w") as output_writer:
-                output_writer.write("Automatic {0}x{1}x{2}\n".format(n1, n2, n3))
-
-                output_writer.write("0\n")
-                output_writer.write("Gamma\n")
-
-                output_writer.write("  {0} {1} {2}\n".format(n1, n2, n3))
-
-        result = None
-
-        os.chdir(dir_name)
-
-        if os.path.isfile(r"OUTCAR"):
-            result = ReadOUTCAR(r"OUTCAR")
-
-        if result is None:
-            vasp_command = VASPBinaries["std"]
-
-            if n1 == n2 == n3 == 1:
-                vasp_command = VASPBinaries["gam"]
-
-            os.system('{0} > "../{1}.out"'.format(vasp_command, dir_name))
-
-            result = ReadOUTCAR(r"OUTCAR")
-
-        os.chdir("..")
-
-        # Hack for MKL bug on Thomas.
-
-        if result is None:
-            raise Exception("Error: Job failed.")
-
-        if result is not None:
-            n_kpt_red, n_kpt, _ = ReadIBZKPT(os.path.join(dir_name, r"IBZKPT"))
-
-            assert n_kpt == n1 * n2 * n3
-
-            p_ext, t_elapsed = result
-
-            total_energies, scf_step_counts = ReadOSZICAR(
-                os.path.join(dir_name, r"OSZICAR")
-            )
-
-            with open(r"Conv.csv", "a") as output_writer:
-                output_writer_csv = csv.writer(
-                    output_writer, delimiter=",", quotechar='"', quoting=csv.QUOTE_ALL
-                )
-
-                output_writer_csv.writerow(
-                    [
-                        cutoff,
-                        n1,
-                        n2,
-                        n3,
-                        n_kpt_red,
-                        n_kpt,
-                        rho,
-                        total_energies[-1],
-                        p_ext,
-                        scf_step_counts[-1],
-                        t_elapsed,
-                    ]
-                )
-
-            print(
-                "[{0:0>2}/{1:0>2}] {2}: Completed in {3:.2f} s".format(
-                    i + 1, len(tests), dir_name, t_elapsed
-                )
-            )
-        else:
-            print("[{0:0>2}/{1:0>2}] {2}: Failed!".format(i + 1, len(tests), dir_name))

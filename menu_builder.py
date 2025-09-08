@@ -1,5 +1,5 @@
 ## internal functions
-from tools.VASP_input_parse import check_INCAR, check_POSCAR
+from tools.VASP_parse import check_INCAR, check_POSCAR
 from tools.common_file_conversion import conversion
 from io_menu.file_validation import get_file_path, validate_file
 from convergence.conv_setup import conv_setup
