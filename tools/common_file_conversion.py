@@ -277,6 +277,10 @@ def file_write(atom_data, file_format, file_format_str, input_path):
     return out_path
 
 
+def symmetrise_poscar(poscar_path):
+    print("DO SOMETHING WITH POSCAR")
+
+
 #### MAIN PROGRAM, triggers functions
 def conversion():
     # input path
@@ -290,3 +294,5 @@ def conversion():
     print("Output file written to ", file_out)
 
     ## function to check if POSCAR needs to be symmetrized
+    if file_ext == "POSCAR":
+        symmetrise_poscar(file_out)

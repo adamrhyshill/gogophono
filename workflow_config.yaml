@@ -1,3 +1,6 @@
+script_dir: "/"
+potcar_dir: "/opt/software/RI/apps/VASP/common/pseudopotentials/potpaw_PBE.52"
+
 csf3:
 
   hpc:

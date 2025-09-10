@@ -1,6 +1,8 @@
 import math
 import re
 import numpy as np
+import shutil
+from pathlib import Path
 
 
 def parse_incar(filepath):
@@ -99,21 +101,58 @@ def check_all_overlaps(coords, tol=1e-3):
         return True
 
 
-def create_POSCAR(POSCAR_path):
+## Create POTCAR for POSCAR
+def create_potcar(poscar_path):
     print("FUNCTION TO CREATE POTCAR FOR POSCAR")
+    # find atom types in file - read line 6
+    poscar = open(poscar_path, "r")
+    pos_data = poscar.readlines()
+    ### hardcoded for line 6 in POSCAR
+    atom_line = pos_data[5].split()
+
+    sim_dir = Path(poscar_path).parent
+    # location for combined POTCAR to save
+    potcar_path = Path(sim_dir / "POTCAR")
+    # check if exists, delete if it does
+    if potcar_path.exists():
+        potcar_path.unlink()
+    # open file for combining POTCARs
+    potcar_file = open(potcar_path, "a")
+
+    # specify POTCAR directory location - READ FROM LOCATION IN YAML
+    ######
+    potcar_dir = "/"
+    #####
+
+    # copy POTCARs to folder
+    for i in range(len(atom_line)):
+        # lookup POTCAR by atom type in location
+        # will need to handle multiple results if a few POTCAR types exist for a single atom
+        atom_str = atom_line[i] + ".SOMETHING"
+        # path to main pseudopotential folder POTCAR
+        potcar_src = Path(potcar_dir / atom_str)
+        # path to simulation directory POTCAR
+        potcar_dest = Path(sim_dir / atom_str)
+        # copy file to location
+        shutil.copy(potcar_src, potcar_dest)
+        # read POTCAR for each atom
+        potcar_read = open(potcar_dest, "r")
+        pot_data = potcar_read.readlines()
+        # write POTCAR data to combined POTCAR
+        potcar_file.write(pot_data)
 
 
 # Check INCAR:
-def check_INCAR(INCAR_path):
-    incar_data = parse_incar(INCAR_path)
+def check_incar(incar_path):
+    incar_data = parse_incar(incar_path)
     print(incar_data.keys())
     print(incar_data.values())
     error_catch(incar_data)
 
 
 # Check POSCAR
-def check_POSCAR(POSCAR_path):
-    coords = read_poscar_coords(POSCAR_path)
+def check_poscar(poscar_path):
+    coords = read_poscar_coords(poscar_path)
     no_overlap = check_all_overlaps(coords)
 
     if no_overlap:
@@ -121,7 +160,7 @@ def check_POSCAR(POSCAR_path):
 
 
 # TODO: Read magnetisation from OSZICAR file (if present).
-def ReadIBZKPT(file_path=r"IBZKPT"):
+def read_ibzkpt(file_path=r"IBZKPT"):
     # Read k-point coordinates and weights from IBZKPT files.
 
     k_points = None
@@ -163,26 +202,24 @@ def ReadIBZKPT(file_path=r"IBZKPT"):
     return (len(k_pts), sum(w for _, w in k_pts), k_pts)
 
 
-def ReadOUTCAR(file_path=r"OUTCAR"):
-    _ReadOUTCAR_ExternalPressureRegex = re.compile(
+def read_outcar(file_path=r"OUTCAR"):
+    external_pressure_regex = re.compile(
         r"external\s+pressure\s*=\s*(?P<p_ext>[+-]?\d+\.\d+)"
     )
 
-    _ReadOUTCAR_ElapsedTimeRegex = re.compile(
-        r"Elapsed time \(sec\)\:\s*(?P<t_elapsed>\d+\.\d+)"
-    )
+    elapsed_time_regex = re.compile(r"Elapsed time \(sec\)\:\s*(?P<t_elapsed>\d+\.\d+)")
     p_ext, t_elapsed = None, None
     job_ok = False
 
     with open(file_path, "r") as input_reader:
         for line in input_reader:
-            match = _ReadOUTCAR_ExternalPressureRegex.search(line)
+            match = external_pressure_regex.search(line)
 
             if match:
                 p_ext = float(match.group("p_ext"))
 
             else:
-                match = _ReadOUTCAR_ElapsedTimeRegex.search(line)
+                match = elapsed_time_regex.search(line)
 
                 if match:
                     t_elapsed = float(match.group("t_elapsed"))
@@ -198,12 +235,10 @@ def ReadOUTCAR(file_path=r"OUTCAR"):
         return None
 
 
-def ReadOSZICAR(file_path=r"OSZICAR"):
+def read_oszicar(file_path=r"OSZICAR"):
     # Read an OSZICAR file and return the total energy and number of electronic steps in each ionic step.
-    _ReadOSZICAR_E0Regex = re.compile(
-        r"E0\s*=\s*(?P<e_0>[+-]?(\d+)?(\.\d*)?(E[+-]?\d+)?)"
-    )
-    _ReadOSZICAR_NumStepsRegex = re.compile(r"^[A-Z]{3}:\s*(?P<step_num>\d+)")
+    e0_regex = re.compile(r"E0\s*=\s*(?P<e_0>[+-]?(\d+)?(\.\d*)?(E[+-]?\d+)?)")
+    num_steps_regex = re.compile(r"^[A-Z]{3}:\s*(?P<step_num>\d+)")
 
     total_energies, scf_step_counts = [], []
 
@@ -211,7 +246,7 @@ def ReadOSZICAR(file_path=r"OSZICAR"):
         step_num_prev = 0
 
         for line in input_reader:
-            match = _ReadOSZICAR_NumStepsRegex.search(line)
+            match = num_steps_regex.search(line)
 
             if match:
                 step_num = int(match.group("step_num"))
@@ -224,7 +259,7 @@ def ReadOSZICAR(file_path=r"OSZICAR"):
 
                 step_num_prev = step_num
 
-            match = _ReadOSZICAR_E0Regex.search(line)
+            match = e0_regex.search(line)
 
             if match:
                 e_0 = float(match.group("e_0"))
@@ -239,8 +274,8 @@ def ReadOSZICAR(file_path=r"OSZICAR"):
     return (total_energies, scf_step_counts)
 
 
-def GetDefaultCutoffsFromPOTCAR(file_path=r"POTCAR"):
-    _GetDefaultCutoffsFromPOTCAR_DefaultCutoffRegex = re.compile(
+def get_default_cutoffs_from_potcar(file_path=r"POTCAR"):
+    default_cutoff_regex = re.compile(
         "ENMAX  =  (?P<enmax>\d+\.\d+); ENMIN  =  (?P<enmin>\d+\.\d+) eV"
     )
     max_enmin, max_enmax = 0.0, 0.0
@@ -248,7 +283,7 @@ def GetDefaultCutoffsFromPOTCAR(file_path=r"POTCAR"):
     with open(file_path, "r") as input_reader:
         for line in input_reader:
             if "ENMAX" in line:
-                match = _GetDefaultCutoffsFromPOTCAR_DefaultCutoffRegex.search(line)
+                match = default_cutoff_regex.search(line)
 
                 if match:
                     max_enmin = max(max_enmin, float(match.group("enmin")))
@@ -271,7 +306,7 @@ def GetDefaultCutoffsFromPOTCAR(file_path=r"POTCAR"):
     return (max_enmin, max_enmax)
 
 
-def GetReciprocalLatticeVectorsFromPOSCAR(file_path=r"POSCAR"):
+def get_reciprocal_lattice_vectors_from_poscar(file_path=r"POSCAR"):
     # Read lattice vectors from POSCAR file.
 
     a_v = None
@@ -315,7 +350,7 @@ def GetReciprocalLatticeVectorsFromPOSCAR(file_path=r"POSCAR"):
     return (b_v, b_norm)
 
 
-def GenerateKPointMeshes(b_v, b_norm, k_spacing_max, k_spacing_min, eq_tol=1.0e-5):
+def generate_kpoint_meshes(b_v, b_norm, k_spacing_max, k_spacing_min, eq_tol=1.0e-5):
     # Index the reciprocal lattice vectors from longest to shortest.
 
     temp = [(i, norm) for i, norm in enumerate(b_norm)]

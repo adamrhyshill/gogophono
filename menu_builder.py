@@ -1,8 +1,8 @@
 ## internal functions
-from tools.VASP_parse import check_INCAR, check_POSCAR
+from tools.vasp_parse import check_incar, check_poscar
 from tools.common_file_conversion import conversion
 from io_menu.file_validation import get_file_path, validate_file
-from convergence.conv_setup import conv_setup
+from convergence.conv_process import conv_setup
 
 
 def convergence_menu():
@@ -216,7 +216,7 @@ def tools_menu():
                 path = get_file_path("POSCAR for error checking")
                 # if file exists, try reading POSCAR
                 if validate_file(path):
-                    check_POSCAR(path)
+                    check_poscar(path)
                 else:
                     print("POSCAR does not exist.")
                 input("Press Enter to continue...")
@@ -226,7 +226,7 @@ def tools_menu():
                 path = get_file_path("INCAR for error checking")
                 # if file exists, try reading INCAR
                 if validate_file(path):
-                    check_INCAR(path)
+                    check_incar(path)
                 else:
                     print("INCAR does not exist.")
                 input("Press Enter to continue...")

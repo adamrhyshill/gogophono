@@ -3,57 +3,55 @@ import shutil
 import csv
 import math
 import numpy as np
-from pathlib import Path
-
-import tools.VASP_parse
+import tools.vasp_parse
 
 # Default values.
-InputFilesDir = None
+input_files_dir = None
 
-CutoffMinMax = None
-CutoffStep = None
+cutoff_min_max = None
+cutoff_step = None
 
-KSpacingMaxMin = (1.250, 0.100)
+kspacing_max_min = (1.250, 0.100)
 
-VASPBinaries = {
+vasp_binaries = {
     "gam": r"mpirun -n 12 vasp_gam_par",
     "std": r"mpirun -n 12 vasp_std_par",
 }
 
 # Default values.
 
-_DefaultCutoffMax = 1000.0
-_DefaultCutoffStep = 50.0
+default_cutoff_max = 1000.0
+default_cutoff_step = 50.0
 
-_DefaultKSpacingMax = 0.50
-_DefaultKSpacingMin = 0.05
+default_kspacing_max = 0.50
+default_kspacing_min = 0.05
 
 if __name__ == "__main__":
-    if InputFilesDir == None:
-        InputFilesDir = "./"
+    if input_files_dir == None:
+        input_files_dir = "./"
 
     k_spacing_max, k_spacing_min = None, None
 
-    if KSpacingMaxMin != None:
-        k_spacing_max, k_spacing_min = max(KSpacingMaxMin), min(KSpacingMaxMin)
+    if kspacing_max_min != None:
+        k_spacing_max, k_spacing_min = max(kspacing_max_min), min(kspacing_max_min)
     else:
-        k_spacing_max = _DefaultKSpacingMax
-        k_spacing_min = _DefaultKSpacingMin
+        k_spacing_max = default_kspacing_max
+        k_spacing_min = default_kspacing_min
 
-    cutoff_step = CutoffStep if CutoffStep is not None else _DefaultCutoffStep
+    cutoff_step = cutoff_step if cutoff_step is not None else default_cutoff_step
 
     cutoff_min, cutoff_max = None, None
 
-    if CutoffMinMax != None:
-        cutoff_min, cutoff_max = min(CutoffMinMax), max(CutoffMinMax)
+    if cutoff_min_max != None:
+        cutoff_min, cutoff_max = min(cutoff_min_max), max(cutoff_min_max)
     else:
-        _, cutoff_min = tools.VASP_parse.GetDefaultCutoffsFromPOTCAR(
-            os.path.join(InputFilesDir, r"POTCAR")
+        _, cutoff_min = tools.vasp_parse.get_default_cutoffs_from_potcar(
+            os.path.join(input_files_dir, r"POTCAR")
         )
 
         cutoff_min = cutoff_step * math.ceil(cutoff_min / cutoff_step)
 
-        cutoff_max = _DefaultCutoffMax
+        cutoff_max = default_cutoff_max
 
     # Obtain range of plane-wave cutoffs to test.
 
@@ -61,11 +59,11 @@ if __name__ == "__main__":
 
     # Obtain list of k-point meshes to test.
 
-    b_v, b_norm = tools.VASP_parse.GetReciprocalLatticeVectorsFromPOSCAR(
-        os.path.join(InputFilesDir, r"POSCAR")
+    b_v, b_norm = tools.vasp_parse.get_reciprocal_lattice_vectors_from_poscar(
+        os.path.join(input_files_dir, r"POSCAR")
     )
 
-    kpt_meshes = tools.VASP_parse.GenerateKPointMeshes(
+    kpt_meshes = tools.vasp_parse.generate_kpoint_meshes(
         b_v, b_norm, k_spacing_max, k_spacing_min
     )
 
@@ -107,12 +105,12 @@ if __name__ == "__main__":
 
             for input_file in r"POSCAR", r"POTCAR":
                 shutil.copy(
-                    os.path.join(InputFilesDir, input_file),
+                    os.path.join(input_files_dir, input_file),
                     os.path.join(dir_name, input_file),
                 )
 
             with open(os.path.join(dir_name, "INCAR"), "w") as output_writer:
-                with open(os.path.join(InputFilesDir, r"INCAR"), "r") as input_reader:
+                with open(os.path.join(input_files_dir, r"INCAR"), "r") as input_reader:
                     for line in input_reader:
                         output_writer.write(line)
 
@@ -134,17 +132,17 @@ if __name__ == "__main__":
         os.chdir(dir_name)
 
         if os.path.isfile(r"OUTCAR"):
-            result = tools.VASP_parse.ReadOUTCAR(r"OUTCAR")
+            result = tools.vasp_parse.read_outcar(r"OUTCAR")
 
         if result is None:
-            vasp_command = VASPBinaries["std"]
+            vasp_command = vasp_binaries["std"]
 
             if n1 == n2 == n3 == 1:
-                vasp_command = VASPBinaries["gam"]
+                vasp_command = vasp_binaries["gam"]
 
             os.system('{0} > "../{1}.out"'.format(vasp_command, dir_name))
 
-            result = tools.VASP_parse.ReadOUTCAR(r"OUTCAR")
+            result = tools.vasp_parse.read_outcar(r"OUTCAR")
 
         os.chdir("..")
 
@@ -154,7 +152,7 @@ if __name__ == "__main__":
             raise Exception("Error: Job failed.")
 
         if result is not None:
-            n_kpt_red, n_kpt, _ = tools.VASP_parse.ReadIBZKPT(
+            n_kpt_red, n_kpt, _ = tools.vasp_parse.read_ibzkpt(
                 os.path.join(dir_name, r"IBZKPT")
             )
 
@@ -162,11 +160,11 @@ if __name__ == "__main__":
 
             p_ext, t_elapsed = result
 
-            total_energies, scf_step_counts = tools.VASP_parse.ReadOSZICAR(
+            total_energies, scf_step_counts = tools.vasp_parse.read_oszicar(
                 os.path.join(dir_name, r"OSZICAR")
             )
 
-            with open(r"Conv.csv", "a") as output_writer:
+            with open(r"convergence_tests.csv", "a") as output_writer:
                 output_writer_csv = csv.writer(
                     output_writer, delimiter=",", quotechar='"', quoting=csv.QUOTE_ALL
                 )
