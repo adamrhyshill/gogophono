@@ -47,12 +47,14 @@ def find_convergence_path():
     return "path"
 
 
-def process_conv(poscar_path):
+def process_conv(poscar_path, conv_csv_path):
     ## Count number of atoms in POSCAR
     num_atoms = len(read_poscar_coords(poscar_path))
 
-    conv_path = find_convergence_path()
+    # conv_path = find_convergence_path()
+    conv_path = conv_csv_path
     conv_df = pd.read_csv(conv_path)
+    
     conv_df_kpoints = conv_df.loc[conv_df["Cutoff [eV]"] == 400]
     conv_df_kpoint_const = conv_df_kpoints["p_ext [kbar]"].iloc[-1]
     conv_df_kpoint_vol = conv_df_kpoints["p_ext [kbar]"]

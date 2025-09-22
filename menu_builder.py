@@ -2,7 +2,7 @@
 from tools.vasp_parse import check_incar, check_poscar
 from tools.common_file_conversion import conversion
 from io_menu.file_validation import get_file_path, validate_file
-from convergence.conv_process import conv_setup
+from convergence.conv_process import conv_setup, process_conv
 
 
 def convergence_menu():
@@ -16,9 +16,9 @@ def convergence_menu():
         match choice:
             case "1":
                 print("Set up convergence calculation: ")
-                path = get_file_path("POSCAR for convergence calc")
-                if validate_file(path):
-                    conv_setup(path)
+                poscar_path = get_file_path("POSCAR for convergence calc")
+                if validate_file(poscar_path):
+                    conv_setup(poscar_path)
                 else:
                     print("POSCAR does not exist.")
                 input("Press Enter to continue...")
@@ -26,8 +26,15 @@ def convergence_menu():
                 # Convergence sub menu - pass files and parameters for queue
                 # load template jobscript?
             case "2":
-                print("Path for converged calculation: ")
-                # Call convergence check routine on existing folder
+                poscar_path = get_file_path("POSCAR for convergence calc")
+                if validate_file(poscar_path):
+                    conv_csv_path = get_file_path("csv containing convergence data")
+                    if validate_file(conv_csv_path):
+                        process_conv(poscar_path, conv_csv_path)
+                    else:
+                        print("csv path does not exist.")
+                else:
+                    print("POSCAR does not exist.")
             case "0":
                 break
             case _:
