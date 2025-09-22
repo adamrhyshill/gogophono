@@ -3,7 +3,7 @@ import shutil
 import csv
 import math
 import numpy as np
-import tools.vasp_parse
+import tools.vas_parse
 
 # Default values.
 input_files_dir = None
@@ -45,7 +45,7 @@ if __name__ == "__main__":
     if cutoff_min_max != None:
         cutoff_min, cutoff_max = min(cutoff_min_max), max(cutoff_min_max)
     else:
-        _, cutoff_min = tools.vasp_parse.get_default_cutoffs_from_potcar(
+        _, cutoff_min = tools.vas_parse.get_default_cutoffs_from_potcar(
             os.path.join(input_files_dir, r"POTCAR")
         )
 
@@ -59,11 +59,11 @@ if __name__ == "__main__":
 
     # Obtain list of k-point meshes to test.
 
-    b_v, b_norm = tools.vasp_parse.get_reciprocal_lattice_vectors_from_poscar(
+    b_v, b_norm = tools.vas_parse.get_reciprocal_lattice_vectors_from_poscar(
         os.path.join(input_files_dir, r"POSCAR")
     )
 
-    kpt_meshes = tools.vasp_parse.generate_kpoint_meshes(
+    kpt_meshes = tools.vas_parse.generate_kpoint_meshes(
         b_v, b_norm, k_spacing_max, k_spacing_min
     )
 
@@ -132,7 +132,7 @@ if __name__ == "__main__":
         os.chdir(dir_name)
 
         if os.path.isfile(r"OUTCAR"):
-            result = tools.vasp_parse.read_outcar(r"OUTCAR")
+            result = tools.vas_parse.read_outcar(r"OUTCAR")
 
         if result is None:
             vasp_command = vasp_binaries["std"]
@@ -142,7 +142,7 @@ if __name__ == "__main__":
 
             os.system('{0} > "../{1}.out"'.format(vasp_command, dir_name))
 
-            result = tools.vasp_parse.read_outcar(r"OUTCAR")
+            result = tools.vas_parse.read_outcar(r"OUTCAR")
 
         os.chdir("..")
 
@@ -152,7 +152,7 @@ if __name__ == "__main__":
             raise Exception("Error: Job failed.")
 
         if result is not None:
-            n_kpt_red, n_kpt, _ = tools.vasp_parse.read_ibzkpt(
+            n_kpt_red, n_kpt, _ = tools.vas_parse.read_ibzkpt(
                 os.path.join(dir_name, r"IBZKPT")
             )
 
@@ -160,7 +160,7 @@ if __name__ == "__main__":
 
             p_ext, t_elapsed = result
 
-            total_energies, scf_step_counts = tools.vasp_parse.read_oszicar(
+            total_energies, scf_step_counts = tools.vas_parse.read_oszicar(
                 os.path.join(dir_name, r"OSZICAR")
             )
 

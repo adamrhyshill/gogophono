@@ -3,7 +3,7 @@ import shutil
 
 from pathlib import Path
 from io_menu.file_validation import validate_file
-from tools.vasp_parse import check_poscar, create_potcar, read_poscar_coords
+from tools.vas_parse import check_poscar, create_potcar, read_poscar_coords
 
 import numpy as np
 import pandas as pd
