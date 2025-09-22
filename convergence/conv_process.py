@@ -52,13 +52,15 @@ def process_conv(poscar_path, conv_csv_path):
     num_atoms = len(read_poscar_coords(poscar_path))
 
     # conv_path = find_convergence_path()
-    conv_path = conv_csv_path
+    conv_path = Path(conv_csv_path)
     conv_df = pd.read_csv(conv_path)
     
-    conv_df_kpoints = conv_df.loc[conv_df["Cutoff [eV]"] == 400]
+    min_cut = max_cut = conv_df["Cutoff [eV]"].min()
+    conv_df_kpoints = conv_df.loc[conv_df["Cutoff [eV]"] == min_cut]
     conv_df_kpoint_const = conv_df_kpoints["p_ext [kbar]"].iloc[-1]
     conv_df_kpoint_vol = conv_df_kpoints["p_ext [kbar]"]
     conv_df_kpoints = conv_df_kpoint_vol - conv_df_kpoint_const
+    conv_df_kpoints.rename(columns={"p_ext [kbar]": "relative_p_ext [kbar]"})
     ## some code for deciding threshold
     ## then select k points and make KPOINTS file
 
@@ -79,9 +81,13 @@ def process_conv(poscar_path, conv_csv_path):
         (conv_df_cutoff["E_0 [eV]"] - cutoff_value) * 1000
     ) / num_atoms
 
+    conv_df_subtracted.rename(columns={"E_0 [eV]": "relative E_0 [eV / atom]"})
+
     ## code to find below threshold
     ## make INCAR
 
-    print(conv_df_kpoints)
-    print(conv_df_cutoff)
-    print(conv_df_subtracted)
+    combine_df = pd.merge(conv_df, conv_df_kpoints, left_index=True, right_index=True)
+    full_df = pd.merge(combine_df, conv_df_subtracted, left_index=True, right_index=True)
+    full_df_path = Path(conv_csv_path).with_name("full_conv.csv")
+    full_df.to_csv(full_df_path)
+    print(full_df)
