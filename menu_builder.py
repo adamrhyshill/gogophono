@@ -26,11 +26,17 @@ def convergence_menu():
                 # Convergence sub menu - pass files and parameters for queue
                 # load template jobscript?
             case "2":
+                
+                # defaults for now
+                threshold_k = 0.1
+                threshold_cut = 0.05
+                safe_mode = True
+
                 poscar_path = get_file_path("POSCAR for convergence calc")
                 if validate_file(poscar_path):
                     conv_csv_path = get_file_path("csv containing convergence data")
                     if validate_file(conv_csv_path):
-                        process_conv(poscar_path, conv_csv_path)
+                        process_conv(poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mode)
                     else:
                         print("csv path does not exist.")
                 else:

@@ -3,6 +3,7 @@ import re
 import numpy as np
 import shutil
 from pathlib import Path
+from io_menu.file_validation import validate_file
 
 
 def parse_incar(filepath):
@@ -407,3 +408,21 @@ def generate_kpoint_meshes(b_v, b_norm, k_spacing_max, k_spacing_min, eq_tol=1.0
         kpt_meshes[i] = (n1, n2, n3, (n1 * n2 * n3) / bz_vol)
 
     return kpt_meshes
+
+def write_k_points(conv_path, k_points):
+    # make file called KPOINTS_CONV
+    k_path = conv_path.with_name("KPOINTS_CONV")
+
+    # check if file exists and delete if so
+    if validate_file(k_path):
+        k_path.unlink()
+    
+    # open file for writing
+    k_file = open(k_path,"a")
+
+    k_file.write("Automatic Mesh\n")
+    k_file.write("0\n")
+    k_file.write("Monkhorst-Pack\n")
+    k_file.write(f"{k_points[0]}  {k_points[1]}  {k_points[2]} \n")
+    k_file.write("0  0  0 \n")
+
