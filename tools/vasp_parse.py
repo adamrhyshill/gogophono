@@ -426,3 +426,24 @@ def write_k_points(conv_path, k_points):
     k_file.write(f"{k_points[0]}  {k_points[1]}  {k_points[2]} \n")
     k_file.write("0  0  0 \n")
 
+def write_incar(conv_path, cutoff):
+    ## EITHER USE TEMPLATE OR SEARCH FOR EXISTING COPIED IN CONVERGE SETUP FOLDER
+    ## NEED TO FIX PATHS FIRST
+    # template directory for scripts to copy
+    template_dir = Path("./templates").absolute()
+    # copy initial INCAR
+    template_incar_path = Path(template_dir / "INCAR")
+    incar_data = parse_incar(template_incar_path)
+    incar_data["ENCUT"] = cutoff
+
+    # make file called INCAR_CONV
+    incar_path = conv_path.with_name("INCAR_CONV")
+
+    # check if file exists and delete if so
+    if validate_file(incar_path):
+        incar_path.unlink()
+    
+    # write INCAR with converged encut value
+    with open(incar_path, 'w') as file:
+        for key, value in incar_data.items():
+            file.write(f'{key}={value}\n')

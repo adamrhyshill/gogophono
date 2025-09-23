@@ -102,56 +102,64 @@ def find_cutoff_convergence(conv_df, threshold_cut, safe_mode):
 
 
 def process_conv(poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mode):
-    ## Count number of atoms in POSCAR
-    num_atoms = len(vp.read_poscar_coords(poscar_path))
+    # read POSCAR coordinates
+    poscar_coords = vp.read_poscar_coords(poscar_path)
+    # only proceed if no overlaps
+    if vp.check_all_overlaps:
+        ## Count number of atoms in POSCAR
+        num_atoms = len(poscar_coords)
 
-    # Path to convergence output csv
-    conv_path = Path(conv_csv_path)
-    conv_df = pd.read_csv(conv_path)
+        # Path to convergence output csv
+        conv_path = Path(conv_csv_path)
+        conv_df = pd.read_csv(conv_path)
+
+        # find minimum eV cutoff for k-point convergence
+        min_cut = max_cut = conv_df["Cutoff [eV]"].min()
+        conv_df_kpoints = conv_df.loc[conv_df["Cutoff [eV]"] == min_cut]
+        conv_df_kpoint_const = conv_df_kpoints["p_ext [kbar]"].iloc[-1]
+        conv_df_kpoint_vol = conv_df_kpoints["p_ext [kbar]"]
+        conv_df_kpoints = conv_df_kpoint_vol - conv_df_kpoint_const
     
-    # find minimum eV cutoff for k-point convergence
-    min_cut = max_cut = conv_df["Cutoff [eV]"].min()
-    conv_df_kpoints = conv_df.loc[conv_df["Cutoff [eV]"] == min_cut]
-    conv_df_kpoint_const = conv_df_kpoints["p_ext [kbar]"].iloc[-1]
-    conv_df_kpoint_vol = conv_df_kpoints["p_ext [kbar]"]
-    conv_df_kpoints = conv_df_kpoint_vol - conv_df_kpoint_const
- 
-    # find max cutoff for cutoff convergence and min k_points
-    max_cut = conv_df["Cutoff [eV]"].max()
-    min_kx = conv_df["nk_1"].min()
-    min_ky = conv_df["nk_2"].min()
-    min_kz = conv_df["nk_3"].min()
+        # find max cutoff for cutoff convergence and min k_points
+        max_cut = conv_df["Cutoff [eV]"].max()
+        min_kx = conv_df["nk_1"].min()
+        min_ky = conv_df["nk_2"].min()
+        min_kz = conv_df["nk_3"].min()
 
-    conv_df_cutoff = conv_df[
-        (conv_df["nk_1"] == min_kx)
-        & (conv_df["nk_2"] == min_ky)
-        & (conv_df["nk_3"] == min_kz)
-    ]
+        conv_df_cutoff = conv_df[
+            (conv_df["nk_1"] == min_kx)
+            & (conv_df["nk_2"] == min_ky)
+            & (conv_df["nk_3"] == min_kz)
+        ]
 
-    # subtract max cutoff value as reference for convergence
-    conv_df_cutoff_const = conv_df.loc[conv_df["Cutoff [eV]"] == max_cut]
-    cutoff_value = conv_df_cutoff_const["E_0 [eV]"].values
-    conv_df_subtracted = (
-        (conv_df_cutoff["E_0 [eV]"] - cutoff_value) * 1000
-    ) / num_atoms
+        # subtract max cutoff value as reference for convergence
+        conv_df_cutoff_const = conv_df.loc[conv_df["Cutoff [eV]"] == max_cut]
+        cutoff_value = conv_df_cutoff_const["E_0 [eV]"].values
+        conv_df_subtracted = (
+            (conv_df_cutoff["E_0 [eV]"] - cutoff_value) * 1000
+        ) / num_atoms
 
-    # values relative to max k
-    conv_df['relative_p_ext [kbar]'] = conv_df_kpoints
-    # values relative to max cut
-    conv_df['relative E_0 [eV / atom]'] = conv_df_subtracted
+        # values relative to max k
+        conv_df['relative_p_ext [kbar]'] = conv_df_kpoints
+        # values relative to max cut
+        conv_df['relative E_0 [eV / atom]'] = conv_df_subtracted
 
-    # save as new dataframe
-    full_df_path = Path(conv_path).with_name("full_conv.csv")
-    conv_df.to_csv(full_df_path)
-    print(conv_df)
+        # save as new dataframe
+        full_df_path = Path(conv_path).with_name("full_conv.csv")
+        conv_df.to_csv(full_df_path)
+        print(conv_df)
 
-    # Use filtered dataframes to find values for convergence
-    print("\nDetermining k-points from convergence test \n")
-    k_point_select = find_k_point_convergence(conv_df, threshold_k, safe_mode)
-    print("\nDetermining planewave cutoff from convergence test \n")
-    cutoff_select = find_cutoff_convergence(conv_df, threshold_cut, safe_mode)
+        # Use filtered dataframes to find values for convergence
+        print("\nDetermining k-points from convergence test \n")
+        k_point_select = find_k_point_convergence(conv_df, threshold_k, safe_mode)
+        print("\nDetermining planewave cutoff from convergence test \n")
+        cutoff_select = find_cutoff_convergence(conv_df, threshold_cut, safe_mode)
 
-    # function to write new KPOINTS file:
-    vp.write_k_points(conv_path, k_point_select)
-    # function to make INCAR...
+        # function to write new KPOINTS file:
+        vp.write_k_points(conv_path, k_point_select)
+        # function to make INCAR...
+        vp.write_incar(conv_path, cutoff_select)
+    else:
+        print("ERROR: Overlaps found in POSCAR, convergence thresholds will be incorrect.")
+        print("Please check your POSCAR file is valid.")
 
