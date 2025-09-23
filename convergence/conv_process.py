@@ -55,7 +55,7 @@ def find_k_point_convergence(conv_df, threshold_k, safe_mode):
             if conv_df.loc[i, 'relative_p_ext [kbar]'] < threshold_k and (conv_df.loc[i+1:, 'relative_p_ext [kbar]'] < threshold_k).all():
                 first_valid_k_points = conv_df.loc[[i]]
                 print(first_valid_k_points)
-                k_points = first_valid_k_points[['nk_1', 'nk_2', 'nk_3']].values.tolist()
+                k_points = first_valid_k_points[['nk_1', 'nk_2', 'nk_3']].iloc[0].tolist()
                 break
         else:
             print("No value meets the condition. Check convergence achieved for reference, or run without safe_mode (risky).")
@@ -63,7 +63,7 @@ def find_k_point_convergence(conv_df, threshold_k, safe_mode):
         # Find the first row where column 'relative_p_ext [kbar]' is less than the threshold
         first_valid_k_points = conv_df[conv_df['relative_p_ext [kbar]'] < threshold_k].head(1)
         print(first_valid_k_points)
-        k_points = first_valid_k_points[['nk_1', 'nk_2', 'nk_3']].values.tolist()
+        k_points = first_valid_k_points[['nk_1', 'nk_2', 'nk_3']].iloc[0].tolist()
     
     print(k_points)
     return k_points
