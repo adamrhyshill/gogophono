@@ -2,13 +2,15 @@ import os
 import shutil
 
 from pathlib import Path
-from io_menu.file_validation import validate_file
-from tools.vasp_parse import check_poscar, create_potcar
+from phonopy_workflow.io_menu.file_validation import validate_file
+from phonopy_workflow.tools.vasp_parse import check_poscar, create_potcar
+
+from importlib_resources import files
 
 
 def opt_setup(conv_folder_path):
     # template directory for scripts to copy
-    template_dir = Path("./templates").absolute()
+    template_dir = files("phonopy_workflow") / "templates"
 
     parent_folder = Path(conv_folder_path).parent
     # make opt folder

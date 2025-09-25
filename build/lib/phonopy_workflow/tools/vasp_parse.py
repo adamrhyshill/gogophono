@@ -5,6 +5,8 @@ import shutil
 from pathlib import Path
 from io_menu.file_validation import validate_file
 
+from importlib_resources import files
+
 
 def parse_incar(filepath):
     incar_dict = {}
@@ -430,7 +432,7 @@ def write_incar(conv_path, cutoff):
     ## EITHER USE TEMPLATE OR SEARCH FOR EXISTING COPIED IN CONVERGE SETUP FOLDER
     ## NEED TO FIX PATHS FIRST
     # template directory for scripts to copy
-    template_dir = Path("./templates").absolute()
+    template_dir = files("phonopy_workflow") / "templates"
     # copy initial INCAR
     template_incar_path = Path(template_dir / "INCAR")
     incar_data = parse_incar(template_incar_path)

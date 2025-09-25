@@ -19,6 +19,12 @@ phonopy_workflow/optimisation/__init__.py
 phonopy_workflow/optimisation/opt_process.py
 phonopy_workflow/phonopy_calcs/CalcPOP.py
 phonopy_workflow/phonopy_calcs/__init__.py
+phonopy_workflow/templates/INCAR
+phonopy_workflow/templates/SGE_template_script.sub
+phonopy_workflow/templates/SLURM_template_script.sub
+phonopy_workflow/templates/convergence_python_CSF3.sub
+phonopy_workflow/templates/convergence_python_CSF4.sub
+phonopy_workflow/templates/convergence_python_SGE.sub
 phonopy_workflow/tools/__init__.py
 phonopy_workflow/tools/common_file_conversion.py
 phonopy_workflow/tools/vasp_parse.py

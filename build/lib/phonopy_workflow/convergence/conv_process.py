@@ -2,14 +2,16 @@ import os
 import shutil
 
 from pathlib import Path
-from io_menu.file_validation import validate_file
-import tools.vasp_parse as vp
+from phonopy_workflow.io_menu.file_validation import validate_file
+import phonopy_workflow.tools.vasp_parse as vp
 import pandas as pd
+
+from importlib_resources import files
 
 
 def conv_setup(poscar_path):
     # template directory for scripts to copy
-    template_dir = Path("./templates").absolute()
+    template_dir = files("phonopy_workflow") / "templates"
 
     parent_folder = Path(poscar_path).parent
     # make convergence folder

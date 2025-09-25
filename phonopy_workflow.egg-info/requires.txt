@@ -3,3 +3,4 @@ numpy<2.0.0,>=1.21.0
 pandas>=1.3.0
 matplotlib
 prompt_toolkit
+importlib_resources

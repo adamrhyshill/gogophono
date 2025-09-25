@@ -1,8 +1,8 @@
 ## internal functions
-from tools.vasp_parse import check_incar, check_poscar
-from tools.common_file_conversion import conversion
-from io_menu.file_validation import get_file_path, validate_file
-from convergence.conv_process import conv_setup, process_conv
+from phonopy_workflow.tools.vasp_parse import check_incar, check_poscar
+from phonopy_workflow.tools.common_file_conversion import conversion
+from phonopy_workflow.io_menu.file_validation import get_file_path, validate_file
+from phonopy_workflow.convergence.conv_process import conv_setup, process_conv
 
 
 def convergence_menu():

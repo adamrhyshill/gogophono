@@ -4,6 +4,10 @@ setup(
     name='phonopy_workflow',
     version='0.1.0',
     packages=find_packages(),
+    include_package_data=True,
+    package_data={
+        "phonopy_workflow": ["templates/*"]
+    },
     entry_points={
         'console_scripts': [
             'phonon=phonopy_workflow.main:main'
@@ -15,6 +19,7 @@ setup(
         'pandas>=1.3.0',
         'matplotlib',
         'prompt_toolkit',
+        'importlib_resources',
     ],
     author='Adam Hill',
     description='Workflow tool for setting up phonon calculations with CLI',

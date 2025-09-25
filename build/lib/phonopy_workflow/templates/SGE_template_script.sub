@@ -1,0 +1,12 @@
+#!/bin/bash --login
+#$ -cwd
+#$ -pe partition_name num_tasks
+#$ -N job_name
+
+MODULES_SECTION
+
+ACTIVATE_ENV_SECTION
+
+COMMAND SECTION
+
+DEACTIVATE_ENV_SECTION
