@@ -9,7 +9,7 @@ module load vasp/5.4.4-iomkl-2020.02
 
 # Activate the environment. Note: You must use the 'source' keyword, not 'conda'.
 # CHANGE NAME TO YOUR PHONO3PY ENVIRONMENT
-source activate Phono3py
+source activate phono_workflow_env
 
 # Python now has access to any packages installed in your conda env
 python run_conv.py

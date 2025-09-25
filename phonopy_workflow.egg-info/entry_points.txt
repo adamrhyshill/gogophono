@@ -1,0 +1,2 @@
+[console_scripts]
+phonon = phonopy_workflow.main:main

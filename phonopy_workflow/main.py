@@ -6,11 +6,13 @@ from convergence.conv_process import conv_setup, process_conv
 
 
 def convergence_menu():
+    safe_mode = True
     while True:
         print("\n--- Convergence Menu ---")
         print("1. Set up convergence calculation")
         print("2. Check convergence reached")
-        print("0. Return to main menu")
+        print(f"3. Activate / deactivate safe mode (currently {safe_mode})")
+        print("0. Return to main menu \n")
         choice = input("\nChoose a convergence option: ")
 
         match choice:
@@ -30,7 +32,6 @@ def convergence_menu():
                 # defaults for now
                 threshold_k = 0.1
                 threshold_cut = 0.05
-                safe_mode = True
 
                 poscar_path = get_file_path("POSCAR for convergence calc")
                 if validate_file(poscar_path):
@@ -41,6 +42,13 @@ def convergence_menu():
                         print("csv path does not exist.")
                 else:
                     print("POSCAR does not exist.")
+            case "3":
+                if safe_mode:
+                    safe_mode = False
+                    print("Safe mode disabled. First converged value will be used.")
+                else:
+                    safe_mode = True
+                    print("Safe mode enabled. All subsequent values must be converged for parameters to be chosen.")
             case "0":
                 break
             case _:
@@ -311,4 +319,5 @@ def main_menu():
 
 
 # Run the full menu system
-main_menu()
+def main():
+    main_menu()

@@ -1,5 +1,5 @@
-Metadata-Version: 2.4
-Name: phonopy_workflow
+Metadata-Version: 2.1
+Name: phonopy-workflow
 Version: 0.1.0
 Summary: Workflow tool for setting up phonon calculations with CLI
 Home-page: https://github.com/yourusername/my_package
@@ -8,18 +8,5 @@ Classifier: Programming Language :: Python :: 3
 Classifier: Operating System :: OS Independent
 Requires-Python: >=3.10
 Description-Content-Type: text/markdown
-Requires-Dist: ase
-Requires-Dist: numpy<2.0.0,>=1.21.0
-Requires-Dist: pandas>=1.3.0
-Requires-Dist: matplotlib
-Requires-Dist: prompt_toolkit
-Dynamic: author
-Dynamic: classifier
-Dynamic: description
-Dynamic: description-content-type
-Dynamic: home-page
-Dynamic: requires-dist
-Dynamic: requires-python
-Dynamic: summary
 
 Run menu_builder.py to start the main program
