@@ -1,7 +1,7 @@
 import os
 from ase import io
 
-from io_menu.file_validation import get_file_path
+from phonopy_workflow.io_menu.file_validation import get_file_path
 
 ## script to convert between common filetypes using ASE
 ## intended to copy code into ichor for new options
