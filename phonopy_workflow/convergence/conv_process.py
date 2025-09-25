@@ -11,7 +11,9 @@ from importlib_resources import files
 
 def conv_setup(poscar_path):
     # template directory for scripts to copy
-    template_dir = files("phonopy_workflow") / "templates"
+    template_dir = files("phonopy_workflow") / "templates" 
+    job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
+    python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
 
     parent_folder = Path(poscar_path).parent
     # make convergence folder
@@ -26,11 +28,11 @@ def conv_setup(poscar_path):
     incar_path = Path(template_dir / "INCAR")
     shutil.copy(incar_path, conv_folder_path)
     # copy job file
-    conv_job_path = Path(template_dir / "convergence_python_CSF4.sub")
+    conv_job_path = Path(job_template_dir / "convergence_python_CSF4.sub")
     shutil.copy(conv_job_path, conv_folder_path)
     # copy python script
-    ### OTHER OPTION IS JUST PASS PATHS TO RUN PY FILE
-    shutil.copy("./convergence/run_conv.py", conv_folder_path)
+    conv_python_path = Path(python_template_dir / "run_conv.py")
+    shutil.copy(conv_python_path, conv_folder_path)
 
     # check if folder contains POSCAR, POTCAR
     if vp.check_poscar(new_poscar_path):
