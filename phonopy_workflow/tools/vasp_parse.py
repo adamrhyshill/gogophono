@@ -153,7 +153,7 @@ def create_potcar(poscar_path):
         pot_data = potcar_read.readlines()
         potcar_read.close()
         # write POTCAR data to combined POTCAR
-        potcar_file.write(pot_data)
+        potcar_file.writelines(pot_data)
     potcar_file.close()
 
 # Check INCAR:
