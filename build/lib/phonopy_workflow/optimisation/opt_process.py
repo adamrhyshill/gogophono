@@ -10,7 +10,8 @@ from importlib_resources import files
 
 def opt_setup(conv_folder_path):
     # template directory for scripts to copy
-    template_dir = files("phonopy_workflow") / "templates"
+    job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
+    python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
 
     parent_folder = Path(conv_folder_path).parent
     # make opt folder
@@ -31,11 +32,12 @@ def opt_setup(conv_folder_path):
     shutil.copy(kpoints_path, opt_folder_path)
 
     # copy opt job file (OR MAKE ONE - LESS TEMPLATES)
-    opt_job_path = Path(template_dir / "opt_python_CSF4.sub")
+    opt_job_path = Path(job_template_dir / "opt_python_CSF4.sub")
     shutil.copy(opt_job_path, opt_folder_path)
 
     # copy python script
-    shutil.copy("./convergence/run_opt.py", opt_folder_path)
+    python_template_path = Path(python_template_dir / "run_opt.py")
+    shutil.copy(python_template_path, opt_folder_path)
 
     # check if folder contains POSCAR, POTCAR
     if check_poscar(new_poscar_path):
