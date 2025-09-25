@@ -140,6 +140,9 @@ def create_potcar(poscar_path):
         try:
             # copy file to location
             shutil.copy(potcar_src, potcar_dest)
+        except PermissionError:
+            # remove files in case of overwrite
+            potcar_dest.unlink(missing_ok=True)
         except FileNotFoundError:
             # rename to _sv
             atom_str = atom_line[i] + "_sv"
@@ -152,6 +155,8 @@ def create_potcar(poscar_path):
         potcar_read = open(potcar_dest, "r")
         pot_data = potcar_read.readlines()
         potcar_read.close()
+        # remove files
+        potcar_dest.unlink(missing_ok=True)
         # write POTCAR data to combined POTCAR
         potcar_file.writelines(pot_data)
     potcar_file.close()
