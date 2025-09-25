@@ -1,6 +1,6 @@
 #!/bin/bash --login
 
-#SBATCH -n 2
+#SBATCH -n 12
 #SBATCH -t 1-0
 #SBATCH -p multicore
 #SBATCH -J VASP_conv

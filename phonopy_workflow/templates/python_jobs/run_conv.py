@@ -14,8 +14,8 @@ cutoff_step = None
 kspacing_max_min = (1.250, 0.100)
 
 vasp_binaries = {
-    "gam": r"mpirun -n 12 vasp_gam_par",
-    "std": r"mpirun -n 12 vasp_std_par",
+    "gam": r"mpirun -n 12 vasp_gam",
+    "std": r"mpirun -n 12 vasp_std",
 }
 
 # Default values.
@@ -76,7 +76,7 @@ if __name__ == "__main__":
     for n1, n2, n3, rho in kpt_meshes[1:]:
         tests.append((cutoffs[0], (n1, n2, n3), rho))
 
-    with open(r"Conv.csv", "w") as output_writer:
+    with open(r"convergence_test.csv", "w") as output_writer:
         output_writer_csv = csv.writer(
             output_writer, delimiter=",", quotechar='"', quoting=csv.QUOTE_ALL
         )
@@ -114,7 +114,7 @@ if __name__ == "__main__":
                     for line in input_reader:
                         output_writer.write(line)
 
-                output_writer.write("! Added by ConvergenceTest.py\n")
+                output_writer.write("! Added by run_conv.py\n")
                 output_writer.write("\n")
 
                 output_writer.write("ENCUT = {0:.3f}\n".format(cutoff))

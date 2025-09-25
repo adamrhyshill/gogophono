@@ -1,6 +1,6 @@
 #!/bin/bash --login
 #$ -cwd             # Job will run from the current directory
-#$ -pe amd.pe 2
+#$ -pe amd.pe 12
 #$ -N VASP_conv 
 
 # Load the version you require
