@@ -3,7 +3,7 @@ import re
 import numpy as np
 import shutil
 from pathlib import Path
-from io_menu.file_validation import validate_file
+from phonopy_workflow.io_menu.file_validation import validate_file
 
 from importlib_resources import files
 
