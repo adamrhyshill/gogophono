@@ -164,7 +164,7 @@ if __name__ == "__main__":
                 os.path.join(dir_name, r"OSZICAR")
             )
 
-            with open(r"convergence_tests.csv", "a") as output_writer:
+            with open(r"convergence_test.csv", "a") as output_writer:
                 output_writer_csv = csv.writer(
                     output_writer, delimiter=",", quotechar='"', quoting=csv.QUOTE_ALL
                 )
