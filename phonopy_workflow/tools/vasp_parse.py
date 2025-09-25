@@ -124,16 +124,16 @@ def create_potcar(poscar_path):
 
     # specify POTCAR directory location - READ FROM LOCATION IN YAML
     ######
-    potcar_dir = "/"
+    potcar_dir = Path("/opt/software/RI/apps/VASP/5.4.4-iomkl-2020.02/pseudopotentials/potpaw_PBE.54/")
     #####
 
     # copy POTCARs to folder
     for i in range(len(atom_line)):
         # lookup POTCAR by atom type in location
         # will need to handle multiple results if a few POTCAR types exist for a single atom
-        atom_str = atom_line[i] + ".SOMETHING"
+        atom_str = atom_line[i]
         # path to main pseudopotential folder POTCAR
-        potcar_src = Path(potcar_dir / atom_str)
+        potcar_src = Path(potcar_dir / atom_str / "POTCAR")
         # path to simulation directory POTCAR
         potcar_dest = Path(sim_dir / atom_str)
         # copy file to location
@@ -141,9 +141,10 @@ def create_potcar(poscar_path):
         # read POTCAR for each atom
         potcar_read = open(potcar_dest, "r")
         pot_data = potcar_read.readlines()
+        potcar_read.close()
         # write POTCAR data to combined POTCAR
         potcar_file.write(pot_data)
-
+    potcar_file.close()
 
 # Check INCAR:
 def check_incar(incar_path):
