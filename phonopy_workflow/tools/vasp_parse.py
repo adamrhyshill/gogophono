@@ -130,14 +130,24 @@ def create_potcar(poscar_path):
     # copy POTCARs to folder
     for i in range(len(atom_line)):
         # lookup POTCAR by atom type in location
-        # will need to handle multiple results if a few POTCAR types exist for a single atom
         atom_str = atom_line[i]
         # path to main pseudopotential folder POTCAR
         potcar_src = Path(potcar_dir / atom_str / "POTCAR")
         # path to simulation directory POTCAR
         potcar_dest = Path(sim_dir / atom_str)
-        # copy file to location
-        shutil.copy(potcar_src, potcar_dest)
+        
+        ### will need to handle multiple results if a few POTCAR types exist for a single atom
+        try:
+            # copy file to location
+            shutil.copy(potcar_src, potcar_dest)
+        except FileNotFoundError:
+            # rename to _sv
+            atom_str = atom_line[i] + "_sv"
+            # path to main pseudopotential folder POTCAR
+            potcar_src = Path(potcar_dir / atom_str / "POTCAR")
+            # copy file to location
+            shutil.copy(potcar_src, potcar_dest)
+
         # read POTCAR for each atom
         potcar_read = open(potcar_dest, "r")
         pot_data = potcar_read.readlines()
