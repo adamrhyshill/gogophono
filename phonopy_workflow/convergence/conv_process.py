@@ -5,14 +5,21 @@ from pathlib import Path
 from phonopy_workflow.io_menu.file_validation import validate_file
 import phonopy_workflow.tools.vasp_parse as vp
 import pandas as pd
+import os
 import subprocess as sp
 
 from importlib_resources import files
 
 def submit_job(conv_job_path):
+    # absolute path to job folder
+    abs_path = Path(conv_job_path).parent.absolute()
+    # go into folder
+    os.chdir(abs_path)
+    # find job script name
+    job_name = Path(conv_job_path).name
     # Run sbatch command
     try:
-        result = sp.run(["sbatch", conv_job_path], check=True, capture_output=True, text=True)
+        result = sp.run(["sbatch", job_name], check=True, capture_output=True, text=True)
         print("Job submitted successfully:")
         print(result.stdout)
     except sp.CalledProcessError as e:
