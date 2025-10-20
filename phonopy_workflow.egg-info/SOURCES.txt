@@ -10,7 +10,6 @@ phonopy_workflow.egg-info/requires.txt
 phonopy_workflow.egg-info/top_level.txt
 phonopy_workflow/convergence/__init__.py
 phonopy_workflow/convergence/conv_process.py
-phonopy_workflow/convergence/run_conv.py
 phonopy_workflow/io_menu/__init__.py
 phonopy_workflow/io_menu/file_validation.py
 phonopy_workflow/io_menu/hpc_scripts.py
@@ -22,9 +21,6 @@ phonopy_workflow/phonopy_calcs/__init__.py
 phonopy_workflow/templates/INCAR
 phonopy_workflow/templates/SGE_template_script.sub
 phonopy_workflow/templates/SLURM_template_script.sub
-phonopy_workflow/templates/convergence_python_CSF3.sub
-phonopy_workflow/templates/convergence_python_CSF4.sub
-phonopy_workflow/templates/convergence_python_SGE.sub
 phonopy_workflow/tools/__init__.py
 phonopy_workflow/tools/common_file_conversion.py
 phonopy_workflow/tools/vasp_parse.py

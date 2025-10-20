@@ -7,6 +7,8 @@ from phonopy_workflow.io_menu.file_validation import validate_file
 
 from importlib_resources import files
 
+from phonopy_workflow.main import silent
+
 
 def parse_incar(filepath):
     incar_dict = {}
@@ -124,26 +126,42 @@ def create_potcar(poscar_path):
 
     # specify POTCAR directory location - READ FROM LOCATION IN YAML
     ######
-    potcar_dir = "/"
+    potcar_dir = Path("/opt/software/RI/apps/VASP/5.4.4-iomkl-2020.02/pseudopotentials/potpaw_PBE.54/")
     #####
 
     # copy POTCARs to folder
     for i in range(len(atom_line)):
         # lookup POTCAR by atom type in location
-        # will need to handle multiple results if a few POTCAR types exist for a single atom
-        atom_str = atom_line[i] + ".SOMETHING"
+        atom_str = atom_line[i]
         # path to main pseudopotential folder POTCAR
-        potcar_src = Path(potcar_dir / atom_str)
+        potcar_src = Path(potcar_dir / atom_str / "POTCAR")
         # path to simulation directory POTCAR
         potcar_dest = Path(sim_dir / atom_str)
-        # copy file to location
-        shutil.copy(potcar_src, potcar_dest)
+        
+        ### will need to handle multiple results if a few POTCAR types exist for a single atom
+        try:
+            # copy file to location
+            shutil.copy(potcar_src, potcar_dest)
+        except PermissionError:
+            # remove files in case of overwrite
+            potcar_dest.unlink(missing_ok=True)
+        except FileNotFoundError:
+            # rename to _sv
+            atom_str = atom_line[i] + "_sv"
+            # path to main pseudopotential folder POTCAR
+            potcar_src = Path(potcar_dir / atom_str / "POTCAR")
+            # copy file to location
+            shutil.copy(potcar_src, potcar_dest)
+
         # read POTCAR for each atom
         potcar_read = open(potcar_dest, "r")
         pot_data = potcar_read.readlines()
+        potcar_read.close()
+        # remove files
+        potcar_dest.unlink(missing_ok=True)
         # write POTCAR data to combined POTCAR
-        potcar_file.write(pot_data)
-
+        potcar_file.writelines(pot_data)
+    potcar_file.close()
 
 # Check INCAR:
 def check_incar(incar_path):
@@ -416,7 +434,7 @@ def write_k_points(conv_path, k_points):
     k_path = conv_path.with_name("KPOINTS_CONV")
 
     # check if file exists and delete if so
-    if validate_file(k_path):
+    if validate_file(k_path, silent):
         k_path.unlink()
     
     # open file for writing
@@ -442,7 +460,7 @@ def write_incar(conv_path, cutoff):
     incar_path = conv_path.with_name("INCAR_CONV")
 
     # check if file exists and delete if so
-    if validate_file(incar_path):
+    if validate_file(incar_path, silent):
         incar_path.unlink()
     
     # write INCAR with converged encut value

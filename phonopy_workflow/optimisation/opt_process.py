@@ -4,6 +4,7 @@ import shutil
 from pathlib import Path
 from phonopy_workflow.io_menu.file_validation import validate_file
 from phonopy_workflow.tools.vasp_parse import check_poscar, create_potcar
+from phonopy_workflow.main import silent
 
 from importlib_resources import files
 
@@ -42,7 +43,7 @@ def opt_setup(conv_folder_path):
     
     # check if folder contains POSCAR, POTCAR
     if check_poscar(new_poscar_path):
-        if not validate_file(new_poscar_path.with_name("POTCAR")):
+        if not validate_file(new_poscar_path.with_name("POTCAR"), silent):
             create_potcar(new_poscar_path)
             print("CREATED POTCAR IN CONVERGENCE DIRECTORY")
         ## submit job here - issues with paths need to be resolved first

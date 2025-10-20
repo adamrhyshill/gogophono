@@ -5,9 +5,28 @@ from pathlib import Path
 from phonopy_workflow.io_menu.file_validation import validate_file
 import phonopy_workflow.tools.vasp_parse as vp
 import pandas as pd
+import os
+import subprocess as sp
+
+from phonopy_workflow.main import silent
 
 from importlib_resources import files
 
+def submit_job(conv_job_path):
+    # absolute path to job folder
+    abs_path = Path(conv_job_path).parent.absolute()
+    # go into folder
+    os.chdir(abs_path)
+    # find job script name
+    job_name = Path(conv_job_path).name
+    # Run sbatch command
+    try:
+        result = sp.run(["sbatch", job_name], check=True, capture_output=True, text=True)
+        print("Job submitted successfully:")
+        print(result.stdout)
+    except sp.CalledProcessError as e:
+        print("Error submitting job:")
+        print(e.stderr)
 
 def conv_setup(poscar_path):
     # template directory for scripts to copy
@@ -30,16 +49,18 @@ def conv_setup(poscar_path):
     # copy job file
     conv_job_path = Path(job_template_dir / "convergence_python_CSF4.sub")
     shutil.copy(conv_job_path, conv_folder_path)
+    sub_job_path = Path(conv_folder_path / "convergence_python_CSF4.sub")
     # copy python script
-    python_template_path = Path(python_template_dir / "run_conv.py")
-    shutil.copy(python_template_path, conv_folder_path)
+    conv_python_path = Path(python_template_dir / "run_conv.py")
+    shutil.copy(conv_python_path, conv_folder_path)
 
     # check if folder contains POSCAR, POTCAR
     if vp.check_poscar(new_poscar_path):
-        if not validate_file(new_poscar_path.with_name("POTCAR")):
+        if not validate_file(new_poscar_path.with_name("POTCAR"), silent):
             vp.create_potcar(new_poscar_path)
             print("CREATED POTCAR IN CONVERGENCE DIRECTORY")
-        ## submit job here - issues with paths need to be resolved first
+            submit_job(sub_job_path)
+
     else:
         print("OVERLAPPING ATOMS IN POSCAR, CONVERGENCE WILL NOT CONTINUE.")
 

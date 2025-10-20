@@ -7,6 +7,8 @@ from phonopy_workflow.io_menu.file_validation import validate_file
 
 from importlib_resources import files
 
+from phonopy_workflow.main import silent
+
 
 def parse_incar(filepath):
     incar_dict = {}
@@ -432,7 +434,7 @@ def write_k_points(conv_path, k_points):
     k_path = conv_path.with_name("KPOINTS_CONV")
 
     # check if file exists and delete if so
-    if validate_file(k_path):
+    if validate_file(k_path, silent):
         k_path.unlink()
     
     # open file for writing
@@ -458,7 +460,7 @@ def write_incar(conv_path, cutoff):
     incar_path = conv_path.with_name("INCAR_CONV")
 
     # check if file exists and delete if so
-    if validate_file(incar_path):
+    if validate_file(incar_path, silent):
         incar_path.unlink()
     
     # write INCAR with converged encut value

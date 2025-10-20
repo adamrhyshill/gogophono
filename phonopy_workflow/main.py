@@ -1,25 +1,55 @@
+import os
 ## internal functions
 from phonopy_workflow.tools.vasp_parse import check_incar, check_poscar
 from phonopy_workflow.tools.common_file_conversion import conversion
 from phonopy_workflow.io_menu.file_validation import get_file_path, validate_file
 from phonopy_workflow.convergence.conv_process import conv_setup, process_conv
 
+silent = True
+# clear the screen to tidy menu
+def clear_screen():
+    # Windows
+    if os.name == 'nt':
+        os.system('cls')
+    # macOS and Linux
+    else:
+        os.system('clear')
 
+# checking that a float has been entered 
+def get_float(prompt="Enter a float value: "):
+    while True:
+        try:
+            return float(input(prompt))
+        except ValueError:
+            print("Invalid input. Please enter a valid number.")
+
+# convergence menu function
 def convergence_menu():
     safe_mode = True
+    # defaults for now
+    threshold_k = 1.0
+    threshold_cut = 1.0
+
     while True:
+        clear_screen()
         print("\n--- Convergence Menu ---")
         print("1. Set up convergence calculation")
         print("2. Check convergence reached")
         print(f"3. Activate / deactivate safe mode (currently {safe_mode})")
+        print("4. Change k-points threshold")
+        print("5. Change planwave cutoff threshold")
         print("0. Return to main menu \n")
+        print("\n")
+        # print values for cutoffs for reference
+        print(f"k-points threshold = {threshold_k} kbar\n")
+        print(f"Planewave cutoff = {threshold_cut} eV per atom\n")
         choice = input("\nChoose a convergence option: ")
 
         match choice:
             case "1":
                 print("Set up convergence calculation: ")
                 poscar_path = get_file_path("POSCAR for convergence calc")
-                if validate_file(poscar_path):
+                if validate_file(poscar_path, silent):
                     conv_setup(poscar_path)
                 else:
                     print("POSCAR does not exist.")
@@ -28,15 +58,10 @@ def convergence_menu():
                 # Convergence sub menu - pass files and parameters for queue
                 # load template jobscript?
             case "2":
-                
-                # defaults for now
-                threshold_k = 0.1
-                threshold_cut = 0.05
-
                 poscar_path = get_file_path("POSCAR for convergence calc")
-                if validate_file(poscar_path):
+                if validate_file(poscar_path, silent):
                     conv_csv_path = get_file_path("csv containing convergence data")
-                    if validate_file(conv_csv_path):
+                    if validate_file(conv_csv_path, silent):
                         process_conv(poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mode)
                     else:
                         print("csv path does not exist.")
@@ -49,6 +74,10 @@ def convergence_menu():
                 else:
                     safe_mode = True
                     print("Safe mode enabled. All subsequent values must be converged for parameters to be chosen.")
+            case "4":
+                print("TEST")
+            case "5":
+                print("TEST")
             case "0":
                 break
             case _:
@@ -57,6 +86,7 @@ def convergence_menu():
 
 def optimisation_menu():
     while True:
+        clear_screen()
         print("\n--- Optimisation Menu ---")
         print("1. Set up optimisation calculation")
         print("2. Check optimisation calculation results")
@@ -82,6 +112,7 @@ def optimisation_menu():
 
 def phonopy_menu():
     while True:
+        clear_screen()
         print("\n--- Phonopy Menu ---")
         print("1. Create displaced supercells.")
         print("2. Create force sets.")
@@ -122,6 +153,7 @@ def phonopy_menu():
 
 def phono3py_menu():
     while True:
+        clear_screen()
         print("\n--- Phono3py Menu ---")
         print("1. Create displaced supercells.")
         print("2. Create force sets.")
@@ -164,6 +196,7 @@ def phono3py_menu():
 
 def amset_menu():
     while True:
+        clear_screen()
         print("\n--- Amset Menu ---")
         print("1. Wavefunction calculation.")
         print("2. Deformation calculation.")
@@ -209,6 +242,7 @@ def amset_menu():
 
 def tools_menu():
     while True:
+        clear_screen()
         print("\n--- Tools Menu ---")
         print("1. Band plots.")
         print("2. PDOS plots.")
@@ -236,7 +270,7 @@ def tools_menu():
                 # check for POSCAR file path with autocompleter
                 path = get_file_path("POSCAR for error checking")
                 # if file exists, try reading POSCAR
-                if validate_file(path):
+                if validate_file(path, silent):
                     check_poscar(path)
                 else:
                     print("POSCAR does not exist.")
@@ -246,7 +280,7 @@ def tools_menu():
                 # check for INCAR file path with autocompleter
                 path = get_file_path("INCAR for error checking")
                 # if file exists, try reading INCAR
-                if validate_file(path):
+                if validate_file(path, silent):
                     check_incar(path)
                 else:
                     print("INCAR does not exist.")
@@ -262,6 +296,7 @@ def tools_menu():
 
 def workflow_menu():
     while True:
+        clear_screen()
         print("\n--- Workflow Menu ---")
         print("1. Check status.")
         print("2. Construct workflow.")
@@ -285,6 +320,7 @@ def workflow_menu():
 
 def main_menu():
     while True:
+        clear_screen()
         print("\n=== Main Menu ===")
         print("1. Convergence")
         print("2. Optimisation")
