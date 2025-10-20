@@ -39,9 +39,8 @@ def convergence_menu():
         print("4. Change k-points threshold")
         print("5. Change planwave cutoff threshold")
         print("0. Return to main menu \n")
-        print("\n")
         # print values for cutoffs for reference
-        print(f"k-points threshold = {threshold_k} kbar\n")
+        print(f"k-points threshold = {threshold_k} kbar")
         print(f"Planewave cutoff = {threshold_cut} eV per atom\n")
         choice = input("\nChoose a convergence option: ")
 
@@ -75,9 +74,9 @@ def convergence_menu():
                     safe_mode = True
                     print("Safe mode enabled. All subsequent values must be converged for parameters to be chosen.")
             case "4":
-                print("TEST")
+                threshold_k = get_float("Enter a new value for k-points cutoff (kbar).")
             case "5":
-                print("TEST")
+                threshold_cut = get_float("Enter a new value for planewaves cutoff (eV/atom).")
             case "0":
                 break
             case _:
