@@ -6,8 +6,7 @@ from pathlib import Path
 from phonopy_workflow.io_menu.file_validation import validate_file
 
 from importlib_resources import files
-
-from phonopy_workflow.main import silent
+silent = True
 
 
 def parse_incar(filepath):

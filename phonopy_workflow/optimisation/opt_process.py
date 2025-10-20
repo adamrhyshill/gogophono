@@ -4,10 +4,8 @@ import shutil
 from pathlib import Path
 from phonopy_workflow.io_menu.file_validation import validate_file
 from phonopy_workflow.tools.vasp_parse import check_poscar, create_potcar
-from phonopy_workflow.main import silent
-
 from importlib_resources import files
-
+silent = True
 
 def opt_setup(conv_folder_path):
     # template directory for scripts to copy
