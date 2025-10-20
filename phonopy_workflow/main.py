@@ -23,6 +23,14 @@ def get_float(prompt="Enter a float value: "):
         except ValueError:
             print("Invalid input. Please enter a valid number.")
 
+# checking that an int has been entered 
+def get_int(prompt="Enter an int value: "):
+    while True:
+        try:
+            return int(input(prompt))
+        except ValueError:
+            print("Invalid input. Please enter a valid number.")
+
 # convergence menu function
 def convergence_menu():
     safe_mode = True
@@ -37,7 +45,7 @@ def convergence_menu():
         print("2. Check convergence reached")
         print(f"3. Activate / deactivate safe mode (currently {safe_mode})")
         print("4. Change k-points threshold")
-        print("5. Change planwave cutoff threshold")
+        print("5. Change planewave cutoff threshold")
         print("0. Return to main menu \n")
         # print values for cutoffs for reference
         print(f"k-points threshold = {threshold_k} kbar")
@@ -74,9 +82,9 @@ def convergence_menu():
                     safe_mode = True
                     print("Safe mode enabled. All subsequent values must be converged for parameters to be chosen.")
             case "4":
-                threshold_k = get_float("Enter a new value for k-points cutoff (kbar).")
+                threshold_k = get_float("Enter a new value for k-points cutoff (kbar): ")
             case "5":
-                threshold_cut = get_float("Enter a new value for planewaves cutoff (eV/atom).")
+                threshold_cut = get_float("Enter a new value for planewaves cutoff (eV/atom): ")
             case "0":
                 break
             case _:
@@ -84,12 +92,22 @@ def convergence_menu():
 
 
 def optimisation_menu():
+    # defaults for now
+    kx = 1 
+    ky = 1 
+    kz = 1
+    planewave_val = 500
     while True:
         clear_screen()
         print("\n--- Optimisation Menu ---")
         print("1. Set up optimisation calculation")
         print("2. Check optimisation calculation results")
+        print("3. Override k-points choice")
+        print("4. Override planewave cutoff")
         print("0. Return to main menu")
+        # print values for cutoffs for reference
+        print(f"Current k_points = {kx},{ky},{kz}")
+        print(f"Current planewave cutoff {planewave_val}\n")
         choice = input("\nChoose an optimisation option: ")
 
         match choice:
@@ -103,6 +121,13 @@ def optimisation_menu():
             case "2":
                 print("Path for converged calculation: ")
                 # Export data from optimised calc
+            case "3":
+                kx = get_int("Enter a new number for kx points: ")
+                ky = get_int("Enter a new number for ky points: ")
+                kz = get_int("Enter a new number for kz points: ")
+                ## function to edit kpoints file
+            case "4":
+                planewave_val = get_float("Enter a new value for planewave cutoff (eV): ")
             case "0":
                 break
             case _:
