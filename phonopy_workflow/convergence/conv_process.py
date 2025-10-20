@@ -7,10 +7,9 @@ import phonopy_workflow.tools.vasp_parse as vp
 import pandas as pd
 import os
 import subprocess as sp
-
-from phonopy_workflow.main import silent
-
 from importlib_resources import files
+
+silent = True
 
 def submit_job(conv_job_path):
     # absolute path to job folder
