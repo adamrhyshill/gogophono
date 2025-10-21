@@ -26,7 +26,8 @@
  Ionic Relaxation 
    EDIFFG =  -0.001   
    NSW    =      0 
-   NBLOCK =      1;   KBLOCK =     50  
+   NBLOCK =      1 
+   KBLOCK =     50  
    IBRION =      2   
    ISIF   =      3  
 #  IWAVPR =      1   
@@ -43,13 +44,13 @@
    LASPH  = .TRUE. 
 
  DFT+U Calculations: 
-   LDAU   = .FALSE.     Activate DFT+U 
-   LDAUTYPE = 2        2-Dudarev, 1-Liechtenstein 
-   LDAUL  = -1 -1 -1    Orbital of each species, -1:none 1=p, 2=d, 3=f 
-   LDAUU  = 0.00 0.00 0.00 U for each species 
-   LDAUJ  = 0.00 0.00 0.00 J for each species 
-   LDAUPRINT = 2       verbosity of +U 
-   LMAXMIX = 4         Mixing cuttoff: 4-d,6-f 
+   LDAU   = .FALSE.
+   LDAUTYPE = 2
+   LDAUL  = -1 -1 -1
+   LDAUU  = 0.00 0.00 0.00
+   LDAUJ  = 0.00 0.00 0.00
+   LDAUPRINT = 2 
+   LMAXMIX = 4
 
 LEPSILON = .FALSE. 
 LREAL = .FALSE. 

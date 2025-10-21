@@ -62,8 +62,6 @@ def convergence_menu():
                     print("POSCAR does not exist.")
                 input("Press Enter to continue...")
 
-                # Convergence sub menu - pass files and parameters for queue
-                # load template jobscript?
             case "2":
                 poscar_path = get_file_path("POSCAR for convergence calc")
                 if validate_file(poscar_path, silent):
@@ -74,6 +72,8 @@ def convergence_menu():
                         print("csv path does not exist.")
                 else:
                     print("POSCAR does not exist.")
+                input("Press Enter to continue...")
+
             case "3":
                 if safe_mode:
                     safe_mode = False

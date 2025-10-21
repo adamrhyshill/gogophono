@@ -179,10 +179,13 @@ def process_conv(poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mo
         print("\nDetermining planewave cutoff from convergence test \n")
         cutoff_select = find_cutoff_convergence(conv_df, threshold_cut, safe_mode)
 
+        print("k-points selected = ", k_point_select)
+        print("Planewave cutoff selected = ", cutoff_select, " eV")
         # function to write new KPOINTS file:
         vp.write_k_points(conv_path, k_point_select)
         # function to make INCAR...
         vp.write_incar(conv_path, cutoff_select)
+
     else:
         print("ERROR: Overlaps found in POSCAR, convergence thresholds will be incorrect.")
         print("Please check your POSCAR file is valid.")
