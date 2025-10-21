@@ -51,6 +51,15 @@ def parse_incar(filepath):
                     incar_dict[key] = value
     return incar_dict
 
+# extract k_points from existing file
+def parse_k_points(filepath):
+    with open(filepath, 'r') as file:
+        lines = file.readlines()
+        # extract kpoints on line 3
+        target_line = lines[3]
+        int_list = [int(x) for x in target_line.split()]
+        return int_list
+
 
 def error_catch(incar_data):
     if (

@@ -12,6 +12,45 @@ def get_file_path(prompt_str):
     path = prompt("Enter file path: ", completer=completer)
     return Path(path).absolute()
 
+# check if converged directory contains files
+def validate_conv_dir(path, silent=True):
+    # does dir exist
+    if not os.path.exists(path):
+        if not silent:
+            print("Path does not exist.")
+        return False
+    # is it a directory
+    if not os.path.isdir(path):
+        if not silent:
+            print("Path is not a directory.")
+        return False
+    # paths for converged inputs
+    incar_conv = Path(path / "INCAR_CONV")
+    kpoints_conv = Path(path / "KPOINTS_CONV")
+    # is INCAR a file
+    if not os.path.isfile(incar_conv):
+        if not silent:
+            print("Converged INCAR does not exist.")
+        return False
+    # does it contain data
+    if os.path.getsize(incar_conv) == 0:
+        if not silent:
+            print("Converged INCAR is empty.")
+        return False
+    # is KPOINTS a file
+    if not os.path.isfile(kpoints_conv):
+        if not silent:
+            print("Converged KPOINTS does not exist.")
+        return False
+    # does it contain data
+    if os.path.getsize(kpoints_conv) == 0:
+        if not silent:
+            print("Converged KPOINTS is empty.")
+        return False
+    # return true if all tests passed
+    if not silent:
+        print(" Converged file is valid.")
+    return True
 
 # function to check if file exists
 def validate_file(path, silent=True):

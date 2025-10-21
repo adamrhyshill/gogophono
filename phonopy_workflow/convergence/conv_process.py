@@ -171,7 +171,9 @@ def process_conv(poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mo
         # save as new dataframe
         full_df_path = Path(conv_path).with_name("full_conv.csv")
         conv_df.to_csv(full_df_path)
-        print(conv_df)
+
+        # print full dataframe for debug
+        # print(conv_df)
 
         # Use filtered dataframes to find values for convergence
         print("\nDetermining k-points from convergence test \n")
@@ -179,8 +181,8 @@ def process_conv(poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mo
         print("\nDetermining planewave cutoff from convergence test \n")
         cutoff_select = find_cutoff_convergence(conv_df, threshold_cut, safe_mode)
 
-        print("k-points selected = ", k_point_select)
-        print("Planewave cutoff selected = ", cutoff_select, " eV")
+        print("\n k-points selected = ", k_point_select)
+        print("\n Planewave cutoff selected = ", cutoff_select, " eV \n")
         # function to write new KPOINTS file:
         vp.write_k_points(conv_path, k_point_select)
         # function to make INCAR...
@@ -190,3 +192,18 @@ def process_conv(poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mo
         print("ERROR: Overlaps found in POSCAR, convergence thresholds will be incorrect.")
         print("Please check your POSCAR file is valid.")
 
+# pull out data from convergence tests to populate menu
+def get_conv_val(conv_path):
+    param_list = []
+    # find kpoints values first
+    k_points_path = conv_path / "KPOINTS_CONV"
+    k_points_data = vp.parse_k_points(k_points_path)
+    # then encut value
+    incar_path = conv_path / "INCAR_CONV"
+    incar_data = vp.parse_incar(incar_path)
+    encut = incar_data["ENCUT"]
+    # combine into list
+    param_list.append(k_points_data)
+    param_list.append(encut)
+    # return to menu
+    return param_list

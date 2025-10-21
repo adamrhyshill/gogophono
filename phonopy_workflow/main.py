@@ -1,9 +1,10 @@
 import os
+from pathlib import Path
 ## internal functions
 from phonopy_workflow.tools.vasp_parse import check_incar, check_poscar
 from phonopy_workflow.tools.common_file_conversion import conversion
-from phonopy_workflow.io_menu.file_validation import get_file_path, validate_file
-from phonopy_workflow.convergence.conv_process import conv_setup, process_conv
+from phonopy_workflow.io_menu.file_validation import get_file_path, validate_file, validate_conv_dir
+from phonopy_workflow.convergence.conv_process import conv_setup, process_conv, get_conv_val
 
 silent = True
 # clear the screen to tidy menu
@@ -31,7 +32,8 @@ def get_int(prompt="Enter an int value: "):
         except ValueError:
             print("Invalid input. Please enter a valid number.")
 
-# convergence menu function
+
+####### convergence menu function ######
 def convergence_menu():
     safe_mode = True
     # defaults for now
@@ -92,42 +94,69 @@ def convergence_menu():
 
 
 def optimisation_menu():
-    # defaults for now
-    kx = 1 
-    ky = 1 
-    kz = 1
-    planewave_val = 500
+    # default path is where program is started for now
+    convergence_path = "./0_convergence_test"
+    conv_values = []
+
     while True:
         clear_screen()
+        if Path(convergence_path).exists:
+            # find convergence values from prior calc
+            conv_values = get_conv_val(convergence_path)
+
         print("\n--- Optimisation Menu ---")
-        print("1. Set up optimisation calculation")
-        print("2. Check optimisation calculation results")
-        print("3. Override k-points choice")
-        print("4. Override planewave cutoff")
+        print("1. Update path to converged calculation folder")
+        print("2. Set up optimisation calculation")
+        print("3. Check optimisation calculation results")
+        print("4. Override k-points choice")
+        print("5. Override planewave cutoff")
         print("0. Return to main menu \n")
-        # print values for cutoffs for reference
-        print(f"Current k_points = {kx}, {ky}, {kz}")
-        print(f"Current planewave cutoff {planewave_val}\n")
+        
+        if len(conv_values > 0):
+            # print values for cutoffs for reference
+            print(f"Default convergence path = {convergence_path}")
+            print(f"Current k_points = {conv_values[0]}, {conv_values[1]}, {conv_values[2]}")
+            print(f"Current planewave cutoff {conv_values[3]}\n")
+        else:
+            print(f"\n NO CONVERGENCE DATA FOUND IN SELECTED PATH {convergence_path}")
+            print("PLEASE SELECT A FOLDER CONTAINING A COMPLETED CONVERGENCE TEST.")
+
         choice = input("\nChoose an optimisation option: ")
 
         match choice:
             case "1":
-                print("Set up optimisation calculation: ")
-                # functions to set up optimisation
-                # pull converged INCAR etc from other folder
-                # set up folder for opt calc
-                # parameters for opt calc
-                # job script for opt calc
+                print("1. Update path to converged calculation folder: ")
+                convergence_path = get_file_path("Converged calculation folder")
+                if validate_conv_dir(convergence_path, silent):
+                    print("New converged calculation folder selected.")
+                else:
+                    print("Error with converged calculation folder. Please check your results.")
+                input("Press Enter to continue...")
             case "2":
-                print("Path for converged calculation: ")
-                # Export data from optimised calc
+                print("Set up optimisation calculation: ")
+                if validate_conv_dir(convergence_path, silent):
+                    print("Valid convergence folder found. Continuing.")
+                    # functions to set up optimisation
+                    # pull converged INCAR etc from other folder
+                    # set up folder for opt calc
+                    # parameters for opt calc
+                    # job script for opt calc
+                else:
+                    print("No data for converged k-points and planewave cutoffs found.")
+                    print("Would you like to skip convergence and input your own values? (RISKY)")
+                    # some functions to create your own files instead of using converged ones
+                input("Press Enter to continue...")
             case "3":
-                kx = get_int("Enter a new number for kx points: ")
-                ky = get_int("Enter a new number for ky points: ")
-                kz = get_int("Enter a new number for kz points: ")
-                ## function to edit kpoints file
+                print("Path for optimised calculation: ")
+                # Export data from optimised calc
+                input("Press Enter to continue...")
             case "4":
-                planewave_val = get_float("Enter a new value for planewave cutoff (eV): ")
+                conv_values[0] = get_int("Enter a new number for kx points: ")
+                conv_values[1] = get_int("Enter a new number for ky points: ")
+                conv_values[2] = get_int("Enter a new number for kz points: ")
+                ## function to edit kpoints file
+            case "5":
+                conv_values[4] = get_float("Enter a new value for planewave cutoff (eV): ")
             case "0":
                 break
             case _:
