@@ -203,7 +203,7 @@ def get_conv_val(conv_path):
     incar_data = vp.parse_incar(incar_path)
     encut = incar_data["ENCUT"]
     # combine into list
-    param_list.append(k_points_data)
+    param_list += k_points_data
     param_list.append(encut)
     # return to menu
     return param_list
