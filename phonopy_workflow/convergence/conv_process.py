@@ -196,10 +196,10 @@ def process_conv(poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mo
 def get_conv_val(conv_path):
     param_list = []
     # find kpoints values first
-    k_points_path = conv_path / "KPOINTS_CONV"
+    k_points_path = Path(conv_path / "KPOINTS_CONV")
     k_points_data = vp.parse_k_points(k_points_path)
     # then encut value
-    incar_path = conv_path / "INCAR_CONV"
+    incar_path = Path(conv_path / "INCAR_CONV")
     incar_data = vp.parse_incar(incar_path)
     encut = incar_data["ENCUT"]
     # combine into list
