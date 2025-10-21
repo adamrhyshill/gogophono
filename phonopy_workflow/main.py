@@ -95,14 +95,16 @@ def convergence_menu():
 
 def optimisation_menu():
     # default path is where program is started for now
-    convergence_path = "./0_convergence_test"
+    convergence_path = Path("./0_convergence_test")
     conv_values = []
+    conv_loaded = False
 
     while True:
         clear_screen()
-        if Path(convergence_path).exists:
+        if validate_conv_dir(convergence_path):
             # find convergence values from prior calc
             conv_values = get_conv_val(convergence_path)
+            conv_loaded = True
 
         print("\n--- Optimisation Menu ---")
         print("1. Update path to converged calculation folder")
@@ -112,7 +114,7 @@ def optimisation_menu():
         print("5. Override planewave cutoff")
         print("0. Return to main menu \n")
         
-        if len(conv_values > 0):
+        if conv_loaded:
             # print values for cutoffs for reference
             print(f"Default convergence path = {convergence_path}")
             print(f"Current k_points = {conv_values[0]}, {conv_values[1]}, {conv_values[2]}")
