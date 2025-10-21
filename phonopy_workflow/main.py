@@ -98,12 +98,16 @@ def optimisation_menu():
     convergence_path = Path("./0_convergence_test")
     conv_values = []
     conv_loaded = False
+    override = False
 
     while True:
         clear_screen()
-        if validate_conv_dir(convergence_path):
-            # find convergence values from prior calc
-            conv_values = get_conv_val(convergence_path)
+        if not override:
+            if validate_conv_dir(convergence_path):
+                # find convergence values from prior calc
+                conv_values = get_conv_val(convergence_path)
+                conv_loaded = True
+        else:
             conv_loaded = True
 
         print("\n--- Optimisation Menu ---")
@@ -156,9 +160,11 @@ def optimisation_menu():
                 conv_values[0] = get_int("Enter a new number for kx points: ")
                 conv_values[1] = get_int("Enter a new number for ky points: ")
                 conv_values[2] = get_int("Enter a new number for kz points: ")
+                override = True
                 ## function to edit kpoints file
             case "5":
                 conv_values[4] = get_float("Enter a new value for planewave cutoff (eV): ")
+                override = True
             case "0":
                 break
             case _:
