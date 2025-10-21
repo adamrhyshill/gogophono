@@ -32,6 +32,17 @@ def get_int(prompt="Enter an int value: "):
         except ValueError:
             print("Invalid input. Please enter a valid number.")
 
+# loop for user confirmation
+def get_confirm():
+    while True:
+        response = input("Do you want to continue? (y/n): ").strip().lower()
+        if response == 'y':
+            return True
+        elif response == 'n':
+            return False
+        else:
+            print("Invalid input. Please enter 'y' or 'n'.")
+
 
 ####### convergence menu function ######
 def convergence_menu():
@@ -130,27 +141,41 @@ def optimisation_menu():
         choice = input("\nChoose an optimisation option: ")
 
         match choice:
+            # choose path to read converged files
             case "1":
                 print("1. Update path to converged calculation folder: ")
                 convergence_path = get_file_path("Converged calculation folder")
                 if validate_conv_dir(convergence_path, silent):
                     print("New converged calculation folder selected.")
+                    override = False
                 else:
                     print("Error with converged calculation folder. Please check your results.")
                 input("Press Enter to continue...")
+            # setup optimisation
             case "2":
                 print("Set up optimisation calculation: ")
-                if validate_conv_dir(convergence_path, silent):
-                    print("Valid convergence folder found. Continuing.")
-                    # functions to set up optimisation
-                    # pull converged INCAR etc from other folder
-                    # set up folder for opt calc
-                    # parameters for opt calc
-                    # job script for opt calc
-                else:
+                # if values have been overridden - make new files with user inputs
+                if override:
                     print("No data for converged k-points and planewave cutoffs found.")
                     print("Would you like to skip convergence and input your own values? (RISKY)")
-                    # some functions to create your own files instead of using converged ones
+                    # ask for confirmation first
+                    if get_confirm():
+                        print("Running with user values.")
+                        # some functions to create your own files instead of using converged ones
+                    else:
+                        print("Optimisation cancelled.")
+                        break
+                # if no override - use values from converged calcs
+                else:
+                    if validate_conv_dir(convergence_path, silent):
+                        print("Valid convergence folder found. Continuing.")
+                
+                
+                # functions to set up optimisation
+                # pull converged INCAR etc from other folder
+                # set up folder for opt calc
+                # parameters for opt calc
+                # job script for opt calc
                 input("Press Enter to continue...")
             case "3":
                 print("Path for optimised calculation: ")
@@ -163,7 +188,7 @@ def optimisation_menu():
                 override = True
                 ## function to edit kpoints file
             case "5":
-                conv_values[4] = get_float("Enter a new value for planewave cutoff (eV): ")
+                conv_values[3] = get_float("Enter a new value for planewave cutoff (eV): ")
                 override = True
             case "0":
                 break
