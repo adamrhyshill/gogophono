@@ -1,4 +1,4 @@
- SYSTEM =  ***CHANGE***
+ SYSTEM =  X
 
  Startparameter for this Run: 
 #  NWRITE =      2    
@@ -6,7 +6,7 @@
 #  ISTART =      1   
 #  ICHARG =      1  
 #  NPAR =        8  
-   NCORE =       ***CHANGE*** 
+   NCORE =       12 
    KPAR  =       1  
 
  Electronic Relaxation 1  

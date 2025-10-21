@@ -29,7 +29,7 @@ def submit_job(conv_job_path):
 
 def conv_setup(poscar_path):
     # template directory for scripts to copy
-    template_dir = files("phonopy_workflow") / "templates" 
+    template_dir = files("phonopy_workflow") / "templates" / "vasp_inputs"
     job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
     python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
 
@@ -43,8 +43,8 @@ def conv_setup(poscar_path):
     new_poscar_path = Path(conv_folder_path / "POSCAR")
     shutil.copy(poscar_path, conv_folder_path)
     # copy initial INCAR
-    incar_path = Path(template_dir / "INCAR")
-    shutil.copy(incar_path, conv_folder_path)
+    incar_path = Path(template_dir / "INCAR_conv_mat")
+    shutil.copy(incar_path, conv_folder_path / "INCAR")
     # copy job file
     conv_job_path = Path(job_template_dir / "convergence_python_CSF4.sub")
     shutil.copy(conv_job_path, conv_folder_path)

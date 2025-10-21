@@ -104,9 +104,9 @@ def optimisation_menu():
         print("2. Check optimisation calculation results")
         print("3. Override k-points choice")
         print("4. Override planewave cutoff")
-        print("0. Return to main menu")
+        print("0. Return to main menu \n")
         # print values for cutoffs for reference
-        print(f"Current k_points = {kx},{ky},{kz}")
+        print(f"Current k_points = {kx}, {ky}, {kz}")
         print(f"Current planewave cutoff {planewave_val}\n")
         choice = input("\nChoose an optimisation option: ")
 
