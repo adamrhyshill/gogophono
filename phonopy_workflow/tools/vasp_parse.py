@@ -448,7 +448,7 @@ def write_incar(conv_path, cutoff):
     # template directory for scripts to copy
     template_dir = files("phonopy_workflow") / "templates" / "vasp_inputs"
     # copy initial INCAR
-    template_incar_path = Path(template_dir / "INCAR")
+    template_incar_path = Path(template_dir / "INCAR_conv_mat")
     incar_data = parse_incar(template_incar_path)
     incar_data["ENCUT"] = cutoff
 
