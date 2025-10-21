@@ -107,7 +107,6 @@ def check_all_overlaps(coords, tol=1e-3):
 
 ## Create POTCAR for POSCAR
 def create_potcar(poscar_path):
-    print("FUNCTION TO CREATE POTCAR FOR POSCAR")
     # find atom types in file - read line 6
     poscar = open(poscar_path, "r")
     pos_data = poscar.readlines()
@@ -446,10 +445,8 @@ def write_k_points(conv_path, k_points):
     k_file.write("0  0  0 \n")
 
 def write_incar(conv_path, cutoff):
-    ## EITHER USE TEMPLATE OR SEARCH FOR EXISTING COPIED IN CONVERGE SETUP FOLDER
-    ## NEED TO FIX PATHS FIRST
     # template directory for scripts to copy
-    template_dir = files("phonopy_workflow") / "templates"
+    template_dir = files("phonopy_workflow") / "templates" / "vasp_inputs"
     # copy initial INCAR
     template_incar_path = Path(template_dir / "INCAR")
     incar_data = parse_incar(template_incar_path)
