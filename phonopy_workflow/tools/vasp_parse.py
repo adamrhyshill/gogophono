@@ -436,9 +436,9 @@ def generate_kpoint_meshes(b_v, b_norm, k_spacing_max, k_spacing_min, eq_tol=1.0
 
     return kpt_meshes
 
-def write_k_points(conv_path, k_points, name):
+def write_k_points(path, k_points, name):
     # make file with KPOINTS name
-    k_path = conv_path.with_name(name)
+    k_path = path.with_name(name)
 
     # check if file exists and delete if so
     if validate_file(k_path, silent):
@@ -453,7 +453,7 @@ def write_k_points(conv_path, k_points, name):
     k_file.write(f"{k_points[0]}  {k_points[1]}  {k_points[2]} \n")
     k_file.write("0  0  0 \n")
 
-def write_incar(conv_path, cutoff, name):
+def write_incar(path, cutoff, name):
     # template directory for scripts to copy
     template_dir = files("phonopy_workflow") / "templates" / "vasp_inputs"
     # copy initial INCAR
@@ -461,8 +461,8 @@ def write_incar(conv_path, cutoff, name):
     incar_data = parse_incar(template_incar_path)
     incar_data["ENCUT"] = cutoff
 
-    # make file called INCAR_CONV
-    incar_path = conv_path.with_name(name)
+    # make file called name
+    incar_path = path.with_name(name)
 
     # check if file exists and delete if so
     if validate_file(incar_path, silent):

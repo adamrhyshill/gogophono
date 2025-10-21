@@ -5,6 +5,7 @@ from phonopy_workflow.tools.vasp_parse import check_incar, check_poscar
 from phonopy_workflow.tools.common_file_conversion import conversion
 from phonopy_workflow.io_menu.file_validation import get_file_path, validate_file, validate_conv_dir
 from phonopy_workflow.convergence.conv_process import conv_setup, process_conv, get_conv_val
+from phonopy_workflow.optimisation.opt_process import opt_setup
 
 silent = True
 # clear the screen to tidy menu
@@ -109,6 +110,7 @@ def optimisation_menu():
     convergence_path = Path("./0_convergence_test")
     conv_values = []
     conv_loaded = False
+    conv_existing = False
     override = False
 
     while True:
@@ -118,6 +120,7 @@ def optimisation_menu():
                 # find convergence values from prior calc
                 conv_values = get_conv_val(convergence_path)
                 conv_loaded = True
+                conv_existing = True
         else:
             conv_loaded = True
 
@@ -133,9 +136,9 @@ def optimisation_menu():
             # print values for cutoffs for reference
             print(f"Default convergence path = {convergence_path}")
             print(f"Current k_points = {conv_values[0]}, {conv_values[1]}, {conv_values[2]}")
-            print(f"Current planewave cutoff {conv_values[3]}\n")
+            print(f"Current planewave cutoff (eV) {conv_values[3]}\n")
         else:
-            print(f"\n NO CONVERGENCE DATA FOUND IN SELECTED PATH {convergence_path}")
+            print(f"\nNO CONVERGENCE DATA FOUND IN SELECTED PATH {convergence_path}")
             print("PLEASE SELECT A FOLDER CONTAINING A COMPLETED CONVERGENCE TEST.")
 
         choice = input("\nChoose an optimisation option: ")
@@ -154,28 +157,28 @@ def optimisation_menu():
             # setup optimisation
             case "2":
                 print("Set up optimisation calculation: ")
+                # flag to go ahead with calculation or not
+                confirm = False
                 # if values have been overridden - make new files with user inputs
                 if override:
-                    print("No data for converged k-points and planewave cutoffs found.")
                     print("Would you like to skip convergence and input your own values? (RISKY)")
                     # ask for confirmation first
                     if get_confirm():
                         print("Running with user values.")
-                        # some functions to create your own files instead of using converged ones
+                        confirm = True
                     else:
                         print("Optimisation cancelled.")
-                        break
+                        confirm = False
                 # if no override - use values from converged calcs
                 else:
                     if validate_conv_dir(convergence_path, silent):
                         print("Valid convergence folder found. Continuing.")
-                
-                
-                # functions to set up optimisation
-                # pull converged INCAR etc from other folder
-                # set up folder for opt calc
-                # parameters for opt calc
-                # job script for opt calc
+                        confirm = True
+                # will only go ahead if confirmation given
+                if confirm:
+                    opt_setup(convergence_path, conv_values, override, conv_existing)
+                else:
+                    print("OPTIMISATION CANCELLED")
                 input("Press Enter to continue...")
             case "3":
                 print("Path for optimised calculation: ")
