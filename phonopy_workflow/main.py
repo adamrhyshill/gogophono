@@ -108,7 +108,7 @@ def convergence_menu():
 def optimisation_menu():
     # default path is where program is started for now
     convergence_path = Path("./0_convergence_test")
-    conv_values = []
+    conv_values = [0, 0, 0, 0]
     conv_loaded = False
     conv_existing = False
     override = False
@@ -160,7 +160,7 @@ def optimisation_menu():
                 # flag to go ahead with calculation or not
                 confirm = False
                 # if values have been overridden - make new files with user inputs
-                if override:
+                if override or not conv_existing:
                     print("Would you like to skip convergence and input your own values? (RISKY)")
                     # ask for confirmation first
                     if get_confirm():
@@ -169,7 +169,7 @@ def optimisation_menu():
                     else:
                         print("Optimisation cancelled.")
                         confirm = False
-                # if no override - use values from converged calcs
+                # if no override and files exist - use values from converged calcs
                 else:
                     if validate_conv_dir(convergence_path, silent):
                         print("Valid convergence folder found. Continuing.")
