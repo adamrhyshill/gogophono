@@ -21,6 +21,7 @@ def opt_setup(conv_folder_path, conv_data, override, exists):
     os.makedirs(opt_folder_path, exist_ok=True)
 
     # copy files to simulation folder if convergence exists
+
     if exists:
         # copy POSCAR from conv
         new_poscar_path = Path(conv_folder_path / "POSCAR")
@@ -28,21 +29,15 @@ def opt_setup(conv_folder_path, conv_data, override, exists):
          # copy POTCAR from conv
         potcar_path = Path(conv_folder_path / "POTCAR")
         shutil.copy(potcar_path, opt_folder_path)
-        if not override:
-            # copy conv INCAR
-            incar_path = Path(conv_folder_path / "INCAR_CONV")
-            shutil.copy(incar_path, opt_folder_path / "INCAR")
-            # copy conv KPOINTS
-            kpoints_path = Path(conv_folder_path / "KPOINTS_CONV")
-            shutil.copy(kpoints_path, opt_folder_path / "KPOINTS")
     
-    if override:
-        opt_data_path = Path(opt_folder_path / "INCAR")
-        # overwrite with new cutoff value
-        vp.write_incar(opt_data_path,conv_data[3],"INCAR")
-        # make new KPOINTS file
-        vp.write_k_points(opt_data_path,conv_data[:3],"KPOINTS")
-        
+    ## write new INCAR
+    opt_data_path = Path(opt_folder_path / "INCAR")
+    # overwrite with new cutoff value
+    vp.write_incar(opt_data_path,conv_data[3],"INCAR", "opt")
+    # make new KPOINTS file
+    vp.write_k_points(opt_data_path,conv_data[:3],"KPOINTS")
+
+    if override:        
         # new POSCAR file needs to be defined because the program doesn't know where it is
         if not exists:
             print("User inputs chosen, a POSCAR is needed for atom positions.")

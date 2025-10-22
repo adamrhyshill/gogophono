@@ -173,7 +173,7 @@ def process_conv(poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mo
         # function to write new KPOINTS file:
         vp.write_k_points(conv_path, k_point_select, "KPOINTS_CONV")
         # function to make INCAR...
-        vp.write_incar(conv_path, cutoff_select, "INCAR_CONV")
+        vp.write_incar(conv_path, cutoff_select, "INCAR_CONV", "conv")
 
     else:
         print("ERROR: Overlaps found in POSCAR, convergence thresholds will be incorrect.")

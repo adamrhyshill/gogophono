@@ -1,0 +1,58 @@
+ SYSTEM =  Sr2CuWO6 
+
+#  NWRITE =      2    
+#  LPETIM =      F    
+#  ISTART =      1   
+#  ICHARG =      1  
+#  NPAR =        8  
+   NCORE =       12 
+   KPAR  =       1  
+
+ Electronic Relaxation 1  
+   PREC   = Accurate 
+   ALGO   = Normal
+   NELM   = 250      
+   NELMIN = 1  
+   EDIFF  = 1E-06   
+#  INIWAV = 1      
+   GGA    = PS    
+   ISPIN  = 2   
+   HFSCREEN = 0.2
+   LHFCALC = .FALSE.
+   PRECFOCK = Fast
+
+
+ Ionic Relaxation 
+   EDIFFG =  -0.001   
+   NSW    =      100 
+   NBLOCK =      1 
+   KBLOCK =     50  
+   IBRION =      2   
+   ISIF   =      3  
+#  IWAVPR =      1   
+#  ISYM   =      0  
+   LCORR  =      F  
+#  POTIM  =     
+
+ DOS realted values 
+   ISMEAR =     -5  
+   SIGMA  =     0.10  
+
+ Miscellaneous: 
+   LORBIT =     10  
+   LASPH  = .TRUE. 
+
+ DFT+U Calculations: 
+   LDAU   = .FALSE.
+   LDAUTYPE = 2
+   LDAUL  = -1 -1 -1
+   LDAUU  = 0.00 0.00 0.00
+   LDAUJ  = 0.00 0.00 0.00
+   LDAUPRINT = 2
+   LMAXMIX = 4
+
+LEPSILON = .FALSE. 
+LREAL = .FALSE. 
+LCHARG = .FALSE. 
+LWAVE = .FALSE.
+
