@@ -115,14 +115,15 @@ def optimisation_menu():
 
     while True:
         clear_screen()
-        if not override:
-            if validate_conv_dir(convergence_path):
+        if validate_conv_dir(convergence_path):
                 # find convergence values from prior calc
                 conv_values = get_conv_val(convergence_path)
                 conv_loaded = True
                 conv_existing = True
         else:
-            conv_loaded = True
+            conv_existing = False
+            if override:
+                conv_loaded = True
 
         print("\n--- Optimisation Menu ---")
         print("1. Update path to converged calculation folder")
@@ -161,7 +162,8 @@ def optimisation_menu():
                 confirm = False
                 # if values have been overridden - make new files with user inputs
                 if override:
-                    print("Would you like to skip convergence and input your own values? (RISKY)")
+                    print("Override of converged k-point and encut values detected.")
+                    print("Would you like to skip convergence and use your own input values? (RISKY)")
                     # ask for confirmation first
                     if get_confirm():
                         print("Running with user values.")
@@ -178,7 +180,7 @@ def optimisation_menu():
                 if confirm:
                     opt_setup(convergence_path, conv_values, override, conv_existing)
                 else:
-                    print("OPTIMISATION CANCELLED")
+                    print("OPTIMISATION CANCELLED - NO INPUT DATA AVAILABLE")
                 input("Press Enter to continue...")
             case "3":
                 print("Path for optimised calculation: ")
