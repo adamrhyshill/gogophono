@@ -116,10 +116,11 @@ def optimisation_menu():
     while True:
         clear_screen()
         if validate_conv_dir(convergence_path):
+                if not override:
                 # find convergence values from prior calc
-                conv_values = get_conv_val(convergence_path)
-                conv_loaded = True
-                conv_existing = True
+                    conv_values = get_conv_val(convergence_path)
+                    conv_loaded = True
+                    conv_existing = True
         else:
             conv_existing = False
             if override:

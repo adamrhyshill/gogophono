@@ -38,10 +38,11 @@ def opt_setup(conv_folder_path, conv_data, override, exists):
             shutil.copy(kpoints_path, opt_folder_path / "KPOINTS")
     
     if override:
+        opt_data_path = Path(opt_folder_path / "INCAR")
         # overwrite with new cutoff value
-        vp.write_incar(opt_folder_path,conv_data[3],"INCAR")
+        vp.write_incar(opt_data_path,conv_data[3],"INCAR")
         # make new KPOINTS file
-        vp.write_k_points(opt_folder_path,conv_data[:3],"KPOINTS")
+        vp.write_k_points(opt_data_path,conv_data[:3],"KPOINTS")
         
         # new POSCAR file needs to be defined because the program doesn't know where it is
         if not exists:
