@@ -8,7 +8,7 @@ import phonopy_workflow.tools.vasp_parse as vp
 
 JobDirPrefix = "Opt"
 
-RunVASP = r"mpirun -n 12 vasp_std_par"
+RunVASP = r"mpirun -n 12 vasp_std"
 
 if __name__ == "__main__":
     # Check required VASP input files are present.
