@@ -4,28 +4,13 @@ import shutil
 from pathlib import Path
 from phonopy_workflow.io_menu.file_validation import validate_file
 import phonopy_workflow.tools.vasp_parse as vp
+import phonopy_workflow.io_menu.hpc_scripts as hpc
 import pandas as pd
 import os
 import subprocess as sp
 from importlib_resources import files
 
 silent = True
-
-def submit_job(conv_job_path):
-    # absolute path to job folder
-    abs_path = Path(conv_job_path).parent.absolute()
-    # go into folder
-    os.chdir(abs_path)
-    # find job script name
-    job_name = Path(conv_job_path).name
-    # Run sbatch command
-    try:
-        result = sp.run(["sbatch", job_name], check=True, capture_output=True, text=True)
-        print("Job submitted successfully:")
-        print(result.stdout)
-    except sp.CalledProcessError as e:
-        print("Error submitting job:")
-        print(e.stderr)
 
 def conv_setup(poscar_path):
     # template directory for scripts to copy
@@ -58,10 +43,12 @@ def conv_setup(poscar_path):
         if not validate_file(new_poscar_path.with_name("POTCAR"), silent):
             vp.create_potcar(new_poscar_path)
             print("CREATED POTCAR IN CONVERGENCE DIRECTORY")
-            submit_job(sub_job_path)
+            hpc.submit_job(sub_job_path)
 
     else:
         print("OVERLAPPING ATOMS IN POSCAR, CONVERGENCE WILL NOT CONTINUE.")
+        print("CLEANING UP DIRECTORY.")
+        shutil.rmtree(conv_folder_path)
 
 
 def find_k_point_convergence(conv_df, threshold_k, safe_mode):

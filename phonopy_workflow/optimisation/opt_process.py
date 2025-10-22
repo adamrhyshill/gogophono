@@ -3,16 +3,15 @@ import shutil
 
 from pathlib import Path
 from phonopy_workflow.io_menu.file_validation import get_file_path, validate_file
-from phonopy_workflow.tools.vasp_parse import check_poscar, create_potcar
 from importlib_resources import files
 
 import phonopy_workflow.tools.vasp_parse as vp
+import phonopy_workflow.io_menu.hpc_scripts as hpc
 
 silent = True
 
 def opt_setup(conv_folder_path, conv_data, override, exists):
     # template directory for scripts to copy
-    template_dir = files("phonopy_workflow") / "templates" / "vasp_inputs"
     job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
     python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
 
@@ -56,18 +55,20 @@ def opt_setup(conv_folder_path, conv_data, override, exists):
                 print("POSCAR does not exist. Optimisation cannot continue.")
                 return
 
-
     # copy opt job file (OR MAKE ONE - LESS TEMPLATES)
     opt_job_path = Path(job_template_dir / "opt_python_CSF4.sub")
     shutil.copy(opt_job_path, opt_folder_path)
+    sub_job_path = Path(opt_folder_path / "opt_python_CSF4.sub")
 
     # copy python script
     python_template_path = Path(python_template_dir / "run_opt.py")
     shutil.copy(python_template_path, opt_folder_path)
     
     # check if folder contains POSCAR, POTCAR
-    if check_poscar(new_poscar_path):
+    if vp.check_poscar(new_poscar_path):
         print("FOLDER SET UP FOR OPTIMISATION")
-        ## submit job here - issues with paths need to be resolved first
+        hpc.submit_job(sub_job_path)
     else:
         print("OVERLAPPING ATOMS IN POSCAR, OPTIMISATION WILL NOT CONTINUE.")
+        print("CLEANING UP DIRECTORY.")
+        shutil.rmtree(opt_folder_path)

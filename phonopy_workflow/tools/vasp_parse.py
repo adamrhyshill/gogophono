@@ -1,5 +1,6 @@
 import math
 import re
+import os
 import numpy as np
 import shutil
 from pathlib import Path
@@ -472,3 +473,36 @@ def write_incar(path, cutoff, name):
     with open(incar_path, 'w') as file:
         for key, value in incar_data.items():
             file.write(f'{key}={value}\n')
+
+def check_complete(file_path = r"OUTCAR"):
+    """
+    Inspects an OUTCAR file and (crudely!) determines whether a VASP job has finished cleanly.
+    
+    Params:
+       file_path -- path to an OUTCAR-format file (default: OUTCAR)
+    
+    Returns:
+       Number of ionic steps N if the calculation completed, or -1 otherwise.
+    """
+    
+    # If file_path does not exist, assume VASP failed to start.
+    
+    if not os.path.isfile(file_path):
+        return -1
+    
+    num_steps = 0
+    
+    if os.path.isfile(file_path):
+        with open(file_path, 'r') as input_reader:
+            for line in input_reader:
+               if "LOOP+" in line:
+                   # Identify ionic steps by the "LOOP+" string.
+                   
+                   num_steps += 1
+               
+               elif "Voluntary context switches" in line:
+                   # Unless a user does something strange this string _should_ only appear in the last line of the OUTCAR.
+                   
+                   return num_steps
+    
+    return -1
