@@ -10,6 +10,7 @@ import phonopy_workflow.io_menu.hpc_scripts as hpc
 
 silent = True
 
+
 def opt_setup(conv_folder_path, conv_data, override, exists):
     # template directory for scripts to copy
     job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
@@ -26,18 +27,18 @@ def opt_setup(conv_folder_path, conv_data, override, exists):
         # copy POSCAR from conv
         new_poscar_path = Path(conv_folder_path / "POSCAR")
         shutil.copy(new_poscar_path, opt_folder_path)
-         # copy POTCAR from conv
+        # copy POTCAR from conv
         potcar_path = Path(conv_folder_path / "POTCAR")
         shutil.copy(potcar_path, opt_folder_path)
-    
+
     ## write new INCAR
     opt_data_path = Path(opt_folder_path / "INCAR")
     # overwrite with new cutoff value
-    vp.write_incar(opt_data_path,conv_data[3],"INCAR", "opt")
+    vp.write_incar(opt_data_path, conv_data[3], "INCAR", "opt")
     # make new KPOINTS file
-    vp.write_k_points(opt_data_path,conv_data[:3],"KPOINTS")
+    vp.write_k_points(opt_data_path, conv_data[:3], "KPOINTS")
 
-    if override:        
+    if override:
         # new POSCAR file needs to be defined because the program doesn't know where it is
         if not exists:
             print("User inputs chosen, a POSCAR is needed for atom positions.")
@@ -58,7 +59,7 @@ def opt_setup(conv_folder_path, conv_data, override, exists):
     # copy python script
     python_template_path = Path(python_template_dir / "run_opt.py")
     shutil.copy(python_template_path, opt_folder_path)
-    
+
     # check if folder contains POSCAR, POTCAR
     if vp.check_poscar(new_poscar_path):
         print("FOLDER SET UP FOR OPTIMISATION")

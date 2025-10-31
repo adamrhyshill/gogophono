@@ -1,23 +1,35 @@
 import os
 from pathlib import Path
+
 ## internal functions
 from phonopy_workflow.tools.vasp_parse import check_incar, check_poscar
 from phonopy_workflow.tools.common_file_conversion import conversion
-from phonopy_workflow.io_menu.file_validation import get_file_path, validate_file, validate_conv_dir
-from phonopy_workflow.convergence.conv_process import conv_setup, process_conv, get_conv_val
+from phonopy_workflow.io_menu.file_validation import (
+    get_file_path,
+    validate_file,
+    validate_conv_dir,
+)
+from phonopy_workflow.convergence.conv_process import (
+    conv_setup,
+    process_conv,
+    get_conv_val,
+)
 from phonopy_workflow.optimisation.opt_process import opt_setup
 
 silent = True
+
+
 # clear the screen to tidy menu
 def clear_screen():
     # Windows
-    if os.name == 'nt':
-        os.system('cls')
+    if os.name == "nt":
+        os.system("cls")
     # macOS and Linux
     else:
-        os.system('clear')
+        os.system("clear")
 
-# checking that a float has been entered 
+
+# checking that a float has been entered
 def get_float(prompt="Enter a float value: "):
     while True:
         try:
@@ -25,7 +37,8 @@ def get_float(prompt="Enter a float value: "):
         except ValueError:
             print("Invalid input. Please enter a valid number.")
 
-# checking that an int has been entered 
+
+# checking that an int has been entered
 def get_int(prompt="Enter an int value: "):
     while True:
         try:
@@ -33,13 +46,14 @@ def get_int(prompt="Enter an int value: "):
         except ValueError:
             print("Invalid input. Please enter a valid number.")
 
+
 # loop for user confirmation
 def get_confirm():
     while True:
         response = input("Do you want to continue? (y/n): ").strip().lower()
-        if response == 'y':
+        if response == "y":
             return True
-        elif response == 'n':
+        elif response == "n":
             return False
         else:
             print("Invalid input. Please enter 'y' or 'n'.")
@@ -63,7 +77,7 @@ def convergence_menu():
         print("0. Return to main menu \n")
         # print values for cutoffs for reference
         print(f"k-points threshold = {threshold_k} kbar")
-        print(f"Planewave cutoff = {threshold_cut} eV per atom\n")
+        print(f"Planewave cutoff = {threshold_cut} meV per atom\n")
         choice = input("\nChoose a convergence option: ")
 
         match choice:
@@ -81,7 +95,13 @@ def convergence_menu():
                 if validate_file(poscar_path, silent):
                     conv_csv_path = get_file_path("csv containing convergence data")
                     if validate_file(conv_csv_path, silent):
-                        process_conv(poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mode)
+                        process_conv(
+                            poscar_path,
+                            conv_csv_path,
+                            threshold_k,
+                            threshold_cut,
+                            safe_mode,
+                        )
                     else:
                         print("csv path does not exist.")
                 else:
@@ -94,11 +114,17 @@ def convergence_menu():
                     print("Safe mode disabled. First converged value will be used.")
                 else:
                     safe_mode = True
-                    print("Safe mode enabled. All subsequent values must be converged for parameters to be chosen.")
+                    print(
+                        "Safe mode enabled. All subsequent values must be converged for parameters to be chosen."
+                    )
             case "4":
-                threshold_k = get_float("Enter a new value for k-points cutoff (kbar): ")
+                threshold_k = get_float(
+                    "Enter a new value for k-points cutoff (kbar): "
+                )
             case "5":
-                threshold_cut = get_float("Enter a new value for planewaves cutoff (eV/atom): ")
+                threshold_cut = get_float(
+                    "Enter a new value for planewaves cutoff (meV/atom): "
+                )
             case "0":
                 break
             case _:
@@ -116,11 +142,11 @@ def optimisation_menu():
     while True:
         clear_screen()
         if validate_conv_dir(convergence_path):
-                if not override:
+            if not override:
                 # find convergence values from prior calc
-                    conv_values = get_conv_val(convergence_path)
-                    conv_loaded = True
-                    conv_existing = True
+                conv_values = get_conv_val(convergence_path)
+                conv_loaded = True
+                conv_existing = True
         else:
             conv_existing = False
             if override:
@@ -133,11 +159,13 @@ def optimisation_menu():
         print("4. Override k-points choice")
         print("5. Override planewave cutoff")
         print("0. Return to main menu \n")
-        
+
         if conv_loaded:
             # print values for cutoffs for reference
             print(f"Default convergence path = {convergence_path}")
-            print(f"Current k_points = {conv_values[0]}, {conv_values[1]}, {conv_values[2]}")
+            print(
+                f"Current k_points = {conv_values[0]}, {conv_values[1]}, {conv_values[2]}"
+            )
             print(f"Current planewave cutoff (eV) {conv_values[3]}\n")
         else:
             print(f"\nNO CONVERGENCE DATA FOUND IN SELECTED PATH {convergence_path}")
@@ -154,7 +182,9 @@ def optimisation_menu():
                     print("New converged calculation folder selected.")
                     override = False
                 else:
-                    print("Error with converged calculation folder. Please check your results.")
+                    print(
+                        "Error with converged calculation folder. Please check your results."
+                    )
                 input("Press Enter to continue...")
             # setup optimisation
             case "2":
@@ -164,7 +194,9 @@ def optimisation_menu():
                 # if values have been overridden - make new files with user inputs
                 if override:
                     print("Override of converged k-point and encut values detected.")
-                    print("Would you like to skip convergence and use your own input values? (RISKY)")
+                    print(
+                        "Would you like to skip convergence and use your own input values? (RISKY)"
+                    )
                     # ask for confirmation first
                     if get_confirm():
                         print("Running with user values.")
@@ -194,7 +226,9 @@ def optimisation_menu():
                 override = True
                 ## function to edit kpoints file
             case "5":
-                conv_values[3] = get_float("Enter a new value for planewave cutoff (eV): ")
+                conv_values[3] = get_float(
+                    "Enter a new value for planewave cutoff (eV): "
+                )
                 override = True
             case "0":
                 break
