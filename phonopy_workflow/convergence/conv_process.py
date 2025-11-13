@@ -42,9 +42,9 @@ def conv_setup(poscar_path):
     # check if folder contains POSCAR, POTCAR
     if vp.check_poscar(new_poscar_path):
         if not validate_file(new_poscar_path.with_name("POTCAR"), silent):
-            vp.create_potcar(new_poscar_path)
-            print("CREATED POTCAR IN CONVERGENCE DIRECTORY")
-            hpc.submit_job(sub_job_path)
+            if vp.create_potcar(new_poscar_path):
+                print("CREATED POTCAR IN CONVERGENCE DIRECTORY")
+                hpc.submit_job(sub_job_path)
 
     else:
         print("OVERLAPPING ATOMS IN POSCAR, CONVERGENCE WILL NOT CONTINUE.")

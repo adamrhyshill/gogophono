@@ -46,7 +46,9 @@ def opt_setup(conv_folder_path, conv_data, override, exists):
             if validate_file(poscar_path, silent):
                 shutil.copy(poscar_path, opt_folder_path / "POSCAR")
                 new_poscar_path = Path(opt_folder_path / "POSCAR")
-                vp.create_potcar(new_poscar_path)
+                if not vp.create_potcar(new_poscar_path):
+                    print("CANNOT CREATE COMPLETE POTCAR. ABORTING")
+                    return
             else:
                 print("POSCAR does not exist. Optimisation cannot continue.")
                 return

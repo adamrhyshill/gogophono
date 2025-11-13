@@ -7,7 +7,108 @@ from pathlib import Path
 from phonopy_workflow.io_menu.file_validation import validate_file
 
 from importlib_resources import files
+
 silent = True
+
+pref_potcar = {
+    "H": ["H", 1, "1s1", 250.0],
+    "He": ["He", 2, "1s2", 478.896],
+    "Li": ["Li_sv", 3, "1s2 2s1", 499.034],
+    "Be": ["Be", 2, "2s1.99 2p0.01", 247.543],
+    "B": ["B", 3, "2s2 2p1", 318.614],
+    "C": ["C", 4, "2s2 2p2", 400.0],
+    "N": ["N", 5, "2s2 2p3", 400.0],
+    "O": ["O", 6, "2s2 2p4", 400.0],
+    "F": ["F", 7, "2s2 2p5", 400.0],
+    "Ne": ["Ne", 8, "2s2 2p6", 343.606],
+    "Na": ["Na_pv", 7, "2p6 3s1", 259.561],
+    "Mg": ["Mg", 2, "3s2", 200.0],
+    "Al": ["Al", 3, "3s2 3p1", 240.3],
+    "Si": ["Si", 4, "3s2 3p2", 245.345],
+    "P": ["P", 5, "3s2 3p3", 255.04],
+    "S": ["S", 6, "3s2 3p4", 258.689],
+    "Cl": ["Cl", 7, "3s2 3p5", 262.472],
+    "Ar": ["Ar", 8, "3s2 3p6", 266.408],
+    "K": ["K_sv", 9, "3s2 3p6 4s1", 259.264],
+    "Ca": ["Ca_sv", 10, "3s2 3p6 4s2", 266.622],
+    "Sc": ["Sc_sv", 11, "3s2 3p6 3d2 4s1", 222.66],
+    "Ti": ["Ti_sv", 12, "3s2 3p6 3d3 4s1", 274.61],
+    "V": ["V_sv", 13, "3s2 3p6 3d4 4s1", 263.673],
+    "Cr": ["Cr_pv", 12, "3p6 3d5 4s1", 265.681],
+    "Mn": ["Mn_pv", 13, "3p6 3d6 4s1", 269.864],
+    "Fe": ["Fe", 8, "3d7 4s1", 267.882],
+    "Co": ["Co", 9, "3d8 4s1", 267.968],
+    "Ni": ["Ni", 10, "3d9 4s1", 269.532],
+    "Cu": ["Cu", 11, "3d10 4s1", 295.446],
+    "Zn": ["Zn", 12, "3d10 4s2", 276.723],
+    "Ga": ["Ga_d", 13, "3d10 4s2 4p1", 282.691],
+    "Ge": ["Ge_d", 14, "3d10 4s2 4p2", 310.294],
+    "As": ["As", 5, "4s2 4p3", 208.702],
+    "Se": ["Se", 6, "4s2 4p4", 211.555],
+    "Br": ["Br", 7, "4s2 4p5", 216.285],
+    "Kr": ["Kr", 8, "4s2 4p6", 185.331],
+    "Rb": ["Rb_sv", 9, "4s2 4p6 4d0.001 5s0.999", 220.112],
+    "Sr": ["Sr_sv", 10, "4s2 4p6 4d0.001 5s1.999", 229.353],
+    "Y": ["Y_sv", 11, "4s2 4p6 4d2 5s1", 202.626],
+    "Zr": ["Zr_sv", 12, "4s2 4p6 4d3 5s1", 229.898],
+    "Nb": ["Nb_sv", 13, "4s2 4p6 4d4 5s1", 293.235],
+    "Mo": ["Mo_sv", 14, "4s2 4p6 4d5 5s1", 242.676],
+    "Tc": ["Tc_pv", 13, "4p6 4d6 5s1", 263.523],
+    "Ru": ["Ru_pv", 14, "4p6 4d7 5s1", 240.049],
+    "Rh": ["Rh_pv", 15, "4p6 4d8 5s1", 247.408],
+    "Pd": ["Pd", 10, "4d9 5s1", 250.925],
+    "Ag": ["Ag", 11, "4d10 5s1", 249.844],
+    "Cd": ["Cd", 12, "4d10 5s2", 274.336],
+    "In": ["In_d", 13, "4d10 5s2 5p1", 239.211],
+    "Sn": ["Sn_d", 14, "4d10 5s2 5p2", 241.083],
+    "Sb": ["Sb", 5, "5s2 5p3", 172.069],
+    "Te": ["Te", 6, "5s2 5p4", 174.982],
+    "I": ["I", 7, "5s2 5p5", 175.647],
+    "Xe": ["Xe", 8, "5s2 5p6", 153.118],
+    "Cs": ["Cs_sv", 9, "5s2 5p6 6s1", 220.318],
+    "Ba": ["Ba_sv", 10, "5s2 5p6 5d0.01 6s1.99", 187.181],
+    "La": ["La", 11, "4f0.0001 5s2 5p6 5d0.9999 6s2", 219.292],
+    "Ce": ["Ce", 12, "4f1 5s2 5p6 5d1 6s2", 273.042],
+    "Pr": ["Pr_3", 11, "5s2 5p6 5d1 6s2", 181.719],
+    "Nd": ["Nd_3", 11, "5s2 5p6 5d1 6s2", 182.619],
+    "Pm": ["Pm_3", 11, "5s2 5p6 5d1 6s2", 176.959],
+    "Sm": ["Sm_3", 11, "5s2 5p6 5d1 6s2", 177.087],
+    "Eu": ["Eu_2", 8, "5p6 6s2", 99.328],
+    "Gd": ["Gd_3", 9, "5p6 5d1 6s2", 154.332],
+    "Tb": ["Tb_3", 9, "5p6 5d1 6s2", 155.613],
+    "Dy": ["Dy_3", 9, "5p6 5d1 6s2", 155.713],
+    "Ho": ["Ho_3", 9, "5p6 5d1 6s2", 154.137],
+    "Er": ["Er_3", 9, "5p6 5d1 6s2", 155.037],
+    "Tm": ["Tm_3", 9, "5p6 5d1 6s2", 149.221],
+    "Yb": ["Yb_2", 8, "5p6 6s2", 112.578],
+    "Lu": ["Lu_3", 9, "5p6 5d1 6s2", 154.992],
+    "Hf": ["Hf_pv", 10, "5p6 5d3 6s1", 220.334],
+    "Ta": ["Ta_pv", 11, "5p6 5d4 6s1", 223.667],
+    "W": ["W_sv", 14, "5s2 5p6 5d5 6s1", 223.057],
+    "Re": ["Re", 7, "5d6 6s1", 226.216],
+    "Os": ["Os", 8, "5d7 6s1", 228.022],
+    "Ir": ["Ir", 9, "5d8 6s1", 210.864],
+    "Pt": ["Pt", 10, "5d9 6s1", 230.283],
+    "Au": ["Au", 11, "5d10 6s1", 229.943],
+    "Hg": ["Hg", 12, "5d10 6s2", 233.204],
+    "Tl": ["Tl_d", 13, "5d10 6s2 6p1", 237.053],
+    "Pb": ["Pb_d", 14, "5d10 6s2 6p2", 237.835],
+    "Bi": ["Bi_d", 15, "5d10 6s2 6p3", 242.839],
+    "Po": ["Po_d", 16, "5d10 6s2 6p4", 264.565],
+    "At": ["At", 7, "6s2 6p5", 161.43],
+    "Rn": ["Rn", 8, "6s2 6p6", 151.497],
+    "Fr": ["Fr_sv", 9, "6s2 6p6 7s1", 214.54],
+    "Ra": ["Ra_sv", 10, "6s2 6p6 7s2", 237.367],
+    "Ac": ["Ac", 11, "6s2 6p6 6d1 7s2", 172.351],
+    "Th": ["Th", 12, "5f1 6s2 6p6 6d1 7s2", 247.306],
+    "Pa": ["Pa", 13, "5f1 6s2 6p6 6d2 7s2", 252.193],
+    "U": ["U", 14, "5f2 6s2 6p6 6d2 7s2", 252.502],
+    "Np": ["Np", 15, "5f3 6s2 6p6 6d2 7s2", 254.26],
+    "Pu": ["Pu", 16, "5f4 6s2 6p6 6d2 7s2", 254.353],
+    "Am": ["Am", 17, "5f5 6s2 6p6 6d2 7s2", 255.875],
+    "Cm": ["Cm", 18, "5f6 6s2 6p6 6d2 7s2", 257.953],
+    "Cf": ["Cf", 20, "5f8 6s2 6p6 6d2 7s2", 414.614],
+}
 
 
 def parse_incar(filepath):
@@ -52,9 +153,10 @@ def parse_incar(filepath):
                     incar_dict[key] = value
     return incar_dict
 
+
 # extract k_points from existing file
 def parse_k_points(filepath):
-    with open(filepath, 'r') as file:
+    with open(filepath, "r") as file:
         lines = file.readlines()
         # extract kpoints on line 3
         target_line = lines[3]
@@ -115,7 +217,7 @@ def check_all_overlaps(coords, tol=1e-3):
         return True
 
 
-## Create POTCAR for POSCAR
+## Create POTCAR for POSCAR - returns true if successful, false if not
 def create_potcar(poscar_path):
     # find atom types in file - read line 6
     poscar = open(poscar_path, "r")
@@ -134,18 +236,25 @@ def create_potcar(poscar_path):
 
     # specify POTCAR directory location - READ FROM LOCATION IN YAML
     ######
-    potcar_dir = Path("/opt/software/RI/apps/VASP/5.4.4-iomkl-2020.02/pseudopotentials/potpaw_PBE.54/")
+    potcar_dir = Path(
+        "/opt/software/RI/apps/VASP/5.4.4-iomkl-2020.02/pseudopotentials/potpaw_PBE.54/"
+    )
     #####
 
     # copy POTCARs to folder
     for i in range(len(atom_line)):
         # lookup POTCAR by atom type in location
         atom_str = atom_line[i]
+        try:
+            pot_atom_str = pref_potcar[atom_str][0]
+        except KeyError:
+            print("Atom type not found in preferred POTCAR list, using default")
+            pot_atom_str = atom_str
         # path to main pseudopotential folder POTCAR
-        potcar_src = Path(potcar_dir / atom_str / "POTCAR")
+        potcar_src = Path(potcar_dir / pot_atom_str / "POTCAR")
         # path to simulation directory POTCAR
-        potcar_dest = Path(sim_dir / atom_str)
-        
+        potcar_dest = Path(sim_dir / pot_atom_str)
+
         ### will need to handle multiple results if a few POTCAR types exist for a single atom
         try:
             # copy file to location
@@ -153,13 +262,10 @@ def create_potcar(poscar_path):
         except PermissionError:
             # remove files in case of overwrite
             potcar_dest.unlink(missing_ok=True)
-        except FileNotFoundError:
-            # rename to _sv
-            atom_str = atom_line[i] + "_sv"
-            # path to main pseudopotential folder POTCAR
-            potcar_src = Path(potcar_dir / atom_str / "POTCAR")
-            # copy file to location
             shutil.copy(potcar_src, potcar_dest)
+        except FileNotFoundError:
+            print("No default POTCAR for this atom type")
+            return False
 
         # read POTCAR for each atom
         potcar_read = open(potcar_dest, "r")
@@ -170,6 +276,8 @@ def create_potcar(poscar_path):
         # write POTCAR data to combined POTCAR
         potcar_file.writelines(pot_data)
     potcar_file.close()
+    return True
+
 
 # Check INCAR:
 def check_incar(incar_path):
@@ -437,6 +545,7 @@ def generate_kpoint_meshes(b_v, b_norm, k_spacing_max, k_spacing_min, eq_tol=1.0
 
     return kpt_meshes
 
+
 def write_k_points(path, k_points, name):
     # make file with KPOINTS name
     k_path = path.with_name(name)
@@ -444,15 +553,16 @@ def write_k_points(path, k_points, name):
     # check if file exists and delete if so
     if validate_file(k_path, silent):
         k_path.unlink()
-    
+
     # open file for writing
-    k_file = open(k_path,"a")
+    k_file = open(k_path, "a")
 
     k_file.write("Automatic Mesh\n")
     k_file.write("0\n")
     k_file.write("Monkhorst-Pack\n")
     k_file.write(f"{k_points[0]}  {k_points[1]}  {k_points[2]} \n")
     k_file.write("0  0  0 \n")
+
 
 def write_incar(path, cutoff, name, stage):
     # template directory for scripts to copy
@@ -462,7 +572,7 @@ def write_incar(path, cutoff, name, stage):
         template_incar_path = Path(template_dir / "INCAR_conv_mat")
     elif stage == "opt":
         template_incar_path = Path(template_dir / "INCAR_opt_mat")
-    
+
     incar_data = parse_incar(template_incar_path)
     incar_data["ENCUT"] = cutoff
 
@@ -472,41 +582,42 @@ def write_incar(path, cutoff, name, stage):
     # check if file exists and delete if so
     if validate_file(incar_path, silent):
         incar_path.unlink()
-    
-    # write INCAR with converged encut value
-    with open(incar_path, 'w') as file:
-        for key, value in incar_data.items():
-            file.write(f'{key}={value}\n')
 
-def check_complete(file_path = r"OUTCAR"):
+    # write INCAR with converged encut value
+    with open(incar_path, "w") as file:
+        for key, value in incar_data.items():
+            file.write(f"{key}={value}\n")
+
+
+def check_complete(file_path=r"OUTCAR"):
     """
     Inspects an OUTCAR file and (crudely!) determines whether a VASP job has finished cleanly.
-    
+
     Params:
        file_path -- path to an OUTCAR-format file (default: OUTCAR)
-    
+
     Returns:
        Number of ionic steps N if the calculation completed, or -1 otherwise.
     """
-    
+
     # If file_path does not exist, assume VASP failed to start.
-    
+
     if not os.path.isfile(file_path):
         return -1
-    
+
     num_steps = 0
-    
+
     if os.path.isfile(file_path):
-        with open(file_path, 'r') as input_reader:
+        with open(file_path, "r") as input_reader:
             for line in input_reader:
-               if "LOOP+" in line:
-                   # Identify ionic steps by the "LOOP+" string.
-                   
-                   num_steps += 1
-               
-               elif "Voluntary context switches" in line:
-                   # Unless a user does something strange this string _should_ only appear in the last line of the OUTCAR.
-                   
-                   return num_steps
-    
+                if "LOOP+" in line:
+                    # Identify ionic steps by the "LOOP+" string.
+
+                    num_steps += 1
+
+                elif "Voluntary context switches" in line:
+                    # Unless a user does something strange this string _should_ only appear in the last line of the OUTCAR.
+
+                    return num_steps
+
     return -1
