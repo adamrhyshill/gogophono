@@ -3,6 +3,7 @@ import re
 import os
 import numpy as np
 import shutil
+import argparse
 from pathlib import Path
 from phonopy_workflow.io_menu.file_validation import validate_file
 
@@ -621,3 +622,19 @@ def check_complete(file_path=r"OUTCAR"):
                     return num_steps
 
     return -1
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run specific functions")
+    parser.add_argument("command", choices=["potcar", "poscar"], help="Function to run")
+    parser.add_argument("path", help="path to input POSCAR")
+    args = parser.parse_args()
+
+    if args.command == "potcar":
+        create_potcar(args.path)
+    elif args.command == "poscar":
+        check_poscar(args.path)
+
+
+if __name__ == "__main__":
+    main()
