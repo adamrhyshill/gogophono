@@ -318,7 +318,7 @@ def conversion(batch=False, file_path=""):
         file_out = file_write(atom_data, file_out_name, file_ext, input_path)
     # function for pymatgen instead
     else:
-        file_out = cif_convert(atom_data, input_path)
+        file_out = cif_convert(input_path)
     print("Output file written to ", file_out)
 
     ## function to check if POSCAR needs to be symmetrized
