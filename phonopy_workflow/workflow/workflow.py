@@ -31,7 +31,7 @@ def cif_convert_batch(CIF_dir):
         os.mkdir(dir_name)
         # copy cif into folder
         shutil.copy(file_name, dest_name)
-        common_file_conversion.conversion(batch=False, file_path=dest_name)
+        common_file_conversion.conversion(batch=True, file_path=dest_name)
 
     # make subfolders
     # make POSCARs
