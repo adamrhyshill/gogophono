@@ -1,11 +1,11 @@
 from setuptools import setup, find_packages
 
 setup(
-    name="phonopy_workflow",
+    name="gogophono",
     version="0.1.0",
     packages=find_packages(),
     include_package_data=True,
-    package_data={"phonopy_workflow": ["templates/*"]},
+    package_data={"gogophono": ["templates/*"]},
     entry_points={"console_scripts": ["gogophono=phonopy_workflow.main:main"]},
     install_requires=[
         "ase",

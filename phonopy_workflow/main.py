@@ -15,6 +15,7 @@ from phonopy_workflow.convergence.conv_process import (
     get_conv_val,
 )
 from phonopy_workflow.optimisation.opt_process import opt_setup
+from phonopy_workflow.workflow.workflow import cif_convert_batch
 
 silent = True
 
@@ -434,6 +435,8 @@ def workflow_menu():
         match choice:
             case "1":
                 print("Batch calc for CIFs")
+                cif_dir = get_file_path("dir containing CIFs")
+                cif_convert_batch(cif_dir)
                 # call function to run through entire folder of CIFs
                 # set up convergence and optimisation?
             case "2":
