@@ -1,5 +1,6 @@
 import pathlib
 from pathlib import Path
+from phonopy_workflow.tools import common_file_conversion
 import os
 import shutil
 
@@ -30,7 +31,7 @@ def cif_convert_batch(CIF_dir):
         os.mkdir(dir_name)
         # copy cif into folder
         shutil.copy(file_name, dest_name)
-        # convert to cif
+        common_file_conversion.conversion(batch=False, file_path=dest_name)
 
     # make subfolders
     # make POSCARs
