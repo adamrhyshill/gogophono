@@ -424,17 +424,26 @@ def workflow_menu():
     while True:
         clear_screen()
         print("\n--- Workflow Menu ---")
-        print("1. Check status.")
-        print("2. Construct workflow.")
+        print("1. Batch calc CIFs")
+        print("2. Batch calc POSCARs")
+        print("3. Check status.")
+        print("4. Construct workflow.")
         print("0. Return to main menu")
         choice = input("\nChoose a workflow menu option: ")
 
         match choice:
             case "1":
+                print("Batch calc for CIFs")
+                # call function to run through entire folder of CIFs
+                # set up convergence and optimisation?
+            case "2":
+                print("Batch calc for POSCARs")
+                # ditto but skip the first step of generating the POSCARs?
+            case "3":
                 print("Check status. ")
                 # go through calculations and see what stage has been reached
                 # look for output files of convergence, optimisation, phonons etc.
-            case "2":
+            case "4":
                 print("Construct workflow. ")
                 # some intuitive way of building a workflow of multiple stages
                 # somehow allow it to construct dependant jobs etc.

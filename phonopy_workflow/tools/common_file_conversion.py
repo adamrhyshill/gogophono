@@ -7,7 +7,7 @@ from phonopy_workflow.io_menu.file_validation import get_file_path
 ## intended to copy code into ichor for new options
 
 
-def path_find_and_read():
+def path_find_and_read(batch=False, file_path=""):
     """Find and read data into ASE atom object
 
     Returns:
@@ -102,31 +102,41 @@ def path_find_and_read():
         "xyz",
     ]
 
-    # check file path exists and contains data
-    # loop to continue searching until input is accepted
-    correct_response = False
-    while not correct_response:
-        print("Accepted formats are: ", read_format)
-        try:
-            file_path = get_file_path("file conversion input")
-            if os.path.exists(file_path) and os.stat(file_path).st_size > 0:
-                print("\n" + "Input file found. Reading data.\n")
-                try:
-                    loaded_atoms = io.read(file_path)
-                    print("Input file read in as atoms object.\n")
-                    correct_response = True
-                except io.formats.UnknownFileTypeError and ValueError:
-                    print("ERROR! Unsupported file format chosen for input file.\n")
+    if not batch:
+        # check file path exists and contains data
+        # loop to continue searching until input is accepted
+        correct_response = False
+        while not correct_response:
+            print("Accepted formats are: ", read_format)
+            try:
+                file_path = get_file_path("file conversion input")
+                if os.path.exists(file_path) and os.stat(file_path).st_size > 0:
+                    print("\n" + "Input file found. Reading data.\n")
+                    try:
+                        loaded_atoms = io.read(file_path)
+                        print("Input file read in as atoms object.\n")
+                        correct_response = True
+                    except io.formats.UnknownFileTypeError and ValueError:
+                        print("ERROR! Unsupported file format chosen for input file.\n")
+                        correct_response = False
+                else:
+                    print(
+                        "\n"
+                        + "ERROR: Input file not found or is empty. Please check your file path.\n"
+                    )
                     correct_response = False
-            else:
-                print(
-                    "\n"
-                    + "ERROR: Input file not found or is empty. Please check your file path.\n"
-                )
+            except OSError:
+                print("\nERROR: Critical error with file. Please check your input.\n")
                 correct_response = False
-        except OSError:
-            print("\nERROR: Critical error with file. Please check your input.\n")
-            correct_response = False
+
+    else:
+        try:
+            loaded_atoms = io.read(file_path)
+            print("Input file read in as atoms object.\n")
+            correct_response = True
+        except io.formats.UnknownFileTypeError and ValueError:
+            print("ERROR! Unsupported file format chosen for input file.\n")
+            return
 
     # returns path
     print("Input file is", file_path)
@@ -277,22 +287,35 @@ def file_write(atom_data, file_format, file_format_str, input_path):
     return out_path
 
 
+def cif_convert(atom_data, input_path):
+    print("WRITE POSCAR USING PYMATGEN INSTEAD OF ASE")
+
+
 def symmetrise_poscar(poscar_path):
     print("DO SOMETHING WITH POSCAR")
 
 
 #### MAIN PROGRAM, triggers functions
-def conversion():
+def conversion(batch=False, file_path=""):
     # input path
-    input_path, atom_data = path_find_and_read()
+    input_path, atom_data = path_find_and_read(batch, file_path)
 
     # SELECT OUTPUT FORMAT
-    file_out_name, file_ext = parse_formats()
+    if not batch:
+        file_out_name, file_ext = parse_formats(batch)
+    else:
+        file_out_name = "vasp"
+        file_ext = "vasp"
 
     # FUNCTION TO WRITE DATA INTO OUTPUT
-    file_out = file_write(atom_data, file_out_name, file_ext, input_path)
+    # ASE can't handle symmetry well - use pymatgen for CIFs
+    if input_path.suffix != ".cif":
+        file_out = file_write(atom_data, file_out_name, file_ext, input_path)
+    # function for pymatgen instead
+    else:
+        file_out = cif_convert(atom_data, input_path)
     print("Output file written to ", file_out)
 
     ## function to check if POSCAR needs to be symmetrized
-    if file_ext == "POSCAR":
+    if file_ext == "poscar":
         symmetrise_poscar(file_out)
