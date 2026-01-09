@@ -1,5 +1,7 @@
 import os
 from ase import io
+from pathlib import Path
+from pymatgen.core import Structure
 
 from phonopy_workflow.io_menu.file_validation import get_file_path
 
@@ -287,8 +289,11 @@ def file_write(atom_data, file_format, file_format_str, input_path):
     return out_path
 
 
-def cif_convert(atom_data, input_path):
+def cif_convert(input_path):
     print("WRITE POSCAR USING PYMATGEN INSTEAD OF ASE")
+    s = Structure.from_file(input_path)
+    out_path = Path(input_path).with_name("POSCAR")
+    s.to(fmt="poscar", filename=out_path)
 
 
 def symmetrise_poscar(poscar_path):
