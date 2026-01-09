@@ -23,8 +23,8 @@ def cif_convert_batch(CIF_dir):
     file_list = find_files(CIF_dir, "cif")
 
     for i in range(len(file_list)):
-        file_name = file_list[i].name
-        dir_name = file_list[i].stem
+        file_name = Path(file_list[i].name)
+        dir_name = Path(file_list[i].stem)
         dest_name = Path(dir_name / file_name)
         # make folder
         os.mkdir(dir_name)
