@@ -565,14 +565,20 @@ def write_k_points(path, k_points, name):
     k_file.write("0  0  0 \n")
 
 
-def write_incar(path, cutoff, name, stage):
+def write_incar(path, cutoff, name, stage, mode):
     # template directory for scripts to copy
     template_dir = files("phonopy_workflow") / "templates" / "vasp_inputs"
     # copy initial INCAR - WILL NEED TO UPDATE THIS FOR GENERALITY
     if stage == "conv":
-        template_incar_path = Path(template_dir / "INCAR_conv_mat")
+        if mode == "mol":
+            template_incar_path = Path(template_dir / "INCAR_conv_mol")
+        elif mode == "mat":
+            template_incar_path = Path(template_dir / "INCAR_conv_mat")
     elif stage == "opt":
-        template_incar_path = Path(template_dir / "INCAR_opt_mat")
+        if mode == "mol":
+            template_incar_path = Path(template_dir / "INCAR_opt_mol")
+        elif mode == "mat":
+            template_incar_path = Path(template_dir / "INCAR_opt_mat")
 
     incar_data = parse_incar(template_incar_path)
     incar_data["ENCUT"] = cutoff

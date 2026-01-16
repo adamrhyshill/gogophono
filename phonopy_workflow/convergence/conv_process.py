@@ -10,10 +10,10 @@ import os
 import subprocess as sp
 from importlib_resources import files
 
-silent = True
+from phonopy_workflow.main import silent, struct_mode
 
 
-def conv_setup(poscar_path):
+def conv_setup(poscar_path, mode):
     # template directory for scripts to copy
     template_dir = files("phonopy_workflow") / "templates" / "vasp_inputs"
     job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
@@ -29,7 +29,10 @@ def conv_setup(poscar_path):
     new_poscar_path = Path(conv_folder_path / "POSCAR")
     shutil.copy(poscar_path, conv_folder_path)
     # copy initial INCAR
-    incar_path = Path(template_dir / "INCAR_conv_mat")
+    if mode == "mol":
+        incar_path = Path(template_dir / "INCAR_conv_mol")
+    elif mode == "mat":
+        incar_path = Path(template_dir / "INCAR_conv_mat")
     shutil.copy(incar_path, conv_folder_path / "INCAR")
     # copy job file
     conv_job_path = Path(job_template_dir / "convergence_python_CSF4.sub")
@@ -194,7 +197,7 @@ def process_conv(poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mo
         # function to write new KPOINTS file:
         vp.write_k_points(conv_path, k_point_select, "KPOINTS_CONV")
         # function to make INCAR...
-        vp.write_incar(conv_path, cutoff_select, "INCAR_CONV", "conv")
+        vp.write_incar(conv_path, cutoff_select, "INCAR_CONV", "conv", struct_mode)
 
     else:
         print(

@@ -8,7 +8,7 @@ from importlib_resources import files
 import phonopy_workflow.tools.vasp_parse as vp
 import phonopy_workflow.io_menu.hpc_scripts as hpc
 
-silent = True
+from phonopy_workflow.main import silent, struct_mode
 
 
 def opt_setup(conv_folder_path, conv_data, override, exists):
@@ -34,7 +34,7 @@ def opt_setup(conv_folder_path, conv_data, override, exists):
     ## write new INCAR
     opt_data_path = Path(opt_folder_path / "INCAR")
     # overwrite with new cutoff value
-    vp.write_incar(opt_data_path, conv_data[3], "INCAR", "opt")
+    vp.write_incar(opt_data_path, conv_data[3], "INCAR", "opt", struct_mode)
     # make new KPOINTS file
     vp.write_k_points(opt_data_path, conv_data[:3], "KPOINTS")
 

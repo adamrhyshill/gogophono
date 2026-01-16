@@ -8,9 +8,10 @@ import pandas as pd
 import os
 import subprocess as sp
 
-from phonopy_workflow.main import silent
+from phonopy_workflow.main import silent, struct_mode
 
 from importlib_resources import files
+
 
 def submit_job(conv_job_path):
     # absolute path to job folder
@@ -21,16 +22,19 @@ def submit_job(conv_job_path):
     job_name = Path(conv_job_path).name
     # Run sbatch command
     try:
-        result = sp.run(["sbatch", job_name], check=True, capture_output=True, text=True)
+        result = sp.run(
+            ["sbatch", job_name], check=True, capture_output=True, text=True
+        )
         print("Job submitted successfully:")
         print(result.stdout)
     except sp.CalledProcessError as e:
         print("Error submitting job:")
         print(e.stderr)
 
+
 def conv_setup(poscar_path):
     # template directory for scripts to copy
-    template_dir = files("phonopy_workflow") / "templates" 
+    template_dir = files("phonopy_workflow") / "templates"
     job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
     python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
 
@@ -68,60 +72,80 @@ def conv_setup(poscar_path):
 def find_k_point_convergence(conv_df, threshold_k, safe_mode):
     # process df to find lowest kpoints with acceptable conv
     # Filter rows where column 'relative_p_ext [kbar]' has negative values
-    negative_values = conv_df[conv_df['relative_p_ext [kbar]'] < 0]
+    negative_values = conv_df[conv_df["relative_p_ext [kbar]"] < 0]
     count_neg = negative_values.shape[0]
-    print("Warning!",count_neg, "negative values found compared to max k-points.")
+    print("Warning!", count_neg, "negative values found compared to max k-points.")
     print("Check convergence result carefully.")
     print(negative_values)
-        
+
     if safe_mode:
         # Check if all values after each index are below the threshold
         for i in range(len(conv_df)):
-            if conv_df.loc[i, 'relative_p_ext [kbar]'] < threshold_k and (conv_df.loc[i+1:, 'relative_p_ext [kbar]'] < threshold_k).all():
+            if (
+                conv_df.loc[i, "relative_p_ext [kbar]"] < threshold_k
+                and (conv_df.loc[i + 1 :, "relative_p_ext [kbar]"] < threshold_k).all()
+            ):
                 first_valid_k_points = conv_df.loc[[i]]
                 print(first_valid_k_points)
-                k_points = first_valid_k_points[['nk_1', 'nk_2', 'nk_3']].iloc[0].tolist()
+                k_points = (
+                    first_valid_k_points[["nk_1", "nk_2", "nk_3"]].iloc[0].tolist()
+                )
                 break
         else:
-            print("No value meets the condition. Check convergence achieved for reference, or run without safe_mode (risky).")
+            print(
+                "No value meets the condition. Check convergence achieved for reference, or run without safe_mode (risky)."
+            )
     else:
         # Find the first row where column 'relative_p_ext [kbar]' is less than the threshold
-        first_valid_k_points = conv_df[conv_df['relative_p_ext [kbar]'] < threshold_k].head(1)
+        first_valid_k_points = conv_df[
+            conv_df["relative_p_ext [kbar]"] < threshold_k
+        ].head(1)
         print(first_valid_k_points)
-        k_points = first_valid_k_points[['nk_1', 'nk_2', 'nk_3']].iloc[0].tolist()
-    
+        k_points = first_valid_k_points[["nk_1", "nk_2", "nk_3"]].iloc[0].tolist()
+
     print(k_points)
     return k_points
+
 
 def find_cutoff_convergence(conv_df, threshold_cut, safe_mode):
     # process df to find lowest cutoff with acceptable conv
     # Filter rows where column 'relative E_0 [eV / atom]' has negative values
-    negative_values = conv_df[conv_df['relative E_0 [eV / atom]'] < 0]
+    negative_values = conv_df[conv_df["relative E_0 [eV / atom]"] < 0]
     count_neg = negative_values.shape[0]
-    print("Warning!",count_neg, "negative values found compared to max cutoff.")
+    print("Warning!", count_neg, "negative values found compared to max cutoff.")
     print("Check convergence result carefully.")
     print(negative_values)
-      
+
     if safe_mode:
         # Check if all values after each index are below the threshold
-        clean_conv_df = conv_df.dropna(subset=['relative E_0 [eV / atom]'])
-        
+        clean_conv_df = conv_df.dropna(subset=["relative E_0 [eV / atom]"])
+
         for i in range(len(clean_conv_df)):
-            if clean_conv_df.loc[i, 'relative E_0 [eV / atom]'] < threshold_cut and (clean_conv_df.loc[i+1:, 'relative E_0 [eV / atom]'] < threshold_cut).all():
+            if (
+                clean_conv_df.loc[i, "relative E_0 [eV / atom]"] < threshold_cut
+                and (
+                    clean_conv_df.loc[i + 1 :, "relative E_0 [eV / atom]"]
+                    < threshold_cut
+                ).all()
+            ):
                 first_valid_cutoff = clean_conv_df.loc[[i]]
                 print(first_valid_cutoff)
                 # Extract the value from row 1, column 'relative E_0 [eV / atom]'
-                cutoff = float(first_valid_cutoff.iloc[0]['Cutoff [eV]'])
+                cutoff = float(first_valid_cutoff.iloc[0]["Cutoff [eV]"])
                 break
         else:
-            print("No value meets the condition. Check convergence achieved for reference, or run without safe_mode (risky).")
+            print(
+                "No value meets the condition. Check convergence achieved for reference, or run without safe_mode (risky)."
+            )
     else:
         # Find the first row where column 'relative E_0 [eV / atom]' is less than the threshold
-        first_valid_cutoff = conv_df[conv_df['relative E_0 [eV / atom]'] < threshold_cut].head(1)
+        first_valid_cutoff = conv_df[
+            conv_df["relative E_0 [eV / atom]"] < threshold_cut
+        ].head(1)
         print(first_valid_cutoff)
         # Extract the value from row 1, column 'relative E_0 [eV / atom]'
-        cutoff = float(first_valid_cutoff.iloc[0]['Cutoff [eV]'])
-    
+        cutoff = float(first_valid_cutoff.iloc[0]["Cutoff [eV]"])
+
     print(cutoff)
     return cutoff
 
@@ -144,7 +168,7 @@ def process_conv(poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mo
         conv_df_kpoint_const = conv_df_kpoints["p_ext [kbar]"].iloc[-1]
         conv_df_kpoint_vol = conv_df_kpoints["p_ext [kbar]"]
         conv_df_kpoints = conv_df_kpoint_vol - conv_df_kpoint_const
-    
+
         # find max cutoff for cutoff convergence and min k_points
         max_cut = conv_df["Cutoff [eV]"].max()
         min_kx = conv_df["nk_1"].min()
@@ -165,9 +189,9 @@ def process_conv(poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mo
         ) / num_atoms
 
         # values relative to max k
-        conv_df['relative_p_ext [kbar]'] = conv_df_kpoints
+        conv_df["relative_p_ext [kbar]"] = conv_df_kpoints
         # values relative to max cut
-        conv_df['relative E_0 [eV / atom]'] = conv_df_subtracted
+        conv_df["relative E_0 [eV / atom]"] = conv_df_subtracted
 
         # save as new dataframe
         full_df_path = Path(conv_path).with_name("full_conv.csv")
@@ -183,8 +207,9 @@ def process_conv(poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mo
         # function to write new KPOINTS file:
         vp.write_k_points(conv_path, k_point_select)
         # function to make INCAR...
-        vp.write_incar(conv_path, cutoff_select)
+        vp.write_incar(conv_path, cutoff_select, "INCAR", "conv", struct_mode)
     else:
-        print("ERROR: Overlaps found in POSCAR, convergence thresholds will be incorrect.")
+        print(
+            "ERROR: Overlaps found in POSCAR, convergence thresholds will be incorrect."
+        )
         print("Please check your POSCAR file is valid.")
-

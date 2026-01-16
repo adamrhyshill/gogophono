@@ -23,6 +23,7 @@ from phonopy_workflow.workflow.workflow import (
 )
 
 silent = True
+struct_mode = "mol"
 
 
 # clear the screen to tidy menu
@@ -91,7 +92,7 @@ def convergence_menu():
                 print("Set up convergence calculation: ")
                 poscar_path = get_file_path("POSCAR for convergence calc")
                 if validate_file(poscar_path, silent):
-                    conv_setup(poscar_path)
+                    conv_setup(poscar_path, struct_mode)
                 else:
                     print("POSCAR does not exist.")
                 input("Press Enter to continue...")
@@ -444,10 +445,12 @@ def workflow_menu():
                 cif_dir = get_file_path("dir containing CIFs")
                 cif_convert_batch(cif_dir)
                 POSCAR_convert_batch(cif_dir)
+                input("Press Enter to continue...")
             case "2":
                 print("Batch convergence submit for POSCARs")
                 poscar_parent_dir = get_file_path("Parent dir containing POSCARs")
                 POSCAR_convert_batch(poscar_parent_dir)
+                input("Press Enter to continue...")
             case "3":
                 print("Batch calculate convergence thresholds")
                 parent_dir = get_file_path("Parent dir containing converged calcs")
