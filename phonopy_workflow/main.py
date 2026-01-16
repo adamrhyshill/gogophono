@@ -92,7 +92,7 @@ def convergence_menu():
                 print("Set up convergence calculation: ")
                 poscar_path = get_file_path("POSCAR for convergence calc")
                 if validate_file(poscar_path, silent):
-                    conv_setup(poscar_path, struct_mode)
+                    conv_setup(poscar_path, struct_mode, silent)
                 else:
                     print("POSCAR does not exist.")
                 input("Press Enter to continue...")
@@ -108,6 +108,7 @@ def convergence_menu():
                             threshold_k,
                             threshold_cut,
                             safe_mode,
+                            struct_mode,
                         )
                     else:
                         print("csv path does not exist.")
@@ -218,7 +219,14 @@ def optimisation_menu():
                         confirm = True
                 # will only go ahead if confirmation given
                 if confirm:
-                    opt_setup(convergence_path, conv_values, override, conv_existing)
+                    opt_setup(
+                        convergence_path,
+                        conv_values,
+                        override,
+                        conv_existing,
+                        struct_mode,
+                        silent,
+                    )
                 else:
                     print("OPTIMISATION CANCELLED - NO INPUT DATA AVAILABLE")
                 input("Press Enter to continue...")

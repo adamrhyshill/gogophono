@@ -8,10 +8,8 @@ from importlib_resources import files
 import phonopy_workflow.tools.vasp_parse as vp
 import phonopy_workflow.io_menu.hpc_scripts as hpc
 
-from phonopy_workflow.main import silent, struct_mode
 
-
-def opt_setup(conv_folder_path, conv_data, override, exists):
+def opt_setup(conv_folder_path, conv_data, override, exists, struct_mode, silent):
     # template directory for scripts to copy
     job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
     python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
