@@ -3,7 +3,7 @@ from pathlib import Path
 
 ## internal functions
 from phonopy_workflow.tools.vasp_parse import check_incar, check_poscar
-from phonopy_workflow.tools.common_file_conversion import conversion
+from phonopy_workflow.tools.common_file_conversion import conversion, extract_confs
 from phonopy_workflow.io_menu.file_validation import (
     get_file_path,
     validate_file,
@@ -430,10 +430,20 @@ def tools_menu():
             case "6":
                 print("Convert between common file types: ")
                 conversion()
+            case "7":
+                print("Extract all unique molecules for gas phase calc.")
+                path = get_file_path("CIF to extract molecules")
+                # if file exists, try reading INCAR
+                if validate_file(path, silent):
+                    extract_confs(path)
+                else:
+                    print("CIF does not exist.")
+                input("Press Enter to continue...")
             case "0":
                 break
             case _:
                 print("\nERROR: Invalid choice in tools menu.")
+                input("Press Enter to continue...")
 
 
 def workflow_menu():
