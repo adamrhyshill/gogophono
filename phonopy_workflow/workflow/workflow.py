@@ -3,7 +3,7 @@ from pathlib import Path
 from phonopy_workflow.tools import common_file_conversion
 from phonopy_workflow.convergence import conv_process
 import os
-import tqdm
+from tqdm import tqdm
 import shutil
 
 
