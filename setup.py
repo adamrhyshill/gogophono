@@ -9,6 +9,8 @@ setup(
     entry_points={"console_scripts": ["gogophono=phonopy_workflow.main:main"]},
     install_requires=[
         "ase",
+        "tqdm",
+        "pymatgen",
         "numpy>=1.21.0,<2.0.0",
         "pandas>=1.3.0",
         "matplotlib",

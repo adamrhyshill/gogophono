@@ -1,7 +1,9 @@
 import os
 from ase import io
 from pathlib import Path
-from pymatgen.core import Structure
+from pymatgen.core import Structure, Molecule
+from pymatgen.analysis.molecule_structure_comparator import MoleculeStructureComparator
+from pymatgen.io.cif import CifWriter
 
 from phonopy_workflow.io_menu.file_validation import get_file_path
 
@@ -261,6 +263,28 @@ def parse_formats():
     return chosen_format, format_ext
 
 
+# pull all conformers out of a solid and put in gas phase box
+# good for building single point calcs for Elatt intra and inter
+def extract_confs(input_struct):
+    file_out = Path(input_struct).stem
+    structure = Structure.from_file(input_struct)
+    # Extract molecular fragments
+    molecule_groups = structure.get_molecule_groups()
+    msc = MoleculeStructureComparator()
+    unique_molecules = []
+    # find all unique molecules
+    for mol in molecule_groups:
+        if not any(msc.are_equal(mol, u) for u in unique_molecules):
+            unique_molecules.append(mol)
+    # write all unique molecules
+    for i, mol in enumerate(unique_molecules):
+        cif_out = str(file_out) + f"_{i}_" + ".cif"
+        poscar_out = str(file_out) + f"_{i}_" + ".poscar"
+        supercell = mol.get_boxed_structure(30, 30, 30)
+        supercell = Structure.to(supercell, fmt="CIF", filename=cif_out)
+        supercell = Structure.to(supercell, fmt="poscar", filename=poscar_out)
+
+
 ## Write Function
 def file_write(atom_data, file_format, file_format_str, input_path):
     """write function, creats output file
@@ -290,10 +314,11 @@ def file_write(atom_data, file_format, file_format_str, input_path):
 
 
 def cif_convert(input_path):
-    print("WRITE POSCAR USING PYMATGEN INSTEAD OF ASE")
+    print("Creating POSCAR from CIF with pymatgen")
     s = Structure.from_file(input_path)
     out_path = Path(input_path).with_name("POSCAR")
     s.to(fmt="poscar", filename=out_path)
+    return out_path
 
 
 def symmetrise_poscar(poscar_path):
@@ -301,7 +326,7 @@ def symmetrise_poscar(poscar_path):
 
 
 #### MAIN PROGRAM, triggers functions
-def conversion(batch=False, file_path=""):
+def conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
     # input path
     input_path, atom_data = path_find_and_read(batch, file_path)
 
@@ -309,8 +334,8 @@ def conversion(batch=False, file_path=""):
     if not batch:
         file_out_name, file_ext = parse_formats(batch)
     else:
-        file_out_name = "vasp"
-        file_ext = "vasp"
+        file_out_name = fmt_out
+        file_ext = fmt_out
 
     # FUNCTION TO WRITE DATA INTO OUTPUT
     # ASE can't handle symmetry well - use pymatgen for CIFs
@@ -322,5 +347,5 @@ def conversion(batch=False, file_path=""):
     print("Output file written to ", file_out)
 
     ## function to check if POSCAR needs to be symmetrized
-    if file_ext == "poscar":
-        symmetrise_poscar(file_out)
+    # if file_ext == "poscar":
+    #    symmetrise_poscar(file_out)

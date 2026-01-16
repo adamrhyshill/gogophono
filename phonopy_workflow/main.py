@@ -15,7 +15,12 @@ from phonopy_workflow.convergence.conv_process import (
     get_conv_val,
 )
 from phonopy_workflow.optimisation.opt_process import opt_setup
-from phonopy_workflow.workflow.workflow import cif_convert_batch
+from phonopy_workflow.workflow.workflow import (
+    cif_convert_batch,
+    POSCAR_convert_batch,
+    convergence_batch,
+    convergence_param_calc,
+)
 
 silent = True
 
@@ -377,6 +382,7 @@ def tools_menu():
         print("4. Check POSCAR for errors.")
         print("5. Check INCAR for errors.")
         print("6. Convert between common file types.")
+        print("7. Extract all gas-phase molecules from CIF.")
         print("0. Return to main menu")
         choice = input("\nChoose a tools menu option: ")
 
@@ -434,16 +440,18 @@ def workflow_menu():
 
         match choice:
             case "1":
-                print("Batch calc for CIFs")
+                print("Batch convergence submit for CIFs")
                 cif_dir = get_file_path("dir containing CIFs")
                 cif_convert_batch(cif_dir)
-                # call function to run through entire folder of CIFs
-                # set up convergence and optimisation?
+                POSCAR_convert_batch(cif_dir)
             case "2":
-                print("Batch calc for POSCARs")
-                # ditto but skip the first step of generating the POSCARs?
+                print("Batch convergence submit for POSCARs")
+                poscar_parent_dir = get_file_path("Parent dir containing POSCARs")
+                POSCAR_convert_batch(poscar_parent_dir)
             case "3":
-                print("Check status. ")
+                print("Batch calculate convergence thresholds")
+                parent_dir = get_file_path("Parent dir containing converged calcs")
+                convergence_param_calc(parent_dir)
                 # go through calculations and see what stage has been reached
                 # look for output files of convergence, optimisation, phonons etc.
             case "4":

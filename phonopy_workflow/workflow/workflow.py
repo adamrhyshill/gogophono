@@ -1,21 +1,30 @@
 import pathlib
 from pathlib import Path
 from phonopy_workflow.tools import common_file_conversion
+from phonopy_workflow.convergence import conv_process
 import os
+import tqdm
 import shutil
 
 
 def find_files(dir_read, string_search):
+    dir_path = pathlib.Path(dir_read)
     if string_search == "cif":
-        CIF_list = list(pathlib.Path(dir_read).glob("*.cif"))
+        CIF_list = list(dir_path.rglob("*.cif"))
         if len(CIF_list) > 0:
             return CIF_list
         else:
-            print("NO CIFs FOUND")
+            print("NO CIFS FOUND")
             # search subfolders instead?
-    elif string_search == "POSCAR":
+    elif string_search == "poscar":
         print("SEARCHING FOR POSCARS")
-        # search subfolders for POSCARs
+        POSCAR_list = list(dir_path.rglob("*POSCAR*")) + list(
+            dir_path.rglob("*poscar*")
+        )
+        if len(POSCAR_list) > 0:
+            return POSCAR_list
+        else:
+            print("NO POSCARS FOUND")
 
 
 def cif_convert_batch(CIF_dir):
@@ -23,7 +32,7 @@ def cif_convert_batch(CIF_dir):
     print("scanning all CIFs")
     file_list = find_files(CIF_dir, "cif")
 
-    for i in range(len(file_list)):
+    for i in tqdm(range(len(file_list))):
         file_name = Path(file_list[i].name)
         dir_name = Path(file_list[i].stem)
         dest_name = Path(dir_name / file_name)
@@ -31,19 +40,20 @@ def cif_convert_batch(CIF_dir):
         os.mkdir(dir_name)
         # copy cif into folder
         shutil.copy(file_name, dest_name)
-        common_file_conversion.conversion(batch=True, file_path=dest_name)
-
-    # make subfolders
-    # make POSCARs
+        common_file_conversion.conversion(
+            batch=True, file_path=dest_name, fmt_in="cif", fmt_out="vasp"
+        )
+        # add tracker for failed or successful calc
 
 
 def POSCAR_convert_batch(POSCAR_dir):
-    print("Setting up POSCAR dirs")
-    # either - read POSCARs with names
-    # make subfolder
-    # OR
-    # read POSCARs from subfolders
-    # make POTCARs etc
+    # search for cifs
+    print("Scanning for POSCARs")
+    file_list = find_files(POSCAR_dir, "poscar")
+    for i in tqdm(range(len(file_list))):
+        print("Setting up convergence folders")
+        conv_process.conv_setup(file_list[i])
+    # add tracker for failed or successful calc
 
 
 def convergence_batch(conv_parent_folder):
@@ -53,7 +63,7 @@ def convergence_batch(conv_parent_folder):
     # submit calcs with job script
 
 
-def process_converge_batch(conv_parent_folder):
+def convergence_param_calc(conv_parent_folder):
     print("Convergence calculation batch")
     # run through folders of completed jobs
     # run convergence calculation
