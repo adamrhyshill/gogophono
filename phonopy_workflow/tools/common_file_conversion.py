@@ -1,9 +1,11 @@
 import os
 from ase import io
 from pathlib import Path
-from pymatgen.core import Structure, Molecule
+from pymatgen.core import Structure
+from pymatgen.analysis.graphs import MoleculeGraph
+from pymatgen.analysis.local_env import OpenBabelNN
 from pymatgen.analysis.molecule_structure_comparator import MoleculeStructureComparator
-from pymatgen.io.cif import CifWriter
+
 
 from phonopy_workflow.io_menu.file_validation import get_file_path
 
@@ -268,14 +270,17 @@ def parse_formats():
 def extract_confs(input_struct):
     file_out = Path(input_struct).stem
     structure = Structure.from_file(input_struct)
-    # Extract molecular fragments
-    molecule_groups = structure.get_molecule_groups()
+    # Build a molecule graph from the periodic structure
+    mg = MoleculeGraph.with_local_env_strategy(structure, OpenBabelNN())
+    # Extract connected molecular fragments
+    fragments = mg.get_subgraphs_as_molecules()
+
     msc = MoleculeStructureComparator()
     unique_molecules = []
-    # find all unique molecules
-    for mol in molecule_groups:
+    for mol in fragments:
         if not any(msc.are_equal(mol, u) for u in unique_molecules):
             unique_molecules.append(mol)
+
     # write all unique molecules
     for i, mol in enumerate(unique_molecules):
         cif_out = str(file_out) + f"_{i}_" + ".cif"
