@@ -1,10 +1,8 @@
 import os
 from ase import io
 from pathlib import Path
-from pymatgen.core import Structure
-from pymatgen.analysis.graphs import StructureGraph
-from pymatgen.analysis.local_env import MinimumDistanceNN
-from pymatgen.analysis.molecule_structure_comparator import MoleculeStructureComparator
+from pymatgen.core import Structure, Molecule
+import chmpy
 
 
 from phonopy_workflow.io_menu.file_validation import get_file_path
@@ -269,25 +267,20 @@ def parse_formats():
 # good for building single point calcs for Elatt intra and inter
 def extract_confs(input_struct):
     file_out = Path(input_struct).stem
-    structure = Structure.from_file(input_struct)
-    # Build a molecule graph from the periodic structure
-    sg = StructureGraph.from_local_env_strategy(structure, MinimumDistanceNN())
-    # Extract connected molecular fragments
-    fragments = sg.get_subgraphs_as_molecules()
+    c = chmpy.Crystal.from_cif_file(input_struct)
+    mols = c.molecule_dict()
 
-    msc = MoleculeStructureComparator()
-    unique_molecules = []
-    for mol in fragments:
-        if not any(msc.are_equal(mol, u) for u in unique_molecules):
-            unique_molecules.append(mol)
-
-    # write all unique molecules
-    for i, mol in enumerate(unique_molecules):
-        cif_out = str(file_out) + f"_{i}_" + ".cif"
-        poscar_out = str(file_out) + f"_{i}_" + ".poscar"
-        supercell = mol.get_boxed_structure(30, 30, 30)
-        supercell = Structure.to(supercell, fmt="CIF", filename=cif_out)
-        supercell = Structure.to(supercell, fmt="poscar", filename=poscar_out)
+    for mol_list in mols.values():
+        for i, m in enumerate(mol_list):
+            print(i, m)
+            xyz_out = str(file_out) + f"_{i}_" + ".xyz"
+            cif_out = str(file_out) + f"_{i}_" + ".cif"
+            poscar_out = str(file_out) + f"_{i}_" + ".poscar"
+            m.to_xyz_file(xyz_out)
+            mol = Molecule.from_file(xyz_out)
+            supercell = mol.get_boxed_structure(30, 30, 30)
+            supercell = Structure.to(supercell, fmt="CIF", filename=cif_out)
+            supercell = Structure.to(supercell, fmt="poscar", filename=poscar_out)
 
 
 ## Write Function
