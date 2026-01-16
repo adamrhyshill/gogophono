@@ -271,7 +271,7 @@ def extract_confs(input_struct):
     file_out = Path(input_struct).stem
     structure = Structure.from_file(input_struct)
     # Build a molecule graph from the periodic structure
-    sg = StructureGraph.with_local_env_strategy(structure, MinimumDistanceNN())
+    sg = StructureGraph.from_local_env_strategy(structure, MinimumDistanceNN())
     # Extract connected molecular fragments
     fragments = sg.get_subgraphs_as_molecules()
 
