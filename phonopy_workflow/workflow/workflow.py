@@ -46,13 +46,13 @@ def cif_convert_batch(CIF_dir):
         # add tracker for failed or successful calc
 
 
-def POSCAR_convert_batch(POSCAR_dir):
+def POSCAR_convert_batch(POSCAR_dir, struct_mode, silent):
     # search for cifs
     print("Scanning for POSCARs")
     file_list = find_files(POSCAR_dir, "poscar")
     for i in tqdm(range(len(file_list))):
         print("Setting up convergence folders")
-        conv_process.conv_setup(file_list[i])
+        conv_process.conv_setup(file_list[i], struct_mode, silent)
     # add tracker for failed or successful calc
 
 

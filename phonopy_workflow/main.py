@@ -452,12 +452,12 @@ def workflow_menu():
                 print("Batch convergence submit for CIFs")
                 cif_dir = get_file_path("dir containing CIFs")
                 cif_convert_batch(cif_dir)
-                POSCAR_convert_batch(cif_dir)
+                POSCAR_convert_batch(cif_dir, struct_mode, silent)
                 input("Press Enter to continue...")
             case "2":
                 print("Batch convergence submit for POSCARs")
                 poscar_parent_dir = get_file_path("Parent dir containing POSCARs")
-                POSCAR_convert_batch(poscar_parent_dir)
+                POSCAR_convert_batch(poscar_parent_dir, struct_mode, silent)
                 input("Press Enter to continue...")
             case "3":
                 print("Batch calculate convergence thresholds")
