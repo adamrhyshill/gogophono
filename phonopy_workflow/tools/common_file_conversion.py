@@ -3,7 +3,7 @@ from ase import io
 from pathlib import Path
 from pymatgen.core import Structure
 from pymatgen.analysis.graphs import MoleculeGraph
-from pymatgen.analysis.local_env import CrystalNN
+from pymatgen.analysis.local_env import MinimumDistanceNN
 from pymatgen.analysis.molecule_structure_comparator import MoleculeStructureComparator
 
 
@@ -271,7 +271,7 @@ def extract_confs(input_struct):
     file_out = Path(input_struct).stem
     structure = Structure.from_file(input_struct)
     # Build a molecule graph from the periodic structure
-    mg = MoleculeGraph.with_local_env_strategy(structure, CrystalNN())
+    mg = MoleculeGraph.with_local_env_strategy(structure, MinimumDistanceNN())
     # Extract connected molecular fragments
     fragments = mg.get_subgraphs_as_molecules()
 
