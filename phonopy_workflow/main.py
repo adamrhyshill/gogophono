@@ -462,6 +462,7 @@ def workflow_menu():
     threshold_k = 1.0
     threshold_cut = 1.0
     conv_values = [0, 0, 0, 0]
+    override = False
     while True:
         clear_screen()
         print("\n--- Workflow Menu ---")
