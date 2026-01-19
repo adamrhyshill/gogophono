@@ -37,7 +37,7 @@ def cif_convert_batch(CIF_dir):
         dir_name = Path(file_list[i].stem)
         dest_name = Path(dir_name / file_name)
         # make folder
-        os.mkdir(dir_name)
+        os.makedirs(dir_name, exist_ok=True)
         # copy cif into folder
         shutil.copy(file_name, dest_name)
         common_file_conversion.conversion(
