@@ -107,9 +107,9 @@ def batch_optimise_calc(
     print("Setting up optimisation simulations")
     for i in tqdm(range(len(conv_file_list))):
         # converged csv file
-        conv_file_path = conv_file_list[i]
+        conv_file_path = Path(conv_file_list[i])
         # parent folder
-        conv_parent = Path(conv_file_path[i]).parent()
+        conv_parent = conv_file_path.parent()
 
         if validate_conv_dir(conv_parent):
             if not override:
