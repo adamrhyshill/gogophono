@@ -413,20 +413,20 @@ def tools_menu():
             case "4":
                 print("Checking POSCAR... ")
                 # check for POSCAR file path with autocompleter
-                path = get_file_path("POSCAR for error checking")
+                poscar_path = get_file_path("POSCAR for error checking")
                 # if file exists, try reading POSCAR
-                if validate_file(path, silent):
-                    check_poscar(path)
+                if validate_file(poscar_path, silent):
+                    check_poscar(poscar_path)
                 else:
                     print("POSCAR does not exist.")
                 input("Press Enter to continue...")
             case "5":
                 print("Checking INCAR... ")
                 # check for INCAR file path with autocompleter
-                path = get_file_path("INCAR for error checking")
+                incar_path = get_file_path("INCAR for error checking")
                 # if file exists, try reading INCAR
-                if validate_file(path, silent):
-                    check_incar(path)
+                if validate_file(incar_path, silent):
+                    check_incar(incar_path)
                 else:
                     print("INCAR does not exist.")
                 input("Press Enter to continue...")
@@ -435,12 +435,12 @@ def tools_menu():
                 conversion()
             case "7":
                 print("Extract all unique molecules for gas phase calc.")
-                path = get_file_path("CIF to extract molecules")
+                cif_path = get_file_path("CIF to extract molecules")
                 # if file exists, try reading INCAR
-                if validate_file(path, silent):
-                    extract_confs(path)
-                elif os.path.isdir():
-                    batch_confs(path)
+                if validate_file(cif_path, silent):
+                    extract_confs(cif_path)
+                elif os.path.isdir(cif_path):
+                    batch_confs(cif_path)
                 else:
                     print("CIF does not exist.")
                 input("Press Enter to continue...")
