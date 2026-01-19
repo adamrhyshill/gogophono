@@ -2,6 +2,8 @@ import pathlib
 from pathlib import Path
 from phonopy_workflow.tools import common_file_conversion
 from phonopy_workflow.convergence import conv_process
+from phonopy_workflow.optimisation import opt_process
+from phonopy_workflow.io_menu.file_validation import validate_conv_dir
 import os
 from tqdm import tqdm
 import shutil
@@ -32,6 +34,13 @@ def find_files(dir_read, string_search):
             return conv_list
         else:
             print("NO CONVERGENCE TESTS FOUND")
+    elif string_search == "converge_full":
+        print("SEARCHING FOR CONVERGENCE TESTS")
+        full_conv_list = list(dir_path.rglob("full_conv.csv"))
+        if len(full_conv_list) > 0:
+            return full_conv_list
+        else:
+            print("NO COMPLETED CONVERGENCE TESTS FOUND")
 
 
 def cif_convert_batch(CIF_dir):
@@ -63,7 +72,7 @@ def POSCAR_convert_batch(POSCAR_dir, struct_mode, silent):
     # add tracker for failed or successful calc
 
 
-def convergence_param_calc(
+def batch_convergence_param_calc(
     parent_dir, safe_mode, threshold_cut, threshold_k, struct_mode
 ):
     print("Convergence calculation batch")
@@ -86,7 +95,33 @@ def convergence_param_calc(
     # allow user to specify safe mode or override?
 
 
-def optimise_batch():
+def batch_optimise_calc(
+    parent_dir,
+    override,
+    conv_values,
+    struct_mode,
+    silent,
+):
     print("Running batch optimisation calculation")
+    conv_file_list = find_files(parent_dir, "converge_full")
+    print("Setting up optimisation simulations")
+    for i in tqdm(range(len(conv_file_list))):
+        # converged csv file
+        conv_file_path = conv_file_list[i]
+        # parent folder
+        conv_parent = Path(conv_file_path[i]).parent()
+
+        if validate_conv_dir(conv_parent):
+            if not override:
+                # find convergence values from prior calc
+                conv_values = conv_process.get_conv_val(conv_parent)
+            exists = True
+        else:
+            exists = False
+        ### something to check if folder is missing
+
+        opt_process.opt_setup(
+            conv_parent, conv_values, override, exists, struct_mode, silent
+        )
     # copy converged values to new folders etc.
     # submit optimisation calcs

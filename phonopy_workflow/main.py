@@ -23,7 +23,8 @@ from phonopy_workflow.optimisation.opt_process import opt_setup
 from phonopy_workflow.workflow.workflow import (
     cif_convert_batch,
     POSCAR_convert_batch,
-    convergence_param_calc,
+    batch_convergence_param_calc,
+    batch_optimise_calc,
 )
 
 silent = True
@@ -145,6 +146,7 @@ def convergence_menu():
                 print("\nERROR: Invalid choice in convergence menu.")
 
 
+####### convergence menu function ######
 def optimisation_menu():
     # default path is where program is started for now
     convergence_path = Path("./0_convergence_test")
@@ -459,6 +461,7 @@ def workflow_menu():
     # defaults for now
     threshold_k = 1.0
     threshold_cut = 1.0
+    conv_values = [0, 0, 0, 0]
     while True:
         clear_screen()
         print("\n--- Workflow Menu ---")
@@ -502,13 +505,33 @@ def workflow_menu():
                     threshold_cut = get_float(
                         "Enter a new value for planewaves cutoff (meV/atom): "
                     )
-                convergence_param_calc(
+                batch_convergence_param_calc(
                     parent_dir, safe_mode, threshold_cut, threshold_k, struct_mode
                 )
+                input("Press Enter to continue...")
             case "4":
                 print("Batch calculate optimisation on converged calculations")
-                # some intuitive way of building a workflow of multiple stages
-                # somehow allow it to construct dependant jobs etc.
+                parent_dir = get_file_path(
+                    "Parent dir containing completed convergence tests"
+                )
+                # check if user wants to override kpoints with value
+                if get_confirm("Override convergence set with user values? (y/n): "):
+                    conv_values[0] = get_int("Enter a new number for kx points: ")
+                    conv_values[1] = get_int("Enter a new number for ky points: ")
+                    conv_values[2] = get_int("Enter a new number for kz points: ")
+                    conv_values[3] = get_float(
+                        "Enter a new value for planewave cutoff (eV): "
+                    )
+                    override = True
+                batch_optimise_calc(
+                    parent_dir,
+                    override,
+                    conv_values,
+                    struct_mode,
+                    silent,
+                )
+
+                input("Press Enter to continue...")
             case "0":
                 break
             case _:
