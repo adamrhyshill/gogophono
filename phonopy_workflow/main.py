@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from art import *
 
 ## internal functions
 from phonopy_workflow.tools.vasp_parse import check_incar, check_poscar
@@ -34,9 +35,11 @@ def clear_screen():
     # Windows
     if os.name == "nt":
         os.system("cls")
+        tprint("GoGoPhono", font="small")
     # macOS and Linux
     else:
         os.system("clear")
+        tprint("GoGoPhono", font="small")
 
 
 # checking that a float has been entered
