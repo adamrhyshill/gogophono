@@ -22,7 +22,6 @@ from phonopy_workflow.optimisation.opt_process import opt_setup
 from phonopy_workflow.workflow.workflow import (
     cif_convert_batch,
     POSCAR_convert_batch,
-    convergence_batch,
     convergence_param_calc,
 )
 
