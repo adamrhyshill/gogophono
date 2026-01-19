@@ -273,7 +273,7 @@ def batch_confs(CIF_dir):
     if len(file_list) > 0:
         for i in tqdm(range(len(file_list))):
             file_name = Path(file_list[i].name)
-            dir_name = Path(file_list[i].stem)
+            dir_name = Path(file_list[i].stem / "Gas_mols")
             dest_name = Path(dir_name / file_name)
             # make folder
             os.makedirs(dir_name, exist_ok=True)
@@ -294,9 +294,11 @@ def extract_confs(input_struct):
     for mol_list in mols.values():
         for i, m in enumerate(mol_list):
             print(i, m)
-            xyz_out = str(file_out) + f"_{i}" + ".xyz"
-            cif_out = str(file_out) + f"_{i}" + ".cif"
-            poscar_out = str(file_out) + f"_{i}" + ".poscar"
+            xyz_out = Path(input_struct).with_name(str(file_out) + f"_{i}" + ".xyz")
+            cif_out = Path(input_struct).with_name(str(file_out) + f"_{i}" + ".cif")
+            poscar_out = Path(input_struct).with_name(
+                str(file_out) + f"_{i}" + ".poscar"
+            )
             m.to_xyz_file(xyz_out)
             mol = Molecule.from_file(xyz_out)
             supercell = mol.get_boxed_structure(30, 30, 30)
