@@ -270,7 +270,7 @@ def batch_confs(CIF_dir):
     # search for cifs
     print("scanning all CIFs")
     file_list = find_files(CIF_dir, "cif")
-    if len(file_list > 0):
+    if len(file_list) > 0:
         for i in tqdm(range(len(file_list))):
             file_name = Path(file_list[i].name)
             dir_name = Path(file_list[i].stem)
