@@ -56,13 +56,6 @@ def POSCAR_convert_batch(POSCAR_dir, struct_mode, silent):
     # add tracker for failed or successful calc
 
 
-def convergence_batch(conv_parent_folder):
-    print("Submitting convergence calcs")
-    # override convergence criteria?
-    # make POTCARS etc.
-    # submit calcs with job script
-
-
 def convergence_param_calc(conv_parent_folder):
     print("Convergence calculation batch")
     # run through folders of completed jobs

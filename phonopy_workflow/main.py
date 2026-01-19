@@ -3,7 +3,11 @@ from pathlib import Path
 
 ## internal functions
 from phonopy_workflow.tools.vasp_parse import check_incar, check_poscar
-from phonopy_workflow.tools.common_file_conversion import conversion, extract_confs
+from phonopy_workflow.tools.common_file_conversion import (
+    conversion,
+    extract_confs,
+    batch_confs,
+)
 from phonopy_workflow.io_menu.file_validation import (
     get_file_path,
     validate_file,
@@ -436,6 +440,8 @@ def tools_menu():
                 # if file exists, try reading INCAR
                 if validate_file(path, silent):
                     extract_confs(path)
+                elif os.path.isdir():
+                    batch_confs(path)
                 else:
                     print("CIF does not exist.")
                 input("Press Enter to continue...")
