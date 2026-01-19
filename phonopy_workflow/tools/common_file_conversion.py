@@ -273,7 +273,7 @@ def batch_confs(CIF_dir):
     if len(file_list) > 0:
         for i in tqdm(range(len(file_list))):
             file_name = Path(file_list[i].name)
-            dir_name = Path(file_list[i].stem / "Gas_mols")
+            dir_name = Path(file_list[i].stem + "/Gas_mols")
             dest_name = Path(dir_name / file_name)
             # make folder
             os.makedirs(dir_name, exist_ok=True)
