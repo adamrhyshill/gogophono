@@ -61,9 +61,9 @@ def get_int(prompt="Enter an int value: "):
 
 
 # loop for user confirmation
-def get_confirm():
+def get_confirm(prompt):
     while True:
-        response = input("Do you want to continue? (y/n): ").strip().lower()
+        response = input(prompt).strip().lower()
         if response == "y":
             return True
         elif response == "n":
@@ -212,7 +212,7 @@ def optimisation_menu():
                         "Would you like to skip convergence and use your own input values? (RISKY)"
                     )
                     # ask for confirmation first
-                    if get_confirm():
+                    if get_confirm("Do you want to continue? (y/n): "):
                         print("Running with user values.")
                         confirm = True
                     else:
@@ -260,7 +260,7 @@ def optimisation_menu():
 def phonopy_menu():
     while True:
         clear_screen()
-        print("\n--- Phonopy Menu ---")
+        print("\n--- Phonopy Menu (WIP) ---")
         print("1. Create displaced supercells.")
         print("2. Create force sets.")
         print("3. Generate BORN file.")
@@ -301,7 +301,7 @@ def phonopy_menu():
 def phono3py_menu():
     while True:
         clear_screen()
-        print("\n--- Phono3py Menu ---")
+        print("\n--- Phono3py Menu (WIP) ---")
         print("1. Create displaced supercells.")
         print("2. Create force sets.")
         print("3. Boltzmann Transport Equation (BTE).")
@@ -455,13 +455,19 @@ def tools_menu():
 
 
 def workflow_menu():
+    safe_mode = True
+    # defaults for now
+    threshold_k = 1.0
+    threshold_cut = 1.0
     while True:
         clear_screen()
         print("\n--- Workflow Menu ---")
-        print("1. Batch calc CIFs")
-        print("2. Batch calc POSCARs")
-        print("3. Check status.")
-        print("4. Construct workflow.")
+        print("1. Batch convergence calc CIFs")
+        print("2. Batch convergence calc POSCARs")
+        print("3. Batch compute convergence thresholds")
+        print("4. Batch optimisation of converged calcs")
+        # print("6. Check status.")
+        # print("7. Construct workflow.")
         print("0. Return to main menu")
         choice = input("\nChoose a workflow menu option: ")
 
@@ -478,13 +484,29 @@ def workflow_menu():
                 POSCAR_convert_batch(poscar_parent_dir, struct_mode, silent)
                 input("Press Enter to continue...")
             case "3":
+                # run batch convergence threshold check
                 print("Batch calculate convergence thresholds")
                 parent_dir = get_file_path("Parent dir containing converged calcs")
-                convergence_param_calc(parent_dir)
-                # go through calculations and see what stage has been reached
-                # look for output files of convergence, optimisation, phonons etc.
+                # check if user wants to override safe mode
+                if get_confirm("Run in safe mode? (y/n): "):
+                    safe_mode = True
+                else:
+                    safe_mode = False
+                # check if user wants to change k points conv threshold value
+                if get_confirm("Override KPOINTS convergence threshold? (y/n): "):
+                    threshold_k = get_float(
+                        "Enter a new value for k-points cutoff (kbar): "
+                    )
+                # check if user wants to change encut conv threshold value
+                if get_confirm("Override planewave energy cutoff threshold? (y/n): "):
+                    threshold_cut = get_float(
+                        "Enter a new value for planewaves cutoff (meV/atom): "
+                    )
+                convergence_param_calc(
+                    parent_dir, safe_mode, threshold_cut, threshold_k, struct_mode
+                )
             case "4":
-                print("Construct workflow. ")
+                print("Batch calculate optimisation on converged calculations")
                 # some intuitive way of building a workflow of multiple stages
                 # somehow allow it to construct dependant jobs etc.
             case "0":

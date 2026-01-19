@@ -25,6 +25,13 @@ def find_files(dir_read, string_search):
             return POSCAR_list
         else:
             print("NO POSCARS FOUND")
+    elif string_search == "converge":
+        print("SEARCHING FOR CONVERGENCE TESTS")
+        conv_list = list(dir_path.rglob("convergence_test.csv"))
+        if len(conv_list) > 0:
+            return conv_list
+        else:
+            print("NO CONVERGENCE TESTS FOUND")
 
 
 def cif_convert_batch(CIF_dir):
@@ -47,17 +54,33 @@ def cif_convert_batch(CIF_dir):
 
 
 def POSCAR_convert_batch(POSCAR_dir, struct_mode, silent):
-    # search for cifs
+    # search for POSCARS
     print("Scanning for POSCARs")
     file_list = find_files(POSCAR_dir, "poscar")
+    print("Setting up convergence folders")
     for i in tqdm(range(len(file_list))):
-        print("Setting up convergence folders")
         conv_process.conv_setup(file_list[i], struct_mode, silent)
     # add tracker for failed or successful calc
 
 
-def convergence_param_calc(conv_parent_folder):
+def convergence_param_calc(
+    parent_dir, safe_mode, threshold_cut, threshold_k, struct_mode
+):
     print("Convergence calculation batch")
+    conv_file_list = find_files(parent_dir, "converge")
+    print("Processing converged simulations")
+    for i in tqdm(range(len(conv_file_list))):
+        conv_file_path = conv_file_list[i]
+        poscar_file_path = conv_file_list[i].with_name("POSCAR")
+        conv_process.process_conv(
+            poscar_file_path,
+            conv_file_path,
+            threshold_k,
+            threshold_cut,
+            safe_mode,
+            struct_mode,
+        )
+
     # run through folders of completed jobs
     # run convergence calculation
     # allow user to specify safe mode or override?
