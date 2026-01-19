@@ -109,7 +109,7 @@ def batch_optimise_calc(
         # converged csv file
         conv_file_path = Path(conv_file_list[i])
         # parent folder
-        conv_parent = conv_file_path.parent()
+        conv_parent = conv_file_path.parent
 
         if validate_conv_dir(conv_parent):
             if not override:
