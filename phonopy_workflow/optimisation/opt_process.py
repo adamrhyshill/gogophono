@@ -101,6 +101,8 @@ def reopt_setup(opt_folder_path, struct_mode, silent):
     parent_folder = Path(opt_folder_path).parent
     opt_dirs_list = find_opt_dirs(parent_folder)
 
+    print(opt_dirs_list)
+
     # find labels from folder names
     labels = [extract_label(opt_dir) for opt_dir in opt_dirs_list]
 
