@@ -256,11 +256,24 @@ def optimisation_menu():
                 )
                 override = True
             case "6":
+                print("Set up a reoptimisation with new parameters")
+                if get_confirm("Change INCAR parameter? (y/n): "):
+                    incar_tag_change = input(
+                        "Type replacement parameter from INCAR e.g. ISIF: "
+                    )
+                    incar_value_change = input(
+                        "Type new value for INCAR parameter e.g. num or .TRUE.: "
+                    )
+                else:
+                    incar_tag_change = None
+                    incar_value_change = None
                 opt_path = get_file_path("Optimised calculation folder")
                 if validate_opt_dir(opt_path, silent=False):
                     print("Optimised calculation folder selected.")
                     reopt_setup(
                         opt_path,
+                        incar_tag_change,
+                        incar_value_change,
                         struct_mode,
                         silent,
                     )

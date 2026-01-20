@@ -95,7 +95,9 @@ def opt_setup(conv_folder_path, conv_data, override, exists, struct_mode, silent
         shutil.rmtree(opt_folder_path)
 
 
-def reopt_setup(opt_folder_path, struct_mode, silent):
+def reopt_setup(
+    opt_folder_path, incar_tag_change, incar_value_change, struct_mode, silent
+):
     # template directory for scripts to copy
     job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
     python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
@@ -128,16 +130,22 @@ def reopt_setup(opt_folder_path, struct_mode, silent):
     # copy INCAR from previous opt stage
     incar_path = prev_folder_path / "INCAR"
     shutil.copy(incar_path, opt_folder_path)
+    new_incar_path = opt_folder_path / "INCAR"
+
+    if incar_tag_change is not None and incar_value_change is not None:
+        # function to edit value in INCAR
+        vp.incar_change(new_incar_path, incar_tag_change, incar_value_change)
+
     # copy KPOINTS from previous opt stage
     kpoints_path = prev_folder_path / "KPOINTS"
     shutil.copy(kpoints_path, opt_folder_path)
     # copy POTCAR from previous opt stage
     potcar_path = prev_folder_path / "POTCAR"
     shutil.copy(potcar_path, opt_folder_path)
-    # copy INCAR from previous opt stage
+    # copy POSCAR.Opt from previous opt stage - rename to POSCAR to run calc
     poscar_path = prev_folder_path / "POSCAR.Opt"
-    shutil.copy(poscar_path, opt_folder_path)
-    new_poscar_path = opt_folder_path / "POSCAR.Opt"
+    new_poscar_path = opt_folder_path / "POSCAR"
+    shutil.copy(poscar_path, new_poscar_path)
 
     # copy opt job file (OR MAKE ONE - LESS TEMPLATES)
     opt_job_path = Path(job_template_dir / "opt_python_CSF4.sub")
