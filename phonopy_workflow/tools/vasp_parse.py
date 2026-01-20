@@ -116,15 +116,16 @@ def incar_change(incar_path, incar_tag_change, incar_value_change):
     incar_dict = parse_incar(incar_path)
     if incar_tag_change in incar_dict:
         incar_dict[incar_tag_change] = incar_value_change
+        # check if file exists and delete if so
+        if validate_file(incar_path, silent):
+            incar_path.unlink()
 
-    # check if file exists and delete if so
-    if validate_file(incar_path, silent):
-        incar_path.unlink()
-
-    # write INCAR with converged encut value
-    with open(incar_path, "w") as file:
-        for key, value in incar_dict.items():
-            file.write(f"{key}={value}\n")
+        # write INCAR with converged encut value
+        with open(incar_path, "w") as file:
+            for key, value in incar_dict.items():
+                file.write(f"{key}={value}\n")
+    else:
+        print("NO MATCHING TAG FOUND IN INCAR - CURRENTLY ONLY REPLACES VALUES")
 
 
 def parse_incar(filepath):

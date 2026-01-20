@@ -281,6 +281,7 @@ def optimisation_menu():
                     print(
                         "Error with optimised calculation folder. Please check your results."
                     )
+                input("Press Enter to continue...")
             case "0":
                 break
             case _:
