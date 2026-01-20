@@ -20,7 +20,7 @@ from phonopy_workflow.convergence.conv_process import (
     process_conv,
     get_conv_val,
 )
-from phonopy_workflow.optimisation.opt_process import opt_setup
+from phonopy_workflow.optimisation.opt_process import opt_setup, reopt_setup
 from phonopy_workflow.workflow.workflow import (
     cif_convert_batch,
     POSCAR_convert_batch,
@@ -259,6 +259,11 @@ def optimisation_menu():
                 opt_path = get_file_path("Optimised calculation folder")
                 if validate_opt_dir(opt_path, silent=False):
                     print("Optimised calculation folder selected.")
+                    reopt_setup(
+                        opt_path,
+                        struct_mode,
+                        silent,
+                    )
                 else:
                     print(
                         "Error with optimised calculation folder. Please check your results."

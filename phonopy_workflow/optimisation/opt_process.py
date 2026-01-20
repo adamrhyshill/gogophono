@@ -1,12 +1,34 @@
 import os
 import shutil
+import re
 
 from pathlib import Path
-from phonopy_workflow.io_menu.file_validation import get_file_path, validate_file
+from phonopy_workflow.io_menu.file_validation import (
+    get_file_path,
+    validate_file,
+    max_label,
+    increment_label,
+)
 from importlib_resources import files
 
 import phonopy_workflow.tools.vasp_parse as vp
 import phonopy_workflow.io_menu.hpc_scripts as hpc
+
+
+def find_opt_dirs(parent_folder):
+    # search folder for all folders with optimisation in the name
+    opt_dirs_list = [
+        opt_dir
+        for opt_dir in parent_folder.iterdir()
+        if opt_dir.is_dir() and "optmisation" in opt_dir.name.lower()
+    ]
+    return opt_dirs_list
+
+
+def extract_label(folder_name):
+    # Match: digits + optional letters, followed by "_optimisation"
+    match = re.match(r"^(\d+[A-Za-z]?)_optimisation", folder_name, re.IGNORECASE)
+    return match.group(1) if match else None
 
 
 def opt_setup(conv_folder_path, conv_data, override, exists, struct_mode, silent):
@@ -68,3 +90,53 @@ def opt_setup(conv_folder_path, conv_data, override, exists, struct_mode, silent
         print("OVERLAPPING ATOMS IN POSCAR, OPTIMISATION WILL NOT CONTINUE.")
         print("CLEANING UP DIRECTORY.")
         shutil.rmtree(opt_folder_path)
+
+
+def reopt_setup(opt_folder_path, struct_mode, silent):
+    # template directory for scripts to copy
+    job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
+    python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
+
+    # find parent folder
+    parent_folder = Path(opt_folder_path).parent
+    opt_dirs_list = find_opt_dirs(parent_folder)
+
+    # find labels from folder names
+    labels = [extract_label(opt_dir) for opt_dir in opt_dirs_list]
+
+    # parse label to find max one
+    max_label_folder = max_label(labels)
+
+    # increment label
+    new_label = increment_label(max_label_folder)
+
+    # make opt folder
+    opt_folder_path = Path(parent_folder / f"{new_label}_structure_optimisation")
+    os.makedirs(opt_folder_path, exist_ok=True)
+
+    # prev folder
+    prev_folder_path = Path(
+        parent_folder / f"{max_label_folder}_structure_optimisation"
+    )
+
+    # copy INCAR from previous opt stage
+    incar_path = prev_folder_path / "INCAR"
+    shutil.copy(incar_path, opt_folder_path)
+    # copy KPOINTS from previous opt stage
+    kpoints_path = prev_folder_path / "KPOINTS"
+    shutil.copy(kpoints_path, opt_folder_path)
+    # copy POTCAR from previous opt stage
+    potcar_path = prev_folder_path / "POTCAR"
+    shutil.copy(potcar_path, opt_folder_path)
+    # copy INCAR from previous opt stage
+    poscar_path = prev_folder_path / "POSCAR.opt"
+    shutil.copy(poscar_path, opt_folder_path)
+
+    # copy opt job file (OR MAKE ONE - LESS TEMPLATES)
+    opt_job_path = Path(job_template_dir / "opt_python_CSF4.sub")
+    shutil.copy(opt_job_path, opt_folder_path)
+    sub_job_path = Path(opt_folder_path / "opt_python_CSF4.sub")
+
+    # copy python script
+    python_template_path = Path(python_template_dir / "run_opt.py")
+    shutil.copy(python_template_path, opt_folder_path)

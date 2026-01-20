@@ -105,3 +105,36 @@ def validate_file(path, silent=True):
     if not silent:
         print(" File is valid.")
     return True
+
+
+import string
+
+
+def increment_label(label):
+    # Separate number and letter
+    num = "".join(filter(str.isdigit, label))
+    letter = "".join(filter(str.isalpha, label))
+
+    # If there's no letter yet, start with 'A'
+    if not letter:
+        return f"{num}A"
+
+    # Move to the next letter
+    alphabet = string.ascii_uppercase
+    idx = alphabet.index(letter)
+    next_letter = alphabet[(idx + 1) % len(alphabet)]
+
+    return f"{num}{next_letter}"
+
+
+def parse_label(label):
+    num = int("".join(filter(str.isdigit, label)))
+    letter = "".join(filter(str.isalpha, label))
+    return num, letter
+
+
+def max_label(labels):
+    # Convert each label into a sortable tuple
+    parsed = [(parse_label(lbl), lbl) for lbl in labels]
+    # Max uses tuple ordering: (number, letter)
+    return max(parsed)[1]
