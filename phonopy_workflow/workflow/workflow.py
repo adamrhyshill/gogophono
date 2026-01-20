@@ -42,7 +42,7 @@ def find_files(dir_read, string_search):
         else:
             print("NO COMPLETED CONVERGENCE TESTS FOUND")
     elif string_search == "opt":
-        full_opt_list = list(dir_path.rglob("Poscar.Opt"))
+        full_opt_list = list(dir_path.rglob("POSCAR.Opt"))
         if len(full_opt_list) > 0:
             return full_opt_list
         else:
