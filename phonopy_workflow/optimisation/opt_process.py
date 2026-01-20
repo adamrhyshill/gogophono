@@ -25,8 +25,9 @@ def find_opt_dirs(parent_folder):
     return opt_dirs_list
 
 
-def extract_label(folder_name):
+def extract_label(dir_path):
     # Match: digits + optional letters, followed by "_optimisation"
+    folder_name = Path(dir_path).name
     match = re.match(r"^(\d+[A-Za-z]?)_optimisation", str(folder_name), re.IGNORECASE)
     print(match)
     return match.group(1) if match else None
