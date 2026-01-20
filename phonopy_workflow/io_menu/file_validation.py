@@ -12,6 +12,7 @@ def get_file_path(prompt_str):
     path = prompt("Enter file path: ", completer=completer)
     return Path(path).absolute()
 
+
 # check if converged directory contains files
 def validate_conv_dir(path, silent=True):
     # does dir exist
@@ -51,6 +52,37 @@ def validate_conv_dir(path, silent=True):
     if not silent:
         print(" Converged file is valid.")
     return True
+
+
+# check if converged directory contains files
+def validate_opt_dir(path, silent=True):
+    # does dir exist
+    if not os.path.exists(path):
+        if not silent:
+            print("Path does not exist.")
+        return False
+    # is it a directory
+    if not os.path.isdir(path):
+        if not silent:
+            print("Path is not a directory.")
+        return False
+    # paths for converged inputs
+    opt_poscar = Path(path / "POSCAR.Opt")
+    # is INCAR a file
+    if not os.path.isfile(opt_poscar):
+        if not silent:
+            print("Optimised POSCAR does not exist.")
+        return False
+    # does it contain data
+    if os.path.getsize(opt_poscar) == 0:
+        if not silent:
+            print("Optimised POSCAR is empty.")
+        return False
+    # return true if all tests passed
+    if not silent:
+        print(" Optimised file is valid.")
+    return True
+
 
 # function to check if file exists
 def validate_file(path, silent=True):

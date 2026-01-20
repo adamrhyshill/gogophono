@@ -13,6 +13,7 @@ from phonopy_workflow.io_menu.file_validation import (
     get_file_path,
     validate_file,
     validate_conv_dir,
+    validate_opt_dir,
 )
 from phonopy_workflow.convergence.conv_process import (
     conv_setup,
@@ -174,6 +175,7 @@ def optimisation_menu():
         print("3. Check optimisation calculation results")
         print("4. Override k-points choice")
         print("5. Override planewave cutoff")
+        print("6. Reoptimise with new parameters")
         print("0. Return to main menu \n")
 
         if conv_loaded:
@@ -253,6 +255,14 @@ def optimisation_menu():
                     "Enter a new value for planewave cutoff (eV): "
                 )
                 override = True
+            case "6":
+                opt_path = get_file_path("Optimised calculation folder")
+                if validate_opt_dir(opt_path, silent=False):
+                    print("Optimised calculation folder selected.")
+                else:
+                    print(
+                        "Error with optimised calculation folder. Please check your results."
+                    )
             case "0":
                 break
             case _:
