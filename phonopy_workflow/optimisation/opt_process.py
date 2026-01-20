@@ -28,9 +28,9 @@ def find_opt_dirs(parent_folder):
 def extract_label(dir_path):
     # Match: digits + optional letters, followed by "_optimisation"
     folder_name = Path(dir_path).name
-    print(folder_name)
+    # print(folder_name)
     match = re.match(r"^(\d+[A-Za-z]?)_", folder_name)
-    print(match)
+    # print(match)
     return match.group(1) if match else None
 
 
@@ -87,7 +87,8 @@ def opt_setup(conv_folder_path, conv_data, override, exists, struct_mode, silent
 
     # check if folder contains POSCAR, POTCAR
     if vp.check_poscar(new_poscar_path):
-        print("FOLDER SET UP FOR OPTIMISATION")
+        if not silent:
+            print("FOLDER SET UP FOR OPTIMISATION")
         hpc.submit_job(sub_job_path)
     else:
         print("OVERLAPPING ATOMS IN POSCAR, OPTIMISATION WILL NOT CONTINUE.")
@@ -106,12 +107,14 @@ def reopt_setup(
     parent_folder = Path(opt_folder_path).parent
     opt_dirs_list = find_opt_dirs(parent_folder)
 
-    print(opt_dirs_list)
+    if not silent:
+        print(opt_dirs_list)
 
     # find labels from folder names
     labels = [extract_label(opt_dir) for opt_dir in opt_dirs_list]
 
-    print(labels)
+    if not silent:
+        print(labels)
     # parse label to find max one
     max_label_folder = max_label(labels)
 
@@ -158,7 +161,8 @@ def reopt_setup(
 
     # check if folder contains POSCAR, POTCAR
     if vp.check_poscar(new_poscar_path):
-        print("FOLDER SET UP FOR OPTIMISATION")
+        if not silent:
+            print("FOLDER SET UP FOR OPTIMISATION")
         hpc.submit_job(sub_job_path)
     else:
         print("OVERLAPPING ATOMS IN POSCAR, OPTIMISATION WILL NOT CONTINUE.")
