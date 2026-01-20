@@ -20,7 +20,7 @@ def find_opt_dirs(parent_folder):
     opt_dirs_list = [
         opt_dir
         for opt_dir in parent_folder.iterdir()
-        if opt_dir.is_dir() and "optmisation" in opt_dir.name.lower()
+        if opt_dir.is_dir() and "optimisation" in opt_dir.name.lower()
     ]
     return opt_dirs_list
 
