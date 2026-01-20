@@ -29,7 +29,7 @@ def extract_label(dir_path):
     # Match: digits + optional letters, followed by "_optimisation"
     folder_name = Path(dir_path).name
     print(folder_name)
-    match = re.match(r"^(\d+[A-Za-z]?)_optimisation", str(folder_name), re.IGNORECASE)
+    match = re.match(r"^(\d+[A-Za-z]?)_", folder_name)
     print(match)
     return match.group(1) if match else None
 
