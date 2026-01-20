@@ -146,10 +146,10 @@ def batch_reopt_calc(
     opt_parents = list({Path(f).parent.parent for f in opt_file_list})
 
     for i in tqdm(range(len(opt_parents))):
-        print(f"Finding last optimised folder in {opt_parents[i]}")
+        # print(f"Finding last optimised folder in {opt_parents[i]}")
         opt_path = Path(opt_parents[i] / "1_structure_optimisation")
-        if validate_opt_dir(opt_path, silent=False):
-            print("Optimised calculation folder selected.")
+        if validate_opt_dir(opt_path, silent):
+            # print("Optimised calculation folder selected.")
             opt_process.reopt_setup(
                 opt_path,
                 incar_tag_change,

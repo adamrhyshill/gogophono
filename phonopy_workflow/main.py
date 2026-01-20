@@ -261,7 +261,7 @@ def optimisation_menu():
                 if get_confirm("Change INCAR parameter? (y/n): "):
                     incar_tag_change = input(
                         "Type replacement parameter from INCAR e.g. ISIF: "
-                    )
+                    ).upper()
                     incar_value_change = input(
                         "Type new value for INCAR parameter e.g. num or .TRUE.: "
                     )
@@ -571,10 +571,10 @@ def workflow_menu():
                 )
                 if get_confirm("Change INCAR parameter? (y/n): "):
                     incar_tag_change = input(
-                        "Type replacement parameter from INCAR e.g. ISIF: "
-                    )
+                        "Type replacement parameter key from INCAR (e.g. ISIF or IVDW) : "
+                    ).upper()
                     incar_value_change = input(
-                        "Type new value for INCAR parameter e.g. num or .TRUE.: "
+                        "Type new value for INCAR parameter (e.g. number or .TRUE.) : "
                     )
                 else:
                     incar_tag_change = None
