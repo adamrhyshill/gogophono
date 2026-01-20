@@ -135,8 +135,9 @@ def reopt_setup(opt_folder_path, struct_mode, silent):
     potcar_path = prev_folder_path / "POTCAR"
     shutil.copy(potcar_path, opt_folder_path)
     # copy INCAR from previous opt stage
-    poscar_path = prev_folder_path / "POSCAR.opt"
+    poscar_path = prev_folder_path / "POSCAR.Opt"
     shutil.copy(poscar_path, opt_folder_path)
+    new_poscar_path = opt_folder_path / "POSCAR.Opt"
 
     # copy opt job file (OR MAKE ONE - LESS TEMPLATES)
     opt_job_path = Path(job_template_dir / "opt_python_CSF4.sub")
@@ -146,3 +147,12 @@ def reopt_setup(opt_folder_path, struct_mode, silent):
     # copy python script
     python_template_path = Path(python_template_dir / "run_opt.py")
     shutil.copy(python_template_path, opt_folder_path)
+
+    # check if folder contains POSCAR, POTCAR
+    if vp.check_poscar(new_poscar_path):
+        print("FOLDER SET UP FOR OPTIMISATION")
+        hpc.submit_job(sub_job_path)
+    else:
+        print("OVERLAPPING ATOMS IN POSCAR, OPTIMISATION WILL NOT CONTINUE.")
+        print("CLEANING UP DIRECTORY.")
+        shutil.rmtree(opt_folder_path)
