@@ -3,7 +3,7 @@ from pathlib import Path
 from phonopy_workflow.tools import common_file_conversion
 from phonopy_workflow.convergence import conv_process
 from phonopy_workflow.optimisation import opt_process
-from phonopy_workflow.io_menu.file_validation import validate_conv_dir
+from phonopy_workflow.io_menu.file_validation import validate_conv_dir, validate_opt_dir
 import os
 from tqdm import tqdm
 import shutil
@@ -148,7 +148,7 @@ def batch_reopt_calc(
     for i in tqdm(range(len(opt_parents))):
         print(f"Finding last optimised folder in {opt_parents[i]}")
         opt_path = Path(opt_parents[i] / "1_structure_optimisation")
-        if opt_process.validate_opt_dir(opt_path, silent=False):
+        if validate_opt_dir(opt_path, silent=False):
             print("Optimised calculation folder selected.")
             opt_process.reopt_setup(
                 opt_path,
