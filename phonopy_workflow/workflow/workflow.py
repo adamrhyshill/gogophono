@@ -41,6 +41,12 @@ def find_files(dir_read, string_search):
             return full_conv_list
         else:
             print("NO COMPLETED CONVERGENCE TESTS FOUND")
+    elif string_search == "opt":
+        full_opt_list = list(dir_path.rglob("Poscar.Opt"))
+        if len(full_opt_list) > 0:
+            return full_opt_list
+        else:
+            print("NO COMPLETE OPTIMISATIONS FOUND")
 
 
 def cif_convert_batch(CIF_dir):
@@ -125,3 +131,29 @@ def batch_optimise_calc(
         )
     # copy converged values to new folders etc.
     # submit optimisation calcs
+
+
+def batch_reopt_calc(
+    parent_dir,
+    incar_tag_change,
+    incar_value_change,
+    struct_mode,
+    silent,
+):
+    print("Running batch reoptimisation calculation")
+    print("Finding all completed optimisation simulations")
+    opt_file_list = find_files(parent_dir, "opt")
+    opt_parents = list({Path(f).parent.parent for f in opt_file_list})
+
+    for i in tqdm(range(len(opt_parents))):
+        print(f"Finding last optimised folder in {opt_parents[i]}")
+        opt_path = Path(opt_parents[i] / "1_structure_optimisation")
+        if opt_process.validate_opt_dir(opt_path, silent=False):
+            print("Optimised calculation folder selected.")
+            opt_process.reopt_setup(
+                opt_path,
+                incar_tag_change,
+                incar_value_change,
+                struct_mode,
+                silent,
+            )

@@ -26,6 +26,7 @@ from phonopy_workflow.workflow.workflow import (
     POSCAR_convert_batch,
     batch_convergence_param_calc,
     batch_optimise_calc,
+    batch_reopt_calc,
 )
 
 silent = True
@@ -499,6 +500,7 @@ def workflow_menu():
         print("2. Batch convergence calc POSCARs")
         print("3. Batch compute convergence thresholds")
         print("4. Batch optimisation of converged calcs")
+        print("5. Batch reoptimisation of optimised calcs")
         # print("6. Check status.")
         # print("7. Construct workflow.")
         print("0. Return to main menu")
@@ -557,6 +559,32 @@ def workflow_menu():
                     parent_dir,
                     override,
                     conv_values,
+                    struct_mode,
+                    silent,
+                )
+
+                input("Press Enter to continue...")
+            case "5":
+                print("Batch reoptimisation on optimised calculations")
+                parent_dir = get_file_path(
+                    "Parent dir containing completed convergence tests"
+                )
+                if get_confirm("Change INCAR parameter? (y/n): "):
+                    incar_tag_change = input(
+                        "Type replacement parameter from INCAR e.g. ISIF: "
+                    )
+                    incar_value_change = input(
+                        "Type new value for INCAR parameter e.g. num or .TRUE.: "
+                    )
+                else:
+                    incar_tag_change = None
+                    incar_value_change = None
+
+                # WRAP IN BATCH CALC LOOP
+                batch_reopt_calc(
+                    parent_dir,
+                    incar_tag_change,
+                    incar_value_change,
                     struct_mode,
                     silent,
                 )
