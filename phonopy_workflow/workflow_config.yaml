@@ -20,7 +20,7 @@ csf3:
     anaconda:
       executable_name: "python"
       modules: ["apps/binapps/anaconda3/2023.03"]
-  pot_dir: ""
+  pot_dir: "/opt/apps/apps/intel-19.1/vasp/5.4.4/pseudopotentials/potpaw_PBE.54"
 
 csf4:
 
@@ -32,19 +32,19 @@ csf4:
 
   software:
     vasp_std:
-      executable_name: "vasp_std_par"
-      modules: ["apps/intel-19.1/vasp/5.4.4"]
+      executable_name: "vasp_std"
+      modules: ["vasp"]
       executable_cmd: "mpi run -n"
       cores: 12
     vasp_gam:
-      executable_name: "vasp_gam_par"
-      modules: ["apps/intel-19.1/vasp/5.4.4"]
+      executable_name: "vasp_gam"
+      modules: ["vasp"]
       executable_cmd: "mpi run -n"
       cores: 12
     anaconda:
       executable_name: "python"
       modules: ["apps/binapps/anaconda3/2023.03"]
-  pot_dir: ""
+  pot_dir: "/opt/software/RI/apps/VASP/5.4.4-iomkl-2020.02/pseudopotentials/potpaw_PBE.54/"
 
 ARCHER:
 
@@ -69,7 +69,7 @@ ARCHER:
     anaconda:
       executable_name: "python"
       modules: ["PATH"]
-  pot_dir: ""
+  pot_dir: "/mnt/lustre/a2fs-work2/work/e05/e05/shared/ske/VASP/potpaw_PBE.64/"
 
 GENERIC_SLURM:
 

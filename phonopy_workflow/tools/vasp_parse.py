@@ -254,7 +254,7 @@ def create_potcar(poscar_path):
 
     # specify POTCAR directory location - READ FROM LOCATION IN YAML
     ######
-    potcar_dir = Path(config[pot_dir])
+    potcar_dir = Path(config["pot_dir"])
     #####
 
     # copy POTCARs to folder
