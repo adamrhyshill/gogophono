@@ -1,4 +1,3 @@
-import os
 import socket
 import yaml
 from pathlib import Path
@@ -11,18 +10,35 @@ HOST_MAP = {
 
 
 ## methods to find system name
-def detect_system():
-    # 1. Scheduler variable (if available)
-    if "SLURM_CLUSTER_NAME" in os.environ:
-        return os.environ["SLURM_CLUSTER_NAME"]
+import socket
 
-    # 2. Hostname mapping
-    hostname = socket.gethostname().split(".")[0]
-    if hostname in HOST_MAP:
-        return HOST_MAP[hostname]
+# Manual fallback mapping
+HOST_MAP = {
+    "ln02": "ARCHER",
+    "ln03": "ARCHER2",
+    # add more as needed
+}
 
-    # 3. Fallback: hostname prefix
-    return hostname.split("-")[0]
+
+def detect_system(all_configs):
+    hostname = socket.gethostname()
+    parts = hostname.split(".")
+
+    # 1. Try to match any hostname component to a YAML key
+    for part in parts:
+        if part in all_configs:
+            return part
+
+    # 2. Try manual hostname → system mapping
+    short = parts[0]  # e.g. "ln02"
+    if short in HOST_MAP:
+        return HOST_MAP[short]
+
+    # 3. Nothing matched
+    raise RuntimeError(
+        f"Could not detect system from hostname '{hostname}'. "
+        f"Available YAML systems: {list(all_configs.keys())}"
+    )
 
 
 # read yaml config file
@@ -31,9 +47,5 @@ CONFIG_PATH = Path(__file__).parent / "workflow_config.yaml"
 with open(CONFIG_PATH, "r") as f:
     all_configs = yaml.safe_load(f)
 
-system_name = detect_system()
-
-if system_name not in all_configs:
-    raise KeyError(f"Unknown system '{system_name}' in workflow_config.yaml")
-
-config = all_configs[system_name]
+system_name = detect_system(all_configs)
+config = all_configs.get(system_name)
