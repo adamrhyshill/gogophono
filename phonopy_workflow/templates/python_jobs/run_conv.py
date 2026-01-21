@@ -5,6 +5,7 @@ import csv
 import math
 import numpy as np
 import phonopy_workflow.tools.vasp_parse as vp
+from phonopy_workflow.config import config
 
 # Default values.
 input_files_dir = None
@@ -15,8 +16,16 @@ cutoff_step = None
 kspacing_max_min = (1.250, 0.100)
 
 vasp_binaries = {
-    "gam": r"mpirun -n 12 vasp_gam",
-    "std": r"mpirun -n 12 vasp_std",
+    "gam": (
+        f"{config["software"]["vasp_gam"]["executable_cmd"]}\
+    {config["software"]["vasp_gam"]["cores"]} \
+    {config["software"]["vasp_gam"]["executable_name"]}"
+    ),
+    "std": (
+        f"{config["software"]["vasp_std"]["executable_cmd"]} \
+    {config["software"]["vasp_std"]["cores"]} \
+    {config["software"]["vasp_std"]["executable_name"]}"
+    ),
 }
 
 # Default values.
@@ -64,9 +73,7 @@ if __name__ == "__main__":
         os.path.join(input_files_dir, r"POSCAR")
     )
 
-    kpt_meshes = vp.generate_kpoint_meshes(
-        b_v, b_norm, k_spacing_max, k_spacing_min
-    )
+    kpt_meshes = vp.generate_kpoint_meshes(b_v, b_norm, k_spacing_max, k_spacing_min)
 
     # Prepare and run tests.
 
@@ -153,9 +160,7 @@ if __name__ == "__main__":
             raise Exception("Error: Job failed.")
 
         if result is not None:
-            n_kpt_red, n_kpt, _ = vp.read_ibzkpt(
-                os.path.join(dir_name, r"IBZKPT")
-            )
+            n_kpt_red, n_kpt, _ = vp.read_ibzkpt(os.path.join(dir_name, r"IBZKPT"))
 
             assert n_kpt == n1 * n2 * n3
 

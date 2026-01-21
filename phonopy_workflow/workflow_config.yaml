@@ -1,42 +1,50 @@
-script_dir: "/"
-potcar_dir: "/opt/software/RI/apps/VASP/common/pseudopotentials/potpaw_PBE.52"
-
 csf3:
 
   hpc:
 
     parallel_environments:
       amd.pe: [2, 32]
+    account: ""
 
   software:
     vasp_std:
-      executable_cmd: "vasp_std_par"
+      executable_name: "vasp_std_par"
       modules: ["apps/intel-19.1/vasp/5.4.4"]
+      executable_cmd: "mpi run -n"
+      cores: 12
     vasp_gam:
-      executable_cmd: "vasp_gam_par"
+      executable_name: "vasp_gam_par"
       modules: ["apps/intel-19.1/vasp/5.4.4"]
+      executable_cmd: "mpi run -n"
+      cores: 12
     anaconda:
-      executable_cmd: "python"
+      executable_name: "python"
       modules: ["apps/binapps/anaconda3/2023.03"]
+  pot_dir: ""
 
 csf4:
 
   hpc:
 
     parallel_environments:
-      serial: [1, 1]
       multicore: [2, 40]
+    account: ""
 
   software:
     vasp_std:
-      executable_cmd: "vasp_std_par"
+      executable_name: "vasp_std_par"
       modules: ["apps/intel-19.1/vasp/5.4.4"]
+      executable_cmd: "mpi run -n"
+      cores: 12
     vasp_gam:
-      executable_cmd: "vasp_gam_par"
+      executable_name: "vasp_gam_par"
       modules: ["apps/intel-19.1/vasp/5.4.4"]
+      executable_cmd: "mpi run -n"
+      cores: 12
     anaconda:
-      executable_cmd: "python"
+      executable_name: "python"
       modules: ["apps/binapps/anaconda3/2023.03"]
+  pot_dir: ""
 
 ARCHER:
 
@@ -45,17 +53,23 @@ ARCHER:
     parallel_environments:
       NAME_SERIAL: [1, 1]
       NAME_MULTICORE: [2, 40]
+    account: ""
 
   software:
     vasp_std:
-      executable_cmd: "vasp_std_par"
+      executable_name: "/work/e05/e05/shared/ske/VASP-6.2.0/bin/vasp_std.b04"
       modules: ["PATH"]
+      executable_cmd: "srun"
+      cores: 12
     vasp_gam:
-      executable_cmd: "vasp_gam_par"
+      executable_name: "/work/e05/e05/shared/ske/VASP-6.2.0/bin/vasp_std.b04"
       modules: ["PATH"]
+      executable_cmd: "srun"
+      cores: 12
     anaconda:
-      executable_cmd: "python"
+      executable_name: "python"
       modules: ["PATH"]
+  pot_dir: ""
 
 GENERIC_SLURM:
 
@@ -67,14 +81,15 @@ GENERIC_SLURM:
 
   software:
     vasp_std:
-      executable_cmd: "vasp_std_par"
+      executable_name: "vasp_std_par"
       modules: ["PATH"]
     vasp_gam:
-      executable_cmd: "vasp_gam_par"
+      executable_name: "vasp_gam_par"
       modules: ["PATH"]
     anaconda:
-      executable_cmd: "python"
+      executable_name: "python"
       modules: ["PATH"]
+    pot_dir: ""
 
 GENERIC_SGE:
 
@@ -86,11 +101,12 @@ GENERIC_SGE:
 
   software:
     vasp_std:
-      executable_cmd: "vasp_std_par"
+      executable_name: "vasp_std_par"
       modules: ["PATH"]
     vasp_gam:
-      executable_cmd: "vasp_gam_par"
+      executable_name: "vasp_gam_par"
       modules: ["PATH"]
     anaconda:
-      executable_cmd: "python"
+      executable_name: "python"
       modules: ["PATH"]
+    pot_dir: ""

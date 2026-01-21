@@ -1,6 +1,8 @@
 from pathlib import Path
 import os
 import subprocess as sp
+from phonopy_workflow.config import config, system_name
+
 
 def write_SGE_script(partition_name, num_tasks, array, job_name, modules, env, command):
     print("do something")
@@ -9,7 +11,11 @@ def write_SGE_script(partition_name, num_tasks, array, job_name, modules, env, c
 def write_SLURM_script(
     partition_name, num_tasks, array, job_name, modules, env, command
 ):
-    print("do something else")
+    if system_name == "ARCHER":
+        print("Making job script for ARCHER")
+    else:
+        print("Making job script for other systems")
+
 
 def submit_job(job_path):
     # absolute path to job folder
@@ -20,7 +26,9 @@ def submit_job(job_path):
     job_name = Path(job_path).name
     # Run sbatch command
     try:
-        result = sp.run(["sbatch", job_name], check=True, capture_output=True, text=True)
+        result = sp.run(
+            ["sbatch", job_name], check=True, capture_output=True, text=True
+        )
         print("Job submitted successfully:")
         print(result.stdout)
     except sp.CalledProcessError as e:

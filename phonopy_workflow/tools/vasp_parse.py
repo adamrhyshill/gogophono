@@ -6,6 +6,7 @@ import shutil
 import argparse
 from pathlib import Path
 from phonopy_workflow.io_menu.file_validation import validate_file
+from phonopy_workflow.config import config
 
 from importlib_resources import files
 
@@ -253,9 +254,7 @@ def create_potcar(poscar_path):
 
     # specify POTCAR directory location - READ FROM LOCATION IN YAML
     ######
-    potcar_dir = Path(
-        "/opt/software/RI/apps/VASP/5.4.4-iomkl-2020.02/pseudopotentials/potpaw_PBE.54/"
-    )
+    potcar_dir = Path(config[pot_dir])
     #####
 
     # copy POTCARs to folder
