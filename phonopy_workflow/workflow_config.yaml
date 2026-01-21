@@ -33,12 +33,12 @@ csf4:
   software:
     vasp_std:
       executable_name: "vasp_std"
-      modules: ["vasp"]
+      modules: ["vasp/5.4.4-iomkl-2020.02"]
       executable_cmd: "mpi run -n"
       cores: 12
     vasp_gam:
       executable_name: "vasp_gam"
-      modules: ["vasp"]
+      modules: ["vasp/5.4.4-iomkl-2020.02"]
       executable_cmd: "mpi run -n"
       cores: 12
     anaconda:
