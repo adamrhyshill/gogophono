@@ -34,7 +34,17 @@ def extract_label(dir_path):
     return match.group(1) if match else None
 
 
-def opt_setup(conv_folder_path, conv_data, override, exists, struct_mode, silent):
+def opt_setup(
+    conv_folder_path,
+    conv_data,
+    override,
+    exists,
+    struct_mode,
+    silent,
+    user_cores=12,
+    user_time="1-0",
+    user_nodes=1,
+):
     # template directory for scripts to copy
     python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
 
@@ -86,7 +96,9 @@ def opt_setup(conv_folder_path, conv_data, override, exists, struct_mode, silent
         # define jobscript path
         sub_job_path = Path(opt_folder_path / "optimise_python_VASP.sub")
         # create jobscript contents
-        script_contents = hpc.write_job_script("run_opt.py", "VASP_opt", 12, "1-0")
+        script_contents = hpc.write_job_script(
+            "run_opt.py", "VASP_opt", user_cores, user_time, user_nodes
+        )
         # write jobscript
         with open(sub_job_path, "w") as jobscript:
             jobscript.write(script_contents)
@@ -99,7 +111,14 @@ def opt_setup(conv_folder_path, conv_data, override, exists, struct_mode, silent
 
 
 def reopt_setup(
-    opt_folder_path, incar_tag_change, incar_value_change, struct_mode, silent
+    opt_folder_path,
+    incar_tag_change,
+    incar_value_change,
+    struct_mode,
+    silent,
+    user_cores=12,
+    user_time="1-0",
+    user_nodes=1,
 ):
     # template directory for scripts to copy
     python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
@@ -162,7 +181,9 @@ def reopt_setup(
         # define jobscript path
         sub_job_path = Path(opt_folder_path / "optimise_python_VASP.sub")
         # create jobscript contents
-        script_contents = hpc.write_job_script("run_opt.py", "VASP_opt", 12, "1-0")
+        script_contents = hpc.write_job_script(
+            "run_opt.py", "VASP_opt", user_cores, user_time, user_nodes
+        )
         # write jobscript
         with open(sub_job_path, "w") as jobscript:
             jobscript.write(script_contents)

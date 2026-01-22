@@ -3,11 +3,7 @@ import os
 import sys
 import subprocess as sp
 from phonopy_workflow.config import config, system_name
-
-
-import sys
-import os
-from pathlib import Path
+import re
 
 
 def detect_python_environment():
@@ -43,13 +39,84 @@ def detect_python_environment():
     }
 
 
-def write_job_script(job_type, job_name, cores, walltime):
+def validate_walltime(w):
+    # Matches HH:MM or D-HH:MM
+    pattern = r"^(\d+-)?([01]?\d|2[0-3]):[0-5]\d$"
+    return bool(re.match(pattern, w))
+
+
+def prompt_job_resources():
+    # --- walltime ---
+    while True:
+        walltime = input("Enter walltime (format HH:MM or D-HH:MM): ").strip()
+        if validate_walltime(walltime):
+            break
+        print("Invalid walltime format. Examples: 02:30 or 1-12:00")
+
+    # --- cores ---
+    while True:
+        cores = input("Enter number of cores: ").strip()
+        if cores.isdigit() and int(cores) > 0:
+            cores = int(cores)
+            break
+        print("Cores must be a positive integer")
+
+    # --- nodes ---
+    while True:
+        nodes = input("Enter number of nodes: ").strip()
+        if nodes.isdigit() and int(nodes) > 0:
+            nodes = int(nodes)
+            break
+        print("Nodes must be a positive integer")
+
+    return walltime, cores, nodes
+
+
+def write_job_script(job_type, job_name, cores, walltime, nodes):
     if config["type"] == "SLURM":
         if system_name == "ARCHER":
-            print("Making job script for ARCHER")
-            print("Define environs")
-            print("Load modules")
-            print("Run calc command")
+            # Extract values from YAML
+            account_name = config["job"]["account"]
+            pe_name = config["hpc"]["parallel_environments"]
+            anaconda_mod = config["software"]["anaconda"]["modules"][0]
+            vasp_mod = config["software"]["vasp_std"]["modules"][0]
+
+            # Detect active Python environment
+            env_info = detect_python_environment()
+            python_exe = env_info["python_exe"]
+            if env_info["env_type"] == "virtualenv":
+                activate_cmd = f"source {env_info['env_path']}/bin/activate"
+            elif env_info["env_type"] == "conda":
+                activate_cmd = f"source activate {env_info['env_name']}"
+            else:
+                activate_cmd = ""
+
+            # Build the script text
+            script = f"""#!/bin/bash --login
+#SBATCH --job-name={job_name}
+#SBATCH --nodes={nodes}
+#SBATCH --tasks-per-node={cores}
+#SBATCH --time={walltime}
+#SBATCH --account={account_name}
+#SBATCH --partition={pe_name}
+#SBATCH --qos=standard
+
+# Setup the job environment (this module needs to be loaded before any other modules).
+
+module load epcc-job-env
+
+export LD_LIBRARY_PATH=${{LD_LIBRARY_PATH}}:/work/e05/e05/shared/ske/VASP-6.2.0/lib
+
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+
+# Activate the environment
+{activate_cmd}
+# Run the workflow
+{python_exe} {job_type} {cores}
+# Optional cleanup
+source deactivate
+"""
         else:
             print("Making job script for SLURM systems")
 

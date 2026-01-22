@@ -9,9 +9,7 @@ from phonopy_workflow.config import config
 
 JobDirPrefix = "Opt"
 
-RunVASP = (
-    f'{config["software"]["vasp_std"]["executable_cmd"]} {sys.argv[1]} {config["software"]["vasp_std"]["executable_name"]}',
-)
+RunVASP = f'{config["software"]["vasp_std"]["executable_cmd"]} {sys.argv[1]} {config["software"]["vasp_std"]["executable_name"]}'
 
 if __name__ == "__main__":
     # Check required VASP input files are present.

@@ -11,7 +11,9 @@ import subprocess as sp
 from importlib_resources import files
 
 
-def conv_setup(poscar_path, struct_mode, silent):
+def conv_setup(
+    poscar_path, struct_mode, silent, user_cores=12, user_time="1-0", user_nodes=1
+):
     # template directory for scripts to copy
     template_dir = files("phonopy_workflow") / "templates" / "vasp_inputs"
     job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
@@ -45,7 +47,7 @@ def conv_setup(poscar_path, struct_mode, silent):
                 sub_job_path = Path(conv_folder_path / "convergence_python_VASP.sub")
                 # create jobscript contents
                 script_contents = hpc.write_job_script(
-                    "run_conv.py", "VASP_conv", 12, "1-0"
+                    "run_conv.py", "VASP_conv", user_cores, user_time, user_nodes
                 )
                 # write jobscript
                 with open(sub_job_path, "w") as jobscript:

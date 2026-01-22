@@ -5,7 +5,7 @@ csf3:
     account: "pp01"
 
   hpc:
-    parallel_environments: "amd.pe"
+    parallel_environments: "multicore"
 
   software:
     vasp_std:

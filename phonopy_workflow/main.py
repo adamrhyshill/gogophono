@@ -28,9 +28,12 @@ from phonopy_workflow.workflow.workflow import (
     batch_optimise_calc,
     batch_reopt_calc,
 )
+from phonopy_workflow.io_menu.hpc_scripts import prompt_job_resources
 
 silent = True
 struct_mode = "mol"
+
+## function to read walltime and cores from user
 
 
 # clear the screen to tidy menu
@@ -101,7 +104,15 @@ def convergence_menu():
                 print("Set up convergence calculation: ")
                 poscar_path = get_file_path("POSCAR for convergence calc")
                 if validate_file(poscar_path, silent):
-                    conv_setup(poscar_path, struct_mode, silent)
+                    user_cores, user_time, user_nodes = prompt_job_resources()
+                    conv_setup(
+                        poscar_path,
+                        struct_mode,
+                        silent,
+                        user_cores,
+                        user_time,
+                        user_nodes,
+                    )
                 else:
                     print("POSCAR does not exist.")
                 input("Press Enter to continue...")
@@ -230,6 +241,7 @@ def optimisation_menu():
                         confirm = True
                 # will only go ahead if confirmation given
                 if confirm:
+                    user_cores, user_time, user_nodes = prompt_job_resources()
                     opt_setup(
                         convergence_path,
                         conv_values,
@@ -237,6 +249,9 @@ def optimisation_menu():
                         conv_existing,
                         struct_mode,
                         silent,
+                        user_cores,
+                        user_time,
+                        user_nodes,
                     )
                 else:
                     print("OPTIMISATION CANCELLED - NO INPUT DATA AVAILABLE")
@@ -271,12 +286,16 @@ def optimisation_menu():
                 opt_path = get_file_path("Optimised calculation folder")
                 if validate_opt_dir(opt_path, silent=False):
                     print("Optimised calculation folder selected.")
+                    user_cores, user_time, user_nodes = prompt_job_resources()
                     reopt_setup(
                         opt_path,
                         incar_tag_change,
                         incar_value_change,
                         struct_mode,
                         silent,
+                        user_cores,
+                        user_time,
+                        user_nodes,
                     )
                 else:
                     print(
@@ -516,7 +535,15 @@ def workflow_menu():
             case "2":
                 print("Batch convergence submit for POSCARs")
                 poscar_parent_dir = get_file_path("Parent dir containing POSCARs")
-                POSCAR_convert_batch(poscar_parent_dir, struct_mode, silent)
+                user_cores, user_time, user_nodes = prompt_job_resources()
+                POSCAR_convert_batch(
+                    poscar_parent_dir,
+                    struct_mode,
+                    silent,
+                    user_cores,
+                    user_time,
+                    user_nodes,
+                )
                 input("Press Enter to continue...")
             case "3":
                 # run batch convergence threshold check
@@ -555,12 +582,16 @@ def workflow_menu():
                         "Enter a new value for planewave cutoff (eV): "
                     )
                     override = True
+                user_cores, user_time, user_nodes = prompt_job_resources()
                 batch_optimise_calc(
                     parent_dir,
                     override,
                     conv_values,
                     struct_mode,
                     silent,
+                    user_cores,
+                    user_time,
+                    user_nodes,
                 )
 
                 input("Press Enter to continue...")
@@ -580,13 +611,16 @@ def workflow_menu():
                     incar_tag_change = None
                     incar_value_change = None
 
-                # WRAP IN BATCH CALC LOOP
+                user_cores, user_time, user_nodes = prompt_job_resources()
                 batch_reopt_calc(
                     parent_dir,
                     incar_tag_change,
                     incar_value_change,
                     struct_mode,
                     silent,
+                    user_cores,
+                    user_time,
+                    user_nodes,
                 )
 
                 input("Press Enter to continue...")

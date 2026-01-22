@@ -68,13 +68,27 @@ def cif_convert_batch(CIF_dir):
         # add tracker for failed or successful calc
 
 
-def POSCAR_convert_batch(POSCAR_dir, struct_mode, silent):
+def POSCAR_convert_batch(
+    POSCAR_dir,
+    struct_mode,
+    silent,
+    user_cores,
+    user_time,
+    user_nodes,
+):
     # search for POSCARS
     print("Scanning for POSCARs")
     file_list = find_files(POSCAR_dir, "poscar")
     print("Setting up convergence folders")
     for i in tqdm(range(len(file_list))):
-        conv_process.conv_setup(file_list[i], struct_mode, silent)
+        conv_process.conv_setup(
+            file_list[i],
+            struct_mode,
+            silent,
+            user_cores,
+            user_time,
+            user_nodes,
+        )
     # add tracker for failed or successful calc
 
 
@@ -107,6 +121,9 @@ def batch_optimise_calc(
     conv_values,
     struct_mode,
     silent,
+    user_cores,
+    user_time,
+    user_nodes,
 ):
     print("Running batch optimisation calculation")
     conv_file_list = find_files(parent_dir, "converge_full")
@@ -127,7 +144,15 @@ def batch_optimise_calc(
         ### something to check if folder is missing
 
         opt_process.opt_setup(
-            conv_parent, conv_values, override, exists, struct_mode, silent
+            conv_parent,
+            conv_values,
+            override,
+            exists,
+            struct_mode,
+            silent,
+            user_cores,
+            user_time,
+            user_nodes,
         )
     # copy converged values to new folders etc.
     # submit optimisation calcs
@@ -139,6 +164,9 @@ def batch_reopt_calc(
     incar_value_change,
     struct_mode,
     silent,
+    user_cores,
+    user_time,
+    user_nodes,
 ):
     print("Running batch reoptimisation calculation")
     print("Finding all completed optimisation simulations")
@@ -156,4 +184,7 @@ def batch_reopt_calc(
                 incar_value_change,
                 struct_mode,
                 silent,
+                user_cores,
+                user_time,
+                user_nodes,
             )
