@@ -5,23 +5,40 @@ import subprocess as sp
 from phonopy_workflow.config import config, system_name
 
 
+import sys
+import os
+from pathlib import Path
+
+
 def detect_python_environment():
-    # Conda environment name (e.g. "Phono3py")
-    conda_env = os.environ.get("CONDA_DEFAULT_ENV")
-
-    # Full conda prefix path (e.g. /home/user/miniconda3/envs/Phono3py)
-    conda_prefix = os.environ.get("CONDA_PREFIX")
-
-    # Virtualenv / venv path
     virtual_env = os.environ.get("VIRTUAL_ENV")
-
-    # Python executable path
+    conda_env = os.environ.get("CONDA_DEFAULT_ENV")
+    conda_prefix = os.environ.get("CONDA_PREFIX")
     python_exe = sys.executable
 
+    # If a virtual environment is active, it takes priority
+    if virtual_env:
+        return {
+            "env_type": "virtualenv",
+            "env_name": Path(virtual_env).name,
+            "env_path": virtual_env,
+            "python_exe": python_exe,
+        }
+
+    # Otherwise fall back to conda
+    if conda_env and conda_prefix:
+        return {
+            "env_type": "conda",
+            "env_name": conda_env,
+            "env_path": conda_prefix,
+            "python_exe": python_exe,
+        }
+
+    # Last fallback: system Python
     return {
-        "conda_env": conda_env,
-        "conda_prefix": conda_prefix,
-        "virtual_env": virtual_env,
+        "env_type": "system",
+        "env_name": None,
+        "env_path": None,
         "python_exe": python_exe,
     }
 

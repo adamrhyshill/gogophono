@@ -36,7 +36,6 @@ def extract_label(dir_path):
 
 def opt_setup(conv_folder_path, conv_data, override, exists, struct_mode, silent):
     # template directory for scripts to copy
-    job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
     python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
 
     parent_folder = Path(conv_folder_path).parent
@@ -76,11 +75,6 @@ def opt_setup(conv_folder_path, conv_data, override, exists, struct_mode, silent
                 print("POSCAR does not exist. Optimisation cannot continue.")
                 return
 
-    # copy opt job file (OR MAKE ONE - LESS TEMPLATES)
-    opt_job_path = Path(job_template_dir / "opt_python_CSF4.sub")
-    shutil.copy(opt_job_path, opt_folder_path)
-    sub_job_path = Path(opt_folder_path / "opt_python_CSF4.sub")
-
     # copy python script
     python_template_path = Path(python_template_dir / "run_opt.py")
     shutil.copy(python_template_path, opt_folder_path)
@@ -89,6 +83,14 @@ def opt_setup(conv_folder_path, conv_data, override, exists, struct_mode, silent
     if vp.check_poscar(new_poscar_path):
         if not silent:
             print("FOLDER SET UP FOR OPTIMISATION")
+        # define jobscript path
+        sub_job_path = Path(opt_folder_path / "optimise_python_VASP.sub")
+        # create jobscript contents
+        script_contents = hpc.write_job_script("run_opt.py", "VASP_opt", 12, "1-0")
+        # write jobscript
+        with open(sub_job_path, "w") as jobscript:
+            jobscript.write(script_contents)
+        # submit job
         hpc.submit_job(sub_job_path)
     else:
         print("OVERLAPPING ATOMS IN POSCAR, OPTIMISATION WILL NOT CONTINUE.")
@@ -100,7 +102,6 @@ def reopt_setup(
     opt_folder_path, incar_tag_change, incar_value_change, struct_mode, silent
 ):
     # template directory for scripts to copy
-    job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
     python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
 
     # find parent folder
@@ -150,11 +151,6 @@ def reopt_setup(
     new_poscar_path = opt_folder_path / "POSCAR"
     shutil.copy(poscar_path, new_poscar_path)
 
-    # copy opt job file (OR MAKE ONE - LESS TEMPLATES)
-    opt_job_path = Path(job_template_dir / "opt_python_CSF4.sub")
-    shutil.copy(opt_job_path, opt_folder_path)
-    sub_job_path = Path(opt_folder_path / "opt_python_CSF4.sub")
-
     # copy python script
     python_template_path = Path(python_template_dir / "run_opt.py")
     shutil.copy(python_template_path, opt_folder_path)
@@ -163,6 +159,14 @@ def reopt_setup(
     if vp.check_poscar(new_poscar_path):
         if not silent:
             print("FOLDER SET UP FOR OPTIMISATION")
+        # define jobscript path
+        sub_job_path = Path(opt_folder_path / "optimise_python_VASP.sub")
+        # create jobscript contents
+        script_contents = hpc.write_job_script("run_opt.py", "VASP_opt", 12, "1-0")
+        # write jobscript
+        with open(sub_job_path, "w") as jobscript:
+            jobscript.write(script_contents)
+        # submit job
         hpc.submit_job(sub_job_path)
     else:
         print("OVERLAPPING ATOMS IN POSCAR, OPTIMISATION WILL NOT CONTINUE.")
