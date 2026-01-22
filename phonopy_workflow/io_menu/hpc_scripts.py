@@ -13,8 +13,14 @@ def write_SLURM_script(
 ):
     if system_name == "ARCHER":
         print("Making job script for ARCHER")
+        print("Define environs")
+        print("Load modules")
+        print("Run calc command")
     else:
         print("Making job script for other systems")
+        print("Define environs")
+        print("Load modules")
+        print("Run calc command")
 
 
 def submit_job(job_path):

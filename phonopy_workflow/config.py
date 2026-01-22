@@ -1,13 +1,5 @@
-import socket
 import yaml
 from pathlib import Path
-
-HOST_MAP = {
-    "ln03": "ARCHER",
-    "ln04": "ARCHER",
-    # add more as needed
-}
-
 
 ## methods to find system name
 import socket
@@ -18,6 +10,19 @@ HOST_MAP = {
     "ln03": "ARCHER2",
     # add more as needed
 }
+
+
+def load_workflow_config():
+    # 1. User override in home directory
+    user_config = Path("~").expanduser() / "workflow_config.yaml"
+    if user_config.exists():
+        with open(user_config, "r") as f:
+            return yaml.safe_load(f)
+
+    # 2. Fallback to package default
+    default_config = Path(__file__).parent / "workflow_config.yaml"
+    with open(default_config, "r") as f:
+        return yaml.safe_load(f)
 
 
 def detect_system(all_configs):
@@ -41,11 +46,9 @@ def detect_system(all_configs):
     )
 
 
-# read yaml config file
-CONFIG_PATH = Path(__file__).parent / "workflow_config.yaml"
+# override yaml with user yaml if found
+all_configs = load_workflow_config()
 
-with open(CONFIG_PATH, "r") as f:
-    all_configs = yaml.safe_load(f)
 
 system_name = detect_system(all_configs)
 config = all_configs.get(system_name)

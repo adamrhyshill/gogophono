@@ -10,9 +10,7 @@ from phonopy_workflow.config import config
 JobDirPrefix = "Opt"
 
 RunVASP = (
-    f"{config["software"]["vasp_std"]["executable_cmd"]} \
-    {config["software"]["vasp_std"]["cores"]} \
-    {config["software"]["vasp_std"]["executable_name"]}",
+    f"{config["software"]["vasp_std"]["executable_cmd"]} {config["software"]["vasp_std"]["cores"]} {config["software"]["vasp_std"]["executable_name"]}",
 )
 
 if __name__ == "__main__":

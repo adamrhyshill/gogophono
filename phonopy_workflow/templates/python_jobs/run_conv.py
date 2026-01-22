@@ -17,14 +17,10 @@ kspacing_max_min = (1.250, 0.100)
 
 vasp_binaries = {
     "gam": (
-        f"{config["software"]["vasp_gam"]["executable_cmd"]}\
-    {config["software"]["vasp_gam"]["cores"]} \
-    {config["software"]["vasp_gam"]["executable_name"]}"
+        f"{config["software"]["vasp_gam"]["executable_cmd"]} {config["software"]["vasp_gam"]["cores"]} {config["software"]["vasp_gam"]["executable_name"]}"
     ),
     "std": (
-        f"{config["software"]["vasp_std"]["executable_cmd"]} \
-    {config["software"]["vasp_std"]["cores"]} \
-    {config["software"]["vasp_std"]["executable_name"]}"
+        f"{config["software"]["vasp_std"]["executable_cmd"]} {config["software"]["vasp_std"]["cores"]} {config["software"]["vasp_std"]["executable_name"]}"
     ),
 }
 
