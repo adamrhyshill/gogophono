@@ -40,18 +40,20 @@ def detect_python_environment():
 
 
 def validate_walltime(w):
-    # Matches HH:MM or D-HH:MM
-    pattern = r"^(\d+-)?([01]?\d|2[0-3]):[0-5]\d$"
+    # Accepts:
+    #   HH:MM:SS
+    #   D-HH:MM:SS
+    pattern = r"^(\d+-)?([0-1]?\d|2[0-3]):[0-5]\d:[0-5]\d$"
     return bool(re.match(pattern, w))
 
 
 def prompt_job_resources():
     # --- walltime ---
     while True:
-        walltime = input("Enter walltime (format HH:MM or D-HH:MM): ").strip()
+        walltime = input("Enter walltime (HH:MM:SS or D-HH:MM:SS): ").strip()
         if validate_walltime(walltime):
             break
-        print("Invalid walltime format. Examples: 02:30 or 1-12:00")
+        print("Invalid format. Examples: 02:00:00 or 1-12:00:00")
 
     # --- cores ---
     while True:
