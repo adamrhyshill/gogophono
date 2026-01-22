@@ -32,10 +32,6 @@ def conv_setup(poscar_path, struct_mode, silent):
     elif struct_mode == "mat":
         incar_path = Path(template_dir / "INCAR_conv_mat")
     shutil.copy(incar_path, conv_folder_path / "INCAR")
-    # copy job file
-    conv_job_path = Path(job_template_dir / "convergence_python_CSF4.sub")
-    shutil.copy(conv_job_path, conv_folder_path)
-    sub_job_path = Path(conv_folder_path / "convergence_python_CSF4.sub")
     # copy python script
     conv_python_path = Path(python_template_dir / "run_conv.py")
     shutil.copy(conv_python_path, conv_folder_path)
@@ -44,7 +40,17 @@ def conv_setup(poscar_path, struct_mode, silent):
     if vp.check_poscar(new_poscar_path):
         if not validate_file(new_poscar_path.with_name("POTCAR"), silent):
             if vp.create_potcar(new_poscar_path):
-                print("CREATED POTCAR IN CONVERGENCE DIRECTORY")
+                # print("CREATED POTCAR IN CONVERGENCE DIRECTORY")
+                # define jobscript path
+                sub_job_path = Path(conv_folder_path / "convergence_python_CSF4.sub")
+                # create jobscript contents
+                script_contents = hpc.write_job_script(
+                    "run_conv.py", "VASP_conv", 12, "1-0"
+                )
+                # write jobscript
+                with open(sub_job_path, "w") as jobscript:
+                    jobscript.write(script_contents)
+                # submit job
                 hpc.submit_job(sub_job_path)
 
     else:

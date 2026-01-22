@@ -1,81 +1,77 @@
 csf3:
+  type: "SLURM"
+
+  job:
+    account: "pp01"
 
   hpc:
 
     parallel_environments:
       amd.pe: [2, 32]
-    account: ""
 
   software:
     vasp_std:
       executable_name: "vasp_std_par"
       modules: ["apps/intel-19.1/vasp/5.4.4"]
       executable_cmd: "mpirun -n"
-      cores: 12
     vasp_gam:
       executable_name: "vasp_gam_par"
       modules: ["apps/intel-19.1/vasp/5.4.4"]
       executable_cmd: "mpirun -n"
-      cores: 12
     anaconda:
       executable_name: "python"
       modules: ["apps/binapps/anaconda3/2023.03"]
   pot_dir: "/opt/apps/apps/intel-19.1/vasp/5.4.4/pseudopotentials/potpaw_PBE.54"
-  account:
-    account_name: ""
 
 csf4:
+  type: "SLURM"
+  job:
+    account: "pp01"
 
   hpc:
 
     parallel_environments:
       multicore: [2, 40]
-    account: ""
 
   software:
     vasp_std:
       executable_name: "vasp_std"
       modules: ["vasp/5.4.4-iomkl-2020.02"]
       executable_cmd: "mpirun -n"
-      cores: 12
     vasp_gam:
       executable_name: "vasp_gam"
       modules: ["vasp/5.4.4-iomkl-2020.02"]
       executable_cmd: "mpirun -n"
-      cores: 12
     anaconda:
       executable_name: "python"
       modules: ["apps/binapps/anaconda3/2023.03"]
   pot_dir: "/opt/software/RI/apps/VASP/5.4.4-iomkl-2020.02/pseudopotentials/potpaw_PBE.54/"
-  account:
-    account_name: ""
 
 ARCHER:
+  type: "SLURM"
+  job:
+    account: "XXX"
 
   hpc:
 
     parallel_environments:
       NAME_SERIAL: [1, 1]
       NAME_MULTICORE: [2, 40]
-    account: ""
+
 
   software:
     vasp_std:
       executable_name: "/work/e05/e05/shared/ske/VASP-6.2.0/bin/vasp_std.b04"
       modules: ["PATH"]
       executable_cmd: "srun"
-      cores: 12
     vasp_gam:
       executable_name: "/work/e05/e05/shared/ske/VASP-6.2.0/bin/vasp_std.b04"
       modules: ["PATH"]
       executable_cmd: "srun"
-      cores: 12
     anaconda:
       executable_name: "python"
       modules: ["PATH"]
   pot_dir: "/mnt/lustre/a2fs-work2/work/e05/e05/shared/ske/VASP/potpaw_PBE.64/"
-  account:
-    account_name: ""
 
 GENERIC_SLURM:
 
@@ -96,8 +92,6 @@ GENERIC_SLURM:
       executable_name: "python"
       modules: ["PATH"]
     pot_dir: ""
-    account:
-      account_name: ""
 
 GENERIC_SGE:
 
@@ -118,5 +112,3 @@ GENERIC_SGE:
       executable_name: "python"
       modules: ["PATH"]
     pot_dir: ""
-    account:
-      account_name: ""
