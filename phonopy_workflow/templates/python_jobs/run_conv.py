@@ -21,7 +21,7 @@ vasp_binaries = {
         f'{config["software"]["vasp_gam"]["executable_cmd"]} {sys.argv[1]} {config["software"]["vasp_gam"]["executable_name"]}'
     ),
     "std": (
-        f'{config["software"]["vasp_std"]["executable_cmd"]} {sys.argv[1]} {config["software"]["vasp_std"]["cores"]} {config["software"]["vasp_std"]["executable_name"]}'
+        f'{config["software"]["vasp_std"]["executable_cmd"]} {sys.argv[1]} {config["software"]["vasp_std"]["executable_name"]}'
     ),
 }
 
