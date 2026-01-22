@@ -10,12 +10,12 @@ csf3:
     vasp_std:
       executable_name: "vasp_std_par"
       modules: ["apps/intel-19.1/vasp/5.4.4"]
-      executable_cmd: "mpi run -n"
+      executable_cmd: "mpirun -n"
       cores: 12
     vasp_gam:
       executable_name: "vasp_gam_par"
       modules: ["apps/intel-19.1/vasp/5.4.4"]
-      executable_cmd: "mpi run -n"
+      executable_cmd: "mpirun -n"
       cores: 12
     anaconda:
       executable_name: "python"
@@ -36,12 +36,12 @@ csf4:
     vasp_std:
       executable_name: "vasp_std"
       modules: ["vasp/5.4.4-iomkl-2020.02"]
-      executable_cmd: "mpi run -n"
+      executable_cmd: "mpirun -n"
       cores: 12
     vasp_gam:
       executable_name: "vasp_gam"
       modules: ["vasp/5.4.4-iomkl-2020.02"]
-      executable_cmd: "mpi run -n"
+      executable_cmd: "mpirun -n"
       cores: 12
     anaconda:
       executable_name: "python"
