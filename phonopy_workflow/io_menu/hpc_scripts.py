@@ -69,7 +69,7 @@ def prompt_job_resources():
             break
         print("Nodes must be a positive integer")
 
-    return walltime, cores, nodes
+    return cores, walltime, nodes
 
 
 def write_job_script(job_type, job_name, cores, walltime, nodes):
