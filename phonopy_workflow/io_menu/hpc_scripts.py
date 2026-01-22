@@ -61,9 +61,13 @@ def write_job_script(job_type, job_name, cores, walltime):
 
             # Detect active Python environment
             env_info = detect_python_environment()
-            conda_env = env_info["conda_env"]
             python_exe = env_info["python_exe"]
-            print(env_info)
+            if env_info["env_type"] == "virtualenv":
+                activate_cmd = f"source {env_info['env_path']}/bin/activate"
+            elif env_info["env_type"] == "conda":
+                activate_cmd = f"source activate {env_info['env_name']}"
+            else:
+                activate_cmd = ""
 
             # Build the script text
             script = f"""#!/bin/bash --login
@@ -77,7 +81,7 @@ module load {anaconda_mod}
 module load {vasp_mod}
 
 # Activate the environment
-source activate {conda_env}
+{activate_cmd}
 # Run the workflow
 {python_exe} {job_type} {cores}
 
