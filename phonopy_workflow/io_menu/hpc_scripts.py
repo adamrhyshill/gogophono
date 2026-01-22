@@ -38,9 +38,13 @@ def write_job_script(job_type, job_name, cores, walltime):
 
             # Extract values from YAML
             account_name = config["job"]["account"]
+            print(account_name)
             pe_name = config["hpc"]["parallel_environments"]
+            print(account_name)
             anaconda_mod = config["software"]["anaconda"]["modules"][0]
+            print(account_name)
             vasp_mod = config["software"]["vasp_std"]["modules"][0]
+            print(account_name)
 
             # Detect active Python environment
             env_info = detect_python_environment()

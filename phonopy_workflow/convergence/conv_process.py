@@ -42,7 +42,7 @@ def conv_setup(poscar_path, struct_mode, silent):
             if vp.create_potcar(new_poscar_path):
                 # print("CREATED POTCAR IN CONVERGENCE DIRECTORY")
                 # define jobscript path
-                sub_job_path = Path(conv_folder_path / "convergence_python_CSF4.sub")
+                sub_job_path = Path(conv_folder_path / "convergence_python_VASP.sub")
                 # create jobscript contents
                 script_contents = hpc.write_job_script(
                     "run_conv.py", "VASP_conv", 12, "1-0"

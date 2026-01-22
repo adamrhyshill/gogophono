@@ -5,9 +5,7 @@ csf3:
     account: "pp01"
 
   hpc:
-
-    parallel_environments:
-      amd.pe: [2, 32]
+    parallel_environments: "amd.pe"
 
   software:
     vasp_std:
@@ -29,9 +27,7 @@ csf4:
     account: "pp01"
 
   hpc:
-
-    parallel_environments:
-      multicore: [2, 40]
+    parallel_environments: "multicore"
 
   software:
     vasp_std:
@@ -53,11 +49,7 @@ ARCHER:
     account: "XXX"
 
   hpc:
-
-    parallel_environments:
-      NAME_SERIAL: [1, 1]
-      NAME_MULTICORE: [2, 40]
-
+    parallel_environments: "ARCHER_QUEUE_NAME"
 
   software:
     vasp_std:
@@ -74,12 +66,12 @@ ARCHER:
   pot_dir: "/mnt/lustre/a2fs-work2/work/e05/e05/shared/ske/VASP/potpaw_PBE.64/"
 
 GENERIC_SLURM:
+  type: "SLURM"
+  job:
+    account: "XXX"
 
   hpc:
-
-    parallel_environments:
-      NAME_SERIAL: [1, 1]
-      NAME_MULTICORE: [2, 40]
+    parallel_environments: "SLURM_QUEUE_NAME"
 
   software:
     vasp_std:
@@ -94,12 +86,11 @@ GENERIC_SLURM:
     pot_dir: ""
 
 GENERIC_SGE:
-
+  type: "SGE"
+  job:
+    account: "XXX"
   hpc:
-
-    parallel_environments:
-      NAME_SERIAL: [1, 1]
-      NAME_MULTICORE: [2, 40]
+    parallel_environments: "SGE_QUEUE_NAME"
 
   software:
     vasp_std:
