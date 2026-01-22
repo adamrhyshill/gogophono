@@ -65,7 +65,7 @@ module load {vasp_mod}
 # Activate the environment
 source activate {conda_env}
 # Run the workflow
-{python_exe} {job_type}
+{python_exe} {job_type} {cores}
 
 # Optional cleanup
 source deactivate

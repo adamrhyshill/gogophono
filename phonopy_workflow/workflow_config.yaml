@@ -40,7 +40,7 @@ csf4:
       executable_cmd: "mpirun -n"
     anaconda:
       executable_name: "python"
-      modules: ["apps/binapps/anaconda3/2023.03"]
+      modules: ["anaconda3/2022.10"]
   pot_dir: "/opt/software/RI/apps/VASP/5.4.4-iomkl-2020.02/pseudopotentials/potpaw_PBE.54/"
 
 ARCHER:
