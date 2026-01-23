@@ -667,9 +667,9 @@ def main_menu():
         print("5. Amset")
         print("6. Tools")
         print("7. Workflow")
-        print("\n\n")
-        print(f"M. Swap Operation Mode. Currently {struct_mode} mode.")
         print("0. Exit")
+        print("\n")
+        print(f"M. Swap Operation Mode. Currently {struct_mode} mode.")
         choice = input("\nSelect an option by number: ")
 
         match choice:
