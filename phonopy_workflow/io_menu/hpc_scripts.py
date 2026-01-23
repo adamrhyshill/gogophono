@@ -90,7 +90,7 @@ def write_job_script(job_type, job_name, cores, walltime, nodes):
             if env_info["env_type"] == "virtualenv":
                 activate_cmd = f"source {env_info['env_path']}/bin/activate"
             elif env_info["env_type"] == "conda":
-                activate_cmd = f"source activate {env_info['env_name']}"
+                activate_cmd = f"conda activate {env_info['env_name']}"
             else:
                 activate_cmd = ""
 
