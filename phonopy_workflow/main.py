@@ -512,7 +512,15 @@ def workflow_menu():
                 print("Batch convergence submit for CIFs")
                 cif_dir = get_file_path("dir containing CIFs")
                 workflow.cif_convert_batch(cif_dir)
-                workflow.POSCAR_convert_batch(cif_dir, struct_mode, silent)
+                user_cores, user_time, user_nodes = prompt_job_resources()
+                workflow.POSCAR_convert_batch(
+                    cif_dir,
+                    struct_mode,
+                    silent,
+                    user_cores,
+                    user_time,
+                    user_nodes,
+                )
                 input("Press Enter to continue...")
             case "2":
                 print("Batch convergence submit for POSCARs")
