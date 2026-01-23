@@ -21,13 +21,7 @@ from phonopy_workflow.convergence.conv_process import (
     get_conv_val,
 )
 from phonopy_workflow.optimisation.opt_process import opt_setup, reopt_setup
-from phonopy_workflow.workflow.workflow import (
-    cif_convert_batch,
-    POSCAR_convert_batch,
-    batch_convergence_param_calc,
-    batch_optimise_calc,
-    batch_reopt_calc,
-)
+import phonopy_workflow.workflow.workflow as workflow
 from phonopy_workflow.io_menu.hpc_scripts import prompt_job_resources
 
 silent = True
@@ -508,7 +502,7 @@ def workflow_menu():
         print("3. Batch compute convergence thresholds")
         print("4. Batch optimisation of converged calcs")
         print("5. Batch reoptimisation of optimised calcs")
-        print("6. Batch gas conformer calculation.")
+        print("6. Batch gas conformer calculation")
         # print("7. Construct workflow.")
         print("0. Return to main menu")
         choice = input("\nChoose a workflow menu option: ")
@@ -517,14 +511,14 @@ def workflow_menu():
             case "1":
                 print("Batch convergence submit for CIFs")
                 cif_dir = get_file_path("dir containing CIFs")
-                cif_convert_batch(cif_dir)
-                POSCAR_convert_batch(cif_dir, struct_mode, silent)
+                workflow.cif_convert_batch(cif_dir)
+                workflow.POSCAR_convert_batch(cif_dir, struct_mode, silent)
                 input("Press Enter to continue...")
             case "2":
                 print("Batch convergence submit for POSCARs")
                 poscar_parent_dir = get_file_path("Parent dir containing POSCARs")
                 user_cores, user_time, user_nodes = prompt_job_resources()
-                POSCAR_convert_batch(
+                workflow.POSCAR_convert_batch(
                     poscar_parent_dir,
                     struct_mode,
                     silent,
@@ -552,7 +546,7 @@ def workflow_menu():
                     threshold_cut = get_float(
                         "Enter a new value for planewaves cutoff (meV/atom): "
                     )
-                batch_convergence_param_calc(
+                workflow.batch_convergence_param_calc(
                     parent_dir, safe_mode, threshold_cut, threshold_k, struct_mode
                 )
                 input("Press Enter to continue...")
@@ -572,7 +566,7 @@ def workflow_menu():
                     )
                     override = True
                 user_cores, user_time, user_nodes = prompt_job_resources()
-                batch_optimise_calc(
+                workflow.batch_optimise_calc(
                     parent_dir,
                     override,
                     conv_values,
@@ -601,7 +595,7 @@ def workflow_menu():
                     incar_value_change = None
 
                 user_cores, user_time, user_nodes = prompt_job_resources()
-                batch_reopt_calc(
+                workflow.batch_reopt_calc(
                     parent_dir,
                     incar_tag_change,
                     incar_value_change,
@@ -618,36 +612,37 @@ def workflow_menu():
                 cif_path = get_file_path(
                     "CIF to extract molecules or directory containing batch of CIFs"
                 )
-                override = False
-                # if file exists, try reading INCAR
+                # extract confs first
                 if validate_file(cif_path, silent):
                     extract_confs(cif_path)
-                    if get_confirm("Run optimisation on gas structure? (y/n): "):
-                        if get_confirm(
-                            "Override planewave set with user values? (y/n): "
-                        ):
-                            conv_values[0:3] = [1, 1, 1]
-                            conv_values[3] = get_float(
-                                "Enter a new value for planewave cutoff (eV): "
-                            )
-                            override = True
-                        user_cores, user_time, user_nodes = prompt_job_resources()
-
                 elif os.path.isdir(cif_path):
                     batch_confs(cif_path)
-                    if get_confirm("Run optimisation on gas structure? (y/n): "):
-                        if get_confirm(
-                            "Override convergence set with user values (applies to files)? (y/n): "
-                        ):
-                            conv_values[0:3] = [1, 1, 1]
-                            conv_values[3] = get_float(
-                                "Enter a new value for planewave cutoff (eV): "
-                            )
-                            override = True
-                        user_cores, user_time, user_nodes = prompt_job_resources()
-                        print("running batch opt")
                 else:
                     print("CIF does not exist.")
+                override = False
+                # ask to run opts
+                if get_confirm("Run optimisation on gas structure? (y/n): "):
+                    # ask to override conv values
+                    if get_confirm(
+                        "Override convergence set with user values (applies to files)? (y/n): "
+                    ):
+                        conv_values[0:3] = [1, 1, 1]
+                        conv_values[3] = get_float(
+                            "Enter a new value for planewave cutoff (eV): "
+                        )
+                        override = True
+                    user_cores, user_time, user_nodes = prompt_job_resources()
+                    print("running gas opt")
+                    workflow.batch_gas_optimise_calc(
+                        cif_path,
+                        override,
+                        conv_values,
+                        struct_mode,
+                        silent,
+                        user_cores,
+                        user_time,
+                        user_nodes,
+                    )
                 input("Press Enter to continue...")
             case "0":
                 break
@@ -668,7 +663,6 @@ def main_menu():
         print("6. Tools")
         print("7. Workflow")
         print("0. Exit")
-        print("\n")
         print(f"M. Swap Operation Mode. Currently {struct_mode} mode.")
         choice = input("\nSelect an option by number: ")
 

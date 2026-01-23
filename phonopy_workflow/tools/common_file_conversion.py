@@ -302,7 +302,7 @@ def extract_confs(input_struct):
             m.to_xyz_file(xyz_out)
             mol = Molecule.from_file(xyz_out)
             supercell = mol.get_boxed_structure(30, 30, 30)
-            supercell.to(fmt="CIF", filename=cif_out)
+            # supercell.to(fmt="CIF", filename=cif_out)
             supercell.to(fmt="poscar", filename=poscar_out)
 
 
