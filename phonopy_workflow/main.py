@@ -272,10 +272,12 @@ def optimisation_menu():
                         "Type replacement parameter keys from INCAR (e.g. ISIF or IVDW) separated by commas: "
                     ).upper()
                     incar_tag_change = incar_tag_read.split(",")
+                    print(incar_tag_change)
                     incar_value_read = input(
                         "Type new values for INCAR parameters (e.g. number or .TRUE.) separated by commas: "
                     )
                     incar_value_change = incar_value_read.split(",")
+                    print(incar_value_change)
                 else:
                     incar_tag_change = None
                     incar_value_change = None
