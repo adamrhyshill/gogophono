@@ -280,6 +280,8 @@ def batch_confs(CIF_dir):
             # copy cif into folder
             shutil.copy(file_name, dest_name)
             extract_confs(dest_name)
+            # remove cif to tidy and avoid infinite loops
+            shutil.rmtree(dest_name)
     else:
         print("NO CIF FILES FOUND IN DIRECTORY FOR GAS TRANSFORM")
 
