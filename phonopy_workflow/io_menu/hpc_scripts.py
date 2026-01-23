@@ -118,7 +118,7 @@ export OPENBLAS_NUM_THREADS=1
 # Run the workflow
 {python_exe} {job_type}
 # Optional cleanup
-source deactivate
+conda deactivate
 """
         else:
             print("Making job script for SLURM systems")
