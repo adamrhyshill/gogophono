@@ -225,17 +225,17 @@ def batch_gas_optimise_calc(
             if not override:
                 # find convergence values from prior calc
                 conv_values = conv_process.get_conv_val(conv_parent)
-            exists = True
         else:
-            print(f"NO CONVERGENCE DATA FOR {gas_file_path}! SKIPPING FILE")
-            exists = False
+            if not override:
+                print(
+                    f"NO CONVERGENCE DATA AVAILABLE FOR {gas_file_path}! SKIPPING FILE"
+                )
+                continue
 
         opt_process.opt_gas_setup(
             gas_file_path,
             conv_parent,
             conv_values,
-            override,
-            exists,
             struct_mode,
             silent,
             user_cores,
