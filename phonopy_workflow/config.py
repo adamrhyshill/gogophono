@@ -7,7 +7,8 @@ import socket
 # Manual fallback mapping
 HOST_MAP = {
     "ln02": "ARCHER",
-    "ln03": "ARCHER2",
+    "ln03": "ARCHER",
+    "ln04": "ARCHER",
     # add more as needed
 }
 

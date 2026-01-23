@@ -448,7 +448,6 @@ def tools_menu():
         print("4. Check POSCAR for errors.")
         print("5. Check INCAR for errors.")
         print("6. Convert between common file types.")
-        print("7. Extract all gas-phase molecules from CIF.")
         print("0. Return to main menu")
         choice = input("\nChoose a tools menu option: ")
 
@@ -487,17 +486,6 @@ def tools_menu():
             case "6":
                 print("Convert between common file types: ")
                 conversion()
-            case "7":
-                print("Extract all unique molecules for gas phase calc.")
-                cif_path = get_file_path("CIF to extract molecules")
-                # if file exists, try reading INCAR
-                if validate_file(cif_path, silent):
-                    extract_confs(cif_path)
-                elif os.path.isdir(cif_path):
-                    batch_confs(cif_path)
-                else:
-                    print("CIF does not exist.")
-                input("Press Enter to continue...")
             case "0":
                 break
             case _:
@@ -520,7 +508,7 @@ def workflow_menu():
         print("3. Batch compute convergence thresholds")
         print("4. Batch optimisation of converged calcs")
         print("5. Batch reoptimisation of optimised calcs")
-        # print("6. Check status.")
+        print("6. Batch gas conformer calculation.")
         # print("7. Construct workflow.")
         print("0. Return to main menu")
         choice = input("\nChoose a workflow menu option: ")
@@ -573,6 +561,7 @@ def workflow_menu():
                 parent_dir = get_file_path(
                     "Parent dir containing completed convergence tests"
                 )
+                override = False
                 # check if user wants to override kpoints with value
                 if get_confirm("Override convergence set with user values? (y/n): "):
                     conv_values[0] = get_int("Enter a new number for kx points: ")
@@ -624,6 +613,42 @@ def workflow_menu():
                 )
 
                 input("Press Enter to continue...")
+            case "6":
+                print("Extract all unique molecules for gas phase calc.")
+                cif_path = get_file_path(
+                    "CIF to extract molecules or directory containing batch of CIFs"
+                )
+                override = False
+                # if file exists, try reading INCAR
+                if validate_file(cif_path, silent):
+                    extract_confs(cif_path)
+                    if get_confirm("Run optimisation on gas structure? (y/n): "):
+                        if get_confirm(
+                            "Override planewave set with user values? (y/n): "
+                        ):
+                            conv_values[0:3] = [1, 1, 1]
+                            conv_values[3] = get_float(
+                                "Enter a new value for planewave cutoff (eV): "
+                            )
+                            override = True
+                        user_cores, user_time, user_nodes = prompt_job_resources()
+
+                elif os.path.isdir(cif_path):
+                    batch_confs(cif_path)
+                    if get_confirm("Run optimisation on gas structure? (y/n): "):
+                        if get_confirm(
+                            "Override convergence set with user values (applies to files)? (y/n): "
+                        ):
+                            conv_values[0:3] = [1, 1, 1]
+                            conv_values[3] = get_float(
+                                "Enter a new value for planewave cutoff (eV): "
+                            )
+                            override = True
+                        user_cores, user_time, user_nodes = prompt_job_resources()
+                        print("running batch opt")
+                else:
+                    print("CIF does not exist.")
+                input("Press Enter to continue...")
             case "0":
                 break
             case _:
@@ -641,6 +666,7 @@ def main_menu():
         print("5. Amset")
         print("6. Tools")
         print("7. Workflow")
+        print(f"M. Swap Operation Mode. Currently {struct_mode}")
         print("0. Exit")
         choice = input("\nSelect an option by number: ")
 
@@ -659,6 +685,17 @@ def main_menu():
                 tools_menu()
             case "7":
                 workflow_menu()
+            case "M" | "m":
+                if struct_mode == "mol":
+                    struct_mode = "mat"
+                    print(
+                        "Swapped from molecular to materials mode. Default INCAR values have changed."
+                    )
+                elif struct_mode == "mat":
+                    struct_mode = "mol"
+                    print(
+                        "Swapped from materials to molecular mode. Default INCAR values have changed."
+                    )
             case "0":
                 print("Exiting program.")
                 break

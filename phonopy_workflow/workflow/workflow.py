@@ -47,6 +47,12 @@ def find_files(dir_read, string_search):
             return full_opt_list
         else:
             print("NO COMPLETE OPTIMISATIONS FOUND")
+    elif string_search == "gas":
+        full_gas_list = list(dir_path.rglob("*.poscar"))
+        if len(full_gas_list) > 0:
+            return full_gas_list
+        else:
+            print("NO GAS POSCARS FOUND")
 
 
 def cif_convert_batch(CIF_dir):
@@ -141,6 +147,8 @@ def batch_optimise_calc(
             exists = True
         else:
             exists = False
+            print(f"NO CONVERGENCE DATA FOR {conv_file_path}! SKIPPING FILE")
+            continue
         ### something to check if folder is missing
 
         opt_process.opt_setup(
@@ -188,3 +196,49 @@ def batch_reopt_calc(
                 user_time,
                 user_nodes,
             )
+        else:
+            print(f"NO OPTIMISATION DATA FOR {opt_path}! SKIPPING FILE")
+            continue
+
+
+def batch_gas_optimise_calc(
+    parent_dir,
+    override,
+    conv_values,
+    struct_mode,
+    silent,
+    user_cores,
+    user_time,
+    user_nodes,
+):
+    print("Running batch gas optimisation calculation")
+    gas_file_list = find_files(parent_dir, "gas")
+    print("Setting up gas optimisation simulations")
+    for i in tqdm(range(len(gas_file_list))):
+        # gas poscars
+        gas_file_path = Path(gas_file_list[i])
+        # "grandparent" folder for structure
+        struct_parent = gas_file_path.parent.parent
+        conv_parent = struct_parent / "0_convergence_test"
+
+        if validate_conv_dir(conv_parent):
+            if not override:
+                # find convergence values from prior calc
+                conv_values = conv_process.get_conv_val(conv_parent)
+            exists = True
+        else:
+            print(f"NO CONVERGENCE DATA FOR {gas_file_path}! SKIPPING FILE")
+            exists = False
+
+        opt_process.opt_gas_setup(
+            gas_file_path,
+            conv_parent,
+            conv_values,
+            override,
+            exists,
+            struct_mode,
+            silent,
+            user_cores,
+            user_time,
+            user_nodes,
+        )

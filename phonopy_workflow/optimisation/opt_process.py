@@ -49,6 +49,7 @@ def opt_setup(
     python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
 
     parent_folder = Path(conv_folder_path).parent
+
     # make opt folder
     opt_folder_path = Path(parent_folder / "1_structure_optimisation")
     os.makedirs(opt_folder_path, exist_ok=True)
@@ -67,7 +68,8 @@ def opt_setup(
     opt_data_path = Path(opt_folder_path / "INCAR")
     # overwrite with new cutoff value
     vp.write_incar(opt_data_path, conv_data[3], "INCAR", "opt", struct_mode)
-    # make new KPOINTS file
+
+    # make new KPOINTS file from converged data
     vp.write_k_points(opt_data_path, conv_data[:3], "KPOINTS")
 
     if override:
@@ -169,6 +171,66 @@ def reopt_setup(
     poscar_path = prev_folder_path / "POSCAR.Opt"
     new_poscar_path = opt_folder_path / "POSCAR"
     shutil.copy(poscar_path, new_poscar_path)
+
+    # copy python script
+    python_template_path = Path(python_template_dir / "run_opt.py")
+    shutil.copy(python_template_path, opt_folder_path)
+
+    # check if folder contains POSCAR, POTCAR
+    if vp.check_poscar(new_poscar_path):
+        if not silent:
+            print("FOLDER SET UP FOR OPTIMISATION")
+        # define jobscript path
+        sub_job_path = Path(opt_folder_path / "optimise_python_VASP.sub")
+        # create jobscript contents
+        script_contents = hpc.write_job_script(
+            "run_opt.py", "VASP_opt", user_cores, user_time, user_nodes
+        )
+        # write jobscript
+        with open(sub_job_path, "w") as jobscript:
+            jobscript.write(script_contents)
+        # submit job
+        hpc.submit_job(sub_job_path)
+    else:
+        print("OVERLAPPING ATOMS IN POSCAR, OPTIMISATION WILL NOT CONTINUE.")
+        print("CLEANING UP DIRECTORY.")
+        shutil.rmtree(opt_folder_path)
+
+
+def opt_gas_setup(
+    gas_file_path,
+    conv_parent,
+    conv_values,
+    struct_mode,
+    silent,
+    user_cores=12,
+    user_time="1-0",
+    user_nodes=1,
+):
+    mol = gas_file_path.stem
+    # template directory for scripts to copy
+    python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
+    # find parent folder
+    parent_folder = Path(conv_parent).parent
+
+    # make opt folder
+    opt_folder_path = Path(parent_folder / "Gas_mols" / f"1_{mol}_optimisation")
+    os.makedirs(opt_folder_path, exist_ok=True)
+    # copy files to simulation folder if convergence exists
+    # don't want to copy POSCAR from conv - just use gas but rename
+    new_poscar_path = Path(opt_folder_path / "POSCAR")
+    shutil.copy(gas_file_path, new_poscar_path)
+    # create potcar for gas mol
+    vp.create_potcar(new_poscar_path)
+
+    ## write new INCAR
+    opt_data_path = Path(opt_folder_path / "INCAR")
+    # overwrite with new cutoff value
+    vp.write_incar(opt_data_path, conv_values[3], "INCAR", "opt", struct_mode)
+    # fix cell size for gas
+    vp.incar_change("IVDW", 1)
+    # make new KPOINTS file from converged data
+    vp.write_k_points(opt_data_path, conv_values[:3], "KPOINTS")
 
     # copy python script
     python_template_path = Path(python_template_dir / "run_opt.py")
