@@ -4,6 +4,7 @@ import sys
 import shutil
 import csv
 import math
+import time
 import numpy as np
 import phonopy_workflow.tools.vasp_parse as vp
 from phonopy_workflow.config import config
@@ -156,6 +157,7 @@ if __name__ == "__main__":
                 vasp_command = vasp_binaries["gam"]
 
             os.system('{0} > "../{1}.out"'.format(vasp_command, dir_name))
+            time.sleep(10)
 
             result = vp.read_outcar(r"OUTCAR")
 

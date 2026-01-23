@@ -102,7 +102,7 @@ def write_job_script(job_type, job_name, cores, walltime, nodes):
 #SBATCH --time={walltime}
 #SBATCH --account={account_name}
 #SBATCH --partition={pe_name}
-#SBATCH --qos=standard
+#SBATCH --qos=short
 
 # Setup the job environment (this module needs to be loaded before any other modules).
 

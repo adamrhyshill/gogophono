@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import sys
+import time
 import phonopy_workflow.tools.vasp_parse as vp
 from phonopy_workflow.config import config
 
@@ -90,6 +91,7 @@ if __name__ == "__main__":
         os.chdir(job_dir)
 
         os.system('{0} | tee "../{1}.out"'.format(RunVASP, job_dir))
+        time.sleep(10)
 
         os.chdir("..")
 
