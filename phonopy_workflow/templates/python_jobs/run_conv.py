@@ -16,7 +16,7 @@ cutoff_step = None
 
 kspacing_max_min = (1.250, 0.100)
 
-if len(sys.argv > 1):
+if len(sys.argv) > 1:
     vasp_binaries = {
         "gam": (
             f'{config["software"]["vasp_gam"]["executable_cmd"]} {sys.argv[1]} {config["software"]["vasp_gam"]["executable_name"]}'

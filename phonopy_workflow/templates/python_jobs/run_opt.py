@@ -9,7 +9,7 @@ from phonopy_workflow.config import config
 
 JobDirPrefix = "Opt"
 
-if len(sys.argv > 1):
+if len(sys.argv) > 1:
     RunVASP = f'{config["software"]["vasp_std"]["executable_cmd"]} {sys.argv[1]} {config["software"]["vasp_std"]["executable_name"]}'
 else:
     RunVASP = f'{config["software"]["vasp_std"]["executable_cmd"]} {config["software"]["vasp_std"]["executable_name"]}'
