@@ -297,7 +297,7 @@ def extract_confs(input_struct):
         for i, m in enumerate(mol_list):
             print(i, m)
             xyz_out = Path(input_struct).with_name(
-                str(file_out) + f"_{m.molecular_formula}_" + f"_{i}" + ".xyz"
+                str(file_out) + f"_{m.molecular_formula}" + f"_{i}" + ".xyz"
             )
             cif_out = Path(input_struct).with_name(str(file_out) + f"_{i}" + ".cif")
             poscar_out = Path(input_struct).with_name(
