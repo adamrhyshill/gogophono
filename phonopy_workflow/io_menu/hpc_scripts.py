@@ -115,7 +115,7 @@ export OPENBLAS_NUM_THREADS=1
 # Activate the environment
 {activate_cmd}
 # Run the workflow
-{python_exe} {job_type} {cores}
+{python_exe} {job_type}
 # Optional cleanup
 source deactivate
 """

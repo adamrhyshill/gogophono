@@ -57,7 +57,7 @@ ARCHER:
       modules: ["PATH"]
       executable_cmd: "srun"
     vasp_gam:
-      executable_name: "/work/e05/e05/shared/ske/VASP-6.2.0/bin/vasp_std.b04"
+      executable_name: "/work/e05/e05/shared/ske/VASP-6.2.0/bin/vasp_gam.b04"
       modules: ["PATH"]
       executable_cmd: "srun"
     anaconda:

@@ -16,14 +16,24 @@ cutoff_step = None
 
 kspacing_max_min = (1.250, 0.100)
 
-vasp_binaries = {
-    "gam": (
-        f'{config["software"]["vasp_gam"]["executable_cmd"]} {sys.argv[1]} {config["software"]["vasp_gam"]["executable_name"]}'
-    ),
-    "std": (
-        f'{config["software"]["vasp_std"]["executable_cmd"]} {sys.argv[1]} {config["software"]["vasp_std"]["executable_name"]}'
-    ),
-}
+if len(sys.argv > 1):
+    vasp_binaries = {
+        "gam": (
+            f'{config["software"]["vasp_gam"]["executable_cmd"]} {sys.argv[1]} {config["software"]["vasp_gam"]["executable_name"]}'
+        ),
+        "std": (
+            f'{config["software"]["vasp_std"]["executable_cmd"]} {sys.argv[1]} {config["software"]["vasp_std"]["executable_name"]}'
+        ),
+    }
+else:
+    vasp_binaries = {
+        "gam": (
+            f'{config["software"]["vasp_gam"]["executable_cmd"]} {config["software"]["vasp_gam"]["executable_name"]}'
+        ),
+        "std": (
+            f'{config["software"]["vasp_std"]["executable_cmd"]} {config["software"]["vasp_std"]["executable_name"]}'
+        ),
+    }
 
 # Default values.
 
