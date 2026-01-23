@@ -176,7 +176,7 @@ def submit_job(job_path):
         result = sp.run(
             ["sbatch", job_name], check=True, capture_output=True, text=True
         )
-        print("Job submitted successfully:")
+        print(f"Job {job_path} submitted successfully:")
         print(result.stdout)
     except sp.CalledProcessError as e:
         print("Error submitting job:")
