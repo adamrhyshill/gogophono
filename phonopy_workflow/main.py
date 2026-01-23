@@ -268,12 +268,14 @@ def optimisation_menu():
             case "6":
                 print("Set up a reoptimisation with new parameters")
                 if get_confirm("Change INCAR parameter? (y/n): "):
-                    incar_tag_change = input(
-                        "Type replacement parameter from INCAR e.g. ISIF: "
+                    incar_tag_read = input(
+                        "Type replacement parameter keys from INCAR (e.g. ISIF or IVDW) separated by commas: "
                     ).upper()
-                    incar_value_change = input(
-                        "Type new value for INCAR parameter e.g. num or .TRUE.: "
+                    incar_tag_change = incar_tag_read.split(",")
+                    incar_value_read = input(
+                        "Type new values for INCAR parameters (e.g. number or .TRUE.) separated by commas: "
                     )
+                    incar_value_change = incar_value_read.split(",")
                 else:
                     incar_tag_change = None
                     incar_value_change = None
