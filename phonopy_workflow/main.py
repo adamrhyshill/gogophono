@@ -667,7 +667,8 @@ def main_menu():
         print("5. Amset")
         print("6. Tools")
         print("7. Workflow")
-        print(f"M. Swap Operation Mode. Currently {struct_mode}")
+        print("\n\n")
+        print(f"M. Swap Operation Mode. Currently {struct_mode} mode.")
         print("0. Exit")
         choice = input("\nSelect an option by number: ")
 
@@ -697,6 +698,7 @@ def main_menu():
                     print(
                         "Swapped from materials to molecular mode. Default INCAR values have changed."
                     )
+                input("Press Enter to continue...")
             case "0":
                 print("Exiting program.")
                 break
