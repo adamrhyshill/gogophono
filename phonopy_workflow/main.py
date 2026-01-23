@@ -656,6 +656,7 @@ def workflow_menu():
 
 
 def main_menu():
+    global struct_mode
     while True:
         clear_screen()
         print("\n=== Main Menu ===")
