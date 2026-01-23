@@ -85,6 +85,7 @@ def write_job_script(job_type, job_name, cores, walltime, nodes):
 
             # Detect active Python environment
             env_info = detect_python_environment()
+            print(env_info)
             python_exe = env_info["python_exe"]
             if env_info["env_type"] == "virtualenv":
                 activate_cmd = f"source {env_info['env_path']}/bin/activate"
@@ -130,6 +131,7 @@ source deactivate
 
             # Detect active Python environment
             env_info = detect_python_environment()
+            print(env_info)
             python_exe = env_info["python_exe"]
             if env_info["env_type"] == "virtualenv":
                 activate_cmd = f"source {env_info['env_path']}/bin/activate"

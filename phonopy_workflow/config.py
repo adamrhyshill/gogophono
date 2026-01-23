@@ -35,12 +35,17 @@ def detect_system(all_configs):
         if part in all_configs:
             return part
 
-    # 2. Try manual hostname → system mapping
-    short = parts[0]  # e.g. "ln02"
+    # 2. ARCHER2 detection (login nodes or compute nodes)
+    short = parts[0]  # e.g. "ln02" or "nid001234"
+    if short.startswith("ln") or short.startswith("nid"):
+        if "ARCHER" in all_configs:
+            return "ARCHER"
+
+    # 3. Try manual hostname → system mapping
     if short in HOST_MAP:
         return HOST_MAP[short]
 
-    # 3. Nothing matched
+    # 4. Nothing matched
     raise RuntimeError(
         f"Could not detect system from hostname '{hostname}'. "
         f"Available YAML systems: {list(all_configs.keys())}"
