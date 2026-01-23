@@ -113,20 +113,21 @@ pref_potcar = {
 }
 
 
-def incar_change(incar_path, incar_tag_change, incar_value_change):
+def incar_change(incar_path, incar_tags_change, incar_values_change):
     incar_dict = parse_incar(incar_path)
-    if incar_tag_change in incar_dict:
-        incar_dict[incar_tag_change] = incar_value_change
-        # check if file exists and delete if so
-        if validate_file(incar_path, silent):
-            incar_path.unlink()
+    for i in range(len(incar_tags_change)):
+        if incar_tags_change[i] in incar_dict:
+            incar_dict[incar_tags_change[i]] = incar_values_change[i]
+            # check if file exists and delete if so
+            if validate_file(incar_path, silent):
+                incar_path.unlink()
 
-        # write INCAR with converged encut value
-        with open(incar_path, "w") as file:
-            for key, value in incar_dict.items():
-                file.write(f"{key}={value}\n")
-    else:
-        print("NO MATCHING TAG FOUND IN INCAR - CURRENTLY ONLY REPLACES VALUES")
+            # write INCAR with converged encut value
+            with open(incar_path, "w") as file:
+                for key, value in incar_dict.items():
+                    file.write(f"{key}={value}\n")
+        else:
+            print("NO MATCHING TAG FOUND IN INCAR - CURRENTLY ONLY REPLACES VALUES")
 
 
 def parse_incar(filepath):
@@ -611,7 +612,7 @@ def write_incar(path, cutoff, name, stage, mode, cores=12):
             file.write(f"{key}={value}\n")
 
     # change ncores to requested cores
-    incar_change(incar_path, "NCORE", cores)
+    incar_change(incar_path, ["NCORE"], [cores])
 
 
 def check_complete(file_path=r"OUTCAR"):
