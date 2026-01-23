@@ -580,7 +580,7 @@ def write_k_points(path, k_points, name):
     k_file.write("0  0  0 \n")
 
 
-def write_incar(path, cutoff, name, stage, mode):
+def write_incar(path, cutoff, name, stage, mode, cores=12):
     # template directory for scripts to copy
     template_dir = files("phonopy_workflow") / "templates" / "vasp_inputs"
     # copy initial INCAR - WILL NEED TO UPDATE THIS FOR GENERALITY
@@ -609,6 +609,9 @@ def write_incar(path, cutoff, name, stage, mode):
     with open(incar_path, "w") as file:
         for key, value in incar_data.items():
             file.write(f"{key}={value}\n")
+
+    # change ncores to requested cores
+    incar_change(incar_path, "NCORE", cores)
 
 
 def check_complete(file_path=r"OUTCAR"):

@@ -67,7 +67,7 @@ def opt_setup(
     ## write new INCAR
     opt_data_path = Path(opt_folder_path / "INCAR")
     # overwrite with new cutoff value
-    vp.write_incar(opt_data_path, conv_data[3], "INCAR", "opt", struct_mode)
+    vp.write_incar(opt_data_path, conv_data[3], "INCAR", "opt", struct_mode, user_cores)
 
     # make new KPOINTS file from converged data
     vp.write_k_points(opt_data_path, conv_data[:3], "KPOINTS")
@@ -226,7 +226,9 @@ def opt_gas_setup(
     ## write new INCAR
     opt_data_path = Path(opt_folder_path / "INCAR")
     # overwrite with new cutoff value
-    vp.write_incar(opt_data_path, conv_values[3], "INCAR", "opt", struct_mode)
+    vp.write_incar(
+        opt_data_path, conv_values[3], "INCAR", "opt", struct_mode, user_cores
+    )
     # fix cell size for gas
     vp.incar_change(opt_data_path, "ISIF", 1)
     # make new KPOINTS file from converged data
