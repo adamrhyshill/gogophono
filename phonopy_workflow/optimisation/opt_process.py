@@ -3,35 +3,11 @@ import shutil
 import re
 
 from pathlib import Path
-from phonopy_workflow.io_menu.file_validation import (
-    get_file_path,
-    validate_file,
-    max_label,
-    increment_label,
-)
 from importlib_resources import files
 
+import phonopy_workflow.io_menu.file_validation as fv
 import phonopy_workflow.tools.vasp_parse as vp
 import phonopy_workflow.io_menu.hpc_scripts as hpc
-
-
-def find_opt_dirs(parent_folder):
-    # search folder for all folders with optimisation in the name
-    opt_dirs_list = [
-        opt_dir
-        for opt_dir in parent_folder.iterdir()
-        if opt_dir.is_dir() and "optimisation" in opt_dir.name.lower()
-    ]
-    return opt_dirs_list
-
-
-def extract_label(dir_path):
-    # Match: digits + optional letters, followed by "_optimisation"
-    folder_name = Path(dir_path).name
-    # print(folder_name)
-    match = re.match(r"^(\d+[A-Za-z]?)_", folder_name)
-    # print(match)
-    return match.group(1) if match else None
 
 
 def opt_setup(
@@ -76,8 +52,8 @@ def opt_setup(
         # new POSCAR file needs to be defined because the program doesn't know where it is
         if not exists:
             print("User inputs chosen, a POSCAR is needed for atom positions.")
-            poscar_path = get_file_path("POSCAR for optimisation calc")
-            if validate_file(poscar_path, silent):
+            poscar_path = fv.get_file_path("POSCAR for optimisation calc")
+            if fv.validate_file(poscar_path, silent):
                 shutil.copy(poscar_path, opt_folder_path / "POSCAR")
                 new_poscar_path = Path(opt_folder_path / "POSCAR")
                 if not vp.create_potcar(new_poscar_path):
@@ -127,21 +103,21 @@ def reopt_setup(
 
     # find parent folder
     parent_folder = Path(opt_folder_path).parent
-    opt_dirs_list = find_opt_dirs(parent_folder)
+    opt_dirs_list = fv.find_opt_dirs(parent_folder)
 
     if not silent:
         print(opt_dirs_list)
 
     # find labels from folder names
-    labels = [extract_label(opt_dir) for opt_dir in opt_dirs_list]
+    labels = [fv.extract_label(opt_dir) for opt_dir in opt_dirs_list]
 
     if not silent:
         print(labels)
     # parse label to find max one
-    max_label_folder = max_label(labels)
+    max_label_folder = fv.max_label(labels)
 
     # increment label
-    new_label = increment_label(max_label_folder)
+    new_label = fv.increment_label(max_label_folder)
 
     # make opt folder
     opt_folder_path = Path(parent_folder / f"{new_label}_structure_optimisation")

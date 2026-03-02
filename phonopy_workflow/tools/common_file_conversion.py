@@ -340,7 +340,12 @@ def file_write(atom_data, file_format, file_format_str, input_path):
 
 def cif_convert(input_path):
     print("Creating POSCAR from CIF with pymatgen")
-    s = Structure.from_file(input_path)
+    try:
+        s = Structure.from_file(input_path)
+    except ValueError:
+        print(f"Error with CIF file {input_path}")
+        print("Skipping file")
+        return ""
     out_path = Path(input_path).with_name("POSCAR")
     s.to(fmt="poscar", filename=out_path)
     return out_path
@@ -369,7 +374,10 @@ def conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
     # function for pymatgen instead
     else:
         file_out = cif_convert(input_path)
-    print("Output file written to ", file_out)
+    if len(file_out) > 0:
+        print("Output file written to ", file_out)
+    else:
+        print("File skipped")
 
     ## function to check if POSCAR needs to be symmetrized
     # if file_ext == "poscar":

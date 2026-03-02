@@ -14,6 +14,7 @@ from phonopy_workflow.io_menu.file_validation import (
     validate_file,
     validate_conv_dir,
     validate_opt_dir,
+    find_opt_final,
 )
 from phonopy_workflow.convergence.conv_process import (
     conv_setup,
@@ -21,10 +22,11 @@ from phonopy_workflow.convergence.conv_process import (
     get_conv_val,
 )
 from phonopy_workflow.optimisation.opt_process import opt_setup, reopt_setup
+from phonopy_workflow.phonopy_calcs.phonopy_process import phonopy_setup
 import phonopy_workflow.workflow.workflow as workflow
 from phonopy_workflow.io_menu.hpc_scripts import prompt_job_resources
 
-silent = True
+silent = False
 struct_mode = "mol"
 
 ## function to read walltime and cores from user
@@ -307,38 +309,74 @@ def optimisation_menu():
 
 
 def phonopy_menu():
+    disp_values = [0, 0, 0]
+    # default path is where program is started for now
+    parent_folder = Path("./")
+    last_opt_path = find_opt_final(parent_folder, False)
+    opt_exists = False
+    ### function to find last optimised calc
     while True:
         clear_screen()
+        # check if auto loaded path is correct
+        if validate_opt_dir(last_opt_path):
+            opt_path = last_opt_path
+            opt_exists = True
+        else:
+            opt_path = parent_folder
+            opt_exists = False
         print("\n--- Phonopy Menu (WIP) ---")
-        print("1. Create displaced supercells.")
-        print("2. Create force sets.")
-        print("3. Generate BORN file.")
-        print("4. Create primitive cell.")
-        print("5. Generate band plot.")
+        print("1. Update path to optimised calculation folder")
+        print("2. Create displaced supercells.")
+        print("3. Create force sets.")
+        print("4. Generate BORN file.")
+        print("5. Create primitive cell.")
+        print("6. Generate band plot.")
         print("0. Return to main menu")
+
+        if opt_exists:
+            # print values for cutoffs for reference
+            print(f"Default optimised calc path = {opt_path}")
+        else:
+            print(f"\nNO OPTIMISED STRUCTURE FOUND IN SELECTED PATH {opt_path}")
+            print("PLEASE SELECT A FOLDER CONTAINING A COMPLETED OPTIMISATION TEST.")
+
         choice = input("\nChoose phonopy option: ")
 
         match choice:
             case "1":
+                print("Update path to optimised calculation folder: ")
+                opt_path = get_file_path("Optimised calculation folder")
+                if validate_opt_dir(opt_path, silent):
+                    print("New optimisation calculation folder selected.")
+                    opt_exists = True
+                else:
+                    print(
+                        "Error with optimised calculation folder. Please check your results."
+                    )
+                input("Press Enter to continue...")
+            case "2":
                 print("Create displaced supercells: ")
-                # read displacement size
+                disp_values[0] = get_int("Enter value for supercell (a-axis): ")
+                disp_values[1] = get_int("Enter value for supercell (b-axis): ")
+                disp_values[2] = get_int("Enter value for supercell (c-axis): ")
+                phonopy_setup(disp_values, opt_path, opt_exists, silent)
                 # phonopy produce displaced files
                 # parameters for displaced cells
                 # call job script
-            case "2":
+            case "3":
                 print("Extract 1st derivative force sets data: ")
                 # Show drifts values to help with symmetry
                 # parameters for force sets calcs - what params to change?
                 # Run force sets calc command
-            case "3":
+            case "4":
                 print("Generating BORN file.")
                 # Check for quad_data.json file - WHERE DOES THIS COME FROM?
                 # If present, copy here and run calc
                 # Call job for BORN calc
-            case "4":
+            case "5":
                 print("Reducing cell to primitive.")
                 # Phonopy command for producing primitive unit cell.
-            case "5":
+            case "6":
                 print("Generating band plot.")
                 # Phonopy command for plotting phonon bands.
             case "0":

@@ -1,5 +1,6 @@
 ## packages
 import os
+import string
 from pathlib import Path
 from prompt_toolkit import prompt
 from prompt_toolkit.completion import PathCompleter
@@ -107,9 +108,6 @@ def validate_file(path, silent=True):
     return True
 
 
-import string
-
-
 def increment_label(label):
     # Separate number and letter
     num = "".join(filter(str.isdigit, label))
@@ -138,3 +136,40 @@ def max_label(labels):
     parsed = [(parse_label(lbl), lbl) for lbl in labels]
     # Max uses tuple ordering: (number, letter)
     return max(parsed)[1]
+
+
+def find_opt_dirs(parent_folder):
+    # search folder for all folders with optimisation in the name
+    opt_dirs_list = [
+        opt_dir
+        for opt_dir in parent_folder.iterdir()
+        if opt_dir.is_dir() and "optimisation" in opt_dir.name.lower()
+    ]
+    return opt_dirs_list
+
+
+def extract_label(dir_path):
+    # Match: digits + optional letters, followed by "_optimisation"
+    folder_name = Path(dir_path).name
+    # print(folder_name)
+    match = re.match(r"^(\d+[A-Za-z]?)_", folder_name)
+    # print(match)
+    return match.group(1) if match else None
+
+
+def find_opt_final(parent_folder, silent=True):
+    opt_dirs_list = find_opt_dirs(parent_folder)
+
+    if not silent:
+        print(opt_dirs_list)
+
+    # find labels from folder names
+    labels = [extract_label(opt_dir) for opt_dir in opt_dirs_list]
+
+    if not silent:
+        print(labels)
+    # parse label to find max one
+    max_label_folder = max_label(labels)
+    max_path = Path(parent_folder / f"{max_label_folder}_structure_optimisation")
+
+    return max_path
