@@ -35,7 +35,7 @@ def phonopy_setup(disp_values, opt_folder_path, exists, silent=True):
         incar_path = Path(opt_folder_path / "INCAR")
         phon_incar_path = Path(phon_folder_path / "INCAR")
         shutil.copy(incar_path, phon_incar_path)
-        vp.incar_change(phon_incar_path, "NSW", 1)
+        vp.incar_change(phon_incar_path, ["NSW"], [1])
         # copy KPOINTS from opt - divide by supercell multipliers
         kpoints_path = Path(opt_folder_path / "KPOINTS")
         phon_kpoints_path = Path(phon_folder_path / "KPOINTS")
