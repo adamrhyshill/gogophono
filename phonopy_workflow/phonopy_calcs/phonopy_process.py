@@ -13,6 +13,7 @@ from importlib_resources import files
 
 
 def phonopy_setup(disp_values, opt_folder_path, exists, silent=True):
+    phon_kpoints = []
     # template directory for scripts to copy
     python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
     parent_folder = Path(opt_folder_path).parent
@@ -23,12 +24,34 @@ def phonopy_setup(disp_values, opt_folder_path, exists, silent=True):
 
     # copy files to simulation folder if optimisation exists
     if exists:
-        # copy POSCAR from conv
-        new_poscar_path = Path(opt_folder_path / "POSCAR.Opt")
-        shutil.copy(new_poscar_path, phon_folder_path)
-        # copy POTCAR from conv
+        # copy POSCAR from opt
+        opt_poscar_path = Path(opt_folder_path / "POSCAR.Opt")
+        phon_poscar_path = Path(phon_folder_path / "POSCAR")
+        shutil.copy(opt_poscar_path, phon_poscar_path)
+        # copy POTCAR from opt
         potcar_path = Path(opt_folder_path / "POTCAR")
         shutil.copy(potcar_path, phon_folder_path)
+        # copy INCAR from opt
+        incar_path = Path(opt_folder_path / "INCAR")
+        phon_incar_path = Path(phon_folder_path / "INCAR")
+        shutil.copy(incar_path, phon_incar_path)
+        vp.incar_change(phon_incar_path, "NSW", 1)
+        # copy KPOINTS from opt - divide by supercell multipliers
+        kpoints_path = Path(opt_folder_path / "KPOINTS")
+        phon_kpoints_path = Path(phon_folder_path / "KPOINTS")
+        # original kpoints
+        original_kpoints = vp.parse_k_points(kpoints_path)
+        # divide by supercell multipliers (rounded to int)
+        for i in range(3):
+            k_val = int(original_kpoints[i] / disp_values[i])
+            # round to 1 if needed
+            if k_val == 0:
+                k_val = 1
+            # append to list
+            phon_kpoints.append(k_val)
+        # write new kpoints file
+        vp.write_k_points(phon_kpoints_path, phon_kpoints, "KPOINTS")
+
     else:
         print("Choose own POSCAR - risky if not optimised")
         poscar_path = get_file_path("POSCAR for optimisation calc")
