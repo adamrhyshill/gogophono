@@ -374,7 +374,7 @@ def conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
     # function for pymatgen instead
     else:
         file_out = cif_convert(input_path)
-    if len(file_out) > 0:
+    if len(str(file_out)) > 0:
         print("Output file written to ", file_out)
     else:
         print("File skipped")
