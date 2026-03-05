@@ -35,6 +35,7 @@ def phonopy_setup(disp_values, opt_folder_path, exists, silent=True):
         incar_path = Path(opt_folder_path / "INCAR")
         phon_incar_path = Path(phon_folder_path / "INCAR")
         shutil.copy(incar_path, phon_incar_path)
+        # change to single point
         vp.incar_change(phon_incar_path, ["NSW"], [1])
         # copy KPOINTS from opt - divide by supercell multipliers
         kpoints_path = Path(opt_folder_path / "KPOINTS")
@@ -65,7 +66,10 @@ def phonopy_setup(disp_values, opt_folder_path, exists, silent=True):
             print("POSCAR does not exist. Optimisation cannot continue.")
             return
 
-    # needs INCAR and KPOINTS
+    #### CHANGE NCORE!
+    ## NSW change will be needed for both methods - add outside if statement
+    # needs INCAR and KPOINTS for run without opt
     # then needs to run phonopy command to make the displaced cells
     # then needs to actually run phonopy calc on single points
+    # run within same job script?
     # then extract data

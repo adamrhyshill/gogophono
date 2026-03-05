@@ -62,12 +62,14 @@ def cif_convert_batch(CIF_dir):
 
     for i in tqdm(range(len(file_list))):
         file_name = Path(file_list[i].name)
+        file_path = Path(CIF_dir / file_name)
         dir_name = Path(file_list[i].stem)
-        dest_name = Path(dir_name / file_name)
+        dir_path = Path(CIF_dir / dir_name)
+        dest_name = Path(dir_path / file_name)
         # make folder
         os.makedirs(dir_name, exist_ok=True)
         # copy cif into folder
-        shutil.copy(file_name, dest_name)
+        shutil.copy(file_path, dest_name)
         common_file_conversion.conversion(
             batch=True, file_path=dest_name, fmt_in="cif", fmt_out="vasp"
         )

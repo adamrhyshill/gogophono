@@ -362,7 +362,7 @@ def conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
 
     # SELECT OUTPUT FORMAT
     if not batch:
-        file_out_name, file_ext = parse_formats(batch)
+        file_out_name, file_ext = parse_formats()
     else:
         file_out_name = fmt_out
         file_ext = fmt_out
