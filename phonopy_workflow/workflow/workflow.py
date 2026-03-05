@@ -59,7 +59,6 @@ def cif_convert_batch(CIF_dir):
     # search for cifs
     print("scanning all CIFs")
     file_list = find_files(CIF_dir, "cif")
-    print(file_list)
 
     for i in tqdm(range(len(file_list))):
         # find file name
@@ -78,6 +77,7 @@ def cif_convert_batch(CIF_dir):
         common_file_conversion.conversion(
             batch=True, file_path=dest_name, fmt_in="cif", fmt_out="vasp"
         )
+        print("\n\n")
         # add tracker for failed or successful calc
 
 

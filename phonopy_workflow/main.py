@@ -26,7 +26,7 @@ from phonopy_workflow.phonopy_calcs.phonopy_process import phonopy_setup
 import phonopy_workflow.workflow.workflow as workflow
 from phonopy_workflow.io_menu.hpc_scripts import prompt_job_resources
 
-silent = False
+silent = True
 struct_mode = "mol"
 
 ## function to read walltime and cores from user
