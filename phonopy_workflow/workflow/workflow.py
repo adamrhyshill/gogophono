@@ -77,7 +77,6 @@ def cif_convert_batch(CIF_dir):
         common_file_conversion.conversion(
             batch=True, file_path=dest_name, fmt_in="cif", fmt_out="vasp"
         )
-        print("\n\n")
         # add tracker for failed or successful calc
 
 

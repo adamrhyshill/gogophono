@@ -49,6 +49,7 @@ def validate_walltime(w):
 
 def prompt_job_resources():
     # --- walltime ---
+    print("\n\n")
     while True:
         walltime = input("Enter walltime (HH:MM:SS or D-HH:MM:SS): ").strip()
         if validate_walltime(walltime):
