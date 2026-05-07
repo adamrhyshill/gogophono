@@ -160,8 +160,12 @@ def process_conv(
         # find minimum eV cutoff for k-point convergence
         min_cut = max_cut = conv_df["Cutoff [eV]"].min()
         conv_df_kpoints = conv_df.loc[conv_df["Cutoff [eV]"] == min_cut]
+        # use only lowest cutoff to find pressure reference value
         conv_df_kpoint_const = conv_df_kpoints["p_ext [kbar]"].iloc[-1]
-        conv_df_kpoint_vol = conv_df_kpoints["p_ext [kbar]"]
+        # extract pressure for all of conv table (change back to conv_df_kpoints for constant encut)
+        conv_df_kpoint_vol = conv_df["p_ext [kbar]"]
+        # subtract from entire dataframe instead of just constant cutoff - better conv check
+        # now kpoints df has all values for entire table
         conv_df_kpoints = conv_df_kpoint_vol - conv_df_kpoint_const
 
         # find max cutoff for cutoff convergence and min k_points
@@ -170,18 +174,20 @@ def process_conv(
         min_ky = conv_df["nk_2"].min()
         min_kz = conv_df["nk_3"].min()
 
+        # filter by minimum k_points - only necessary if focussed on constant K
         conv_df_cutoff = conv_df[
             (conv_df["nk_1"] == min_kx)
             & (conv_df["nk_2"] == min_ky)
             & (conv_df["nk_3"] == min_kz)
         ]
 
-        # subtract max cutoff value as reference for convergence
+        # find max encut value in eV from dataframe
         conv_df_cutoff_const = conv_df.loc[conv_df["Cutoff [eV]"] == max_cut]
+        # convert to single value
         cutoff_value = conv_df_cutoff_const["E_0 [eV]"].values
-        conv_df_subtracted = (
-            (conv_df_cutoff["E_0 [eV]"] - cutoff_value) * 1000
-        ) / num_atoms
+
+        # subtract from entire table for better conv (change back to conv_df_cutoff for constant K only)
+        conv_df_subtracted = ((conv_df["E_0 [eV]"] - cutoff_value) * 1000) / num_atoms
 
         # values relative to max k
         conv_df["relative_p_ext [kbar]"] = conv_df_kpoints
