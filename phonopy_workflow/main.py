@@ -25,11 +25,13 @@ from phonopy_workflow.optimisation.opt_process import opt_setup, reopt_setup
 from phonopy_workflow.phonopy_calcs.phonopy_process import phonopy_setup
 import phonopy_workflow.workflow.workflow as workflow
 from phonopy_workflow.io_menu.hpc_scripts import prompt_job_resources
+from phonopy_workflow.config import load_workflow_config
 
 silent = True
 struct_mode = "mol"
 
-## function to read walltime and cores from user
+# ensure yaml file is present - copy if not
+load_workflow_config()
 
 
 # clear the screen to tidy menu

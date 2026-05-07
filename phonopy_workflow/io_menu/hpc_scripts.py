@@ -81,6 +81,7 @@ def write_job_script(job_type, job_name, cores, walltime, nodes):
             # Extract values from YAML
             account_name = config["job"]["account"]
             pe_name = config["hpc"]["parallel_environments"]
+            qos = config["hpc"]["qos"]
             anaconda_mod = config["software"]["anaconda"]["modules"][0]
             vasp_mod = config["software"]["vasp_std"]["modules"][0]
 
@@ -103,7 +104,7 @@ def write_job_script(job_type, job_name, cores, walltime, nodes):
 #SBATCH --time={walltime}
 #SBATCH --account={account_name}
 #SBATCH --partition={pe_name}
-#SBATCH --qos=short
+{f"#SBATCH --qos={qos}" if qos else ""}
 
 # Setup the job environment (this module needs to be loaded before any other modules).
 
@@ -127,6 +128,7 @@ conda deactivate
             # Extract values from YAML
             account_name = config["job"]["account"]
             pe_name = config["hpc"]["parallel_environments"]
+            qos = config["hpc"]["qos"]
             anaconda_mod = config["software"]["anaconda"]["modules"][0]
             vasp_mod = config["software"]["vasp_std"]["modules"][0]
 
@@ -148,6 +150,7 @@ conda deactivate
 #SBATCH -p {pe_name}
 #SBATCH -J {job_name}
 #SBATCH -A {account_name}
+{f"#SBATCH --qos={qos}" if qos else ""}
 
 module load {anaconda_mod}
 module load {vasp_mod}
@@ -163,6 +166,7 @@ source deactivate
         return script
     elif config["type"] == "SGE":
         print("Making job script for SGE")
+        ### NEED TO POPULATE THIS FOR SGE ###
 
 
 def submit_job(job_path):

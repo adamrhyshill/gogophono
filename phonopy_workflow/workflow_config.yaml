@@ -50,6 +50,7 @@ ARCHER:
 
   hpc:
     parallel_environments: "ARCHER_QUEUE_NAME"
+    qos: "short"
 
   software:
     vasp_std:

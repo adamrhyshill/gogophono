@@ -5,6 +5,7 @@ from pathlib import Path
 from phonopy_workflow.io_menu.file_validation import validate_file
 import phonopy_workflow.tools.vasp_parse as vp
 import phonopy_workflow.io_menu.hpc_scripts as hpc
+from phonopy_workflow.config import get_template_dir
 import pandas as pd
 import os
 import subprocess as sp
@@ -15,7 +16,7 @@ def conv_setup(
     poscar_path, struct_mode, silent, user_cores=12, user_time="1-0", user_nodes=1
 ):
     # template directory for scripts to copy
-    template_dir = files("phonopy_workflow") / "templates" / "vasp_inputs"
+    template_dir = get_template_dir()
     job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
     python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
 

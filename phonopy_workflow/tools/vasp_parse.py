@@ -7,6 +7,7 @@ import argparse
 from pathlib import Path
 from phonopy_workflow.io_menu.file_validation import validate_file
 from phonopy_workflow.config import config
+from phonopy_workflow.config import get_template_dir
 
 from importlib_resources import files
 
@@ -583,7 +584,7 @@ def write_k_points(path, k_points, name):
 
 def write_incar(path, cutoff, name, stage, mode, cores=12):
     # template directory for scripts to copy
-    template_dir = files("phonopy_workflow") / "templates" / "vasp_inputs"
+    template_dir = get_template_dir()
     # copy initial INCAR - WILL NEED TO UPDATE THIS FOR GENERALITY
     if stage == "conv":
         if mode == "mol":
