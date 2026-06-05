@@ -83,6 +83,8 @@ def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
     cols = ["relative_p_ext [kbar]", "relative E_0 [meV / atom]"].copy()
     conv_df[cols] = conv_df[cols].abs()
 
+    conv_df = conv_df.reset_index(drop=True)
+
     if safe_mode:
         # Check if all values after each index are below the threshold
         # Check both encut and p_ext
