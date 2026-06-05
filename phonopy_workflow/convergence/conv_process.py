@@ -194,6 +194,12 @@ def process_conv(
         mask_kpoints = conv_df["Cutoff [eV]"] == min_cut
         filtered_kpoints_df = conv_df.loc[mask_kpoints]
 
+        # combine both dataframes for writing
+        combined_df = pd.concat(
+            [filtered_encut_df, filtered_kpoints_df], ignore_index=True
+        )
+        combined_df.to_csv("full_convergence_data.csv", index=False)
+
         # calculate relative E_0 as meV/atom
         filtered_kpoints_df["relative E_0 [meV / atom]"] = (
             (filtered_kpoints_df["E_0 [eV]"] - ev_ref_k_points) * 1000
