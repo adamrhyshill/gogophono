@@ -193,6 +193,14 @@ def process_conv(
         # use to find kpoints
         mask_kpoints = conv_df["Cutoff [eV]"] == min_cut
         filtered_kpoints_df = conv_df.loc[mask_kpoints].copy()
+        # calculate relative E_0 as meV/atom
+        filtered_kpoints_df["relative E_0 [meV / atom]"] = (
+            (filtered_kpoints_df["E_0 [eV]"] - ev_ref_encut) * 1000
+        ) / num_atoms
+        # calculate relative pressure in kbar
+        filtered_kpoints_df["relative_p_ext [kbar]"] = (
+            filtered_kpoints_df["p_ext [kbar]"] - pressure_ref_encut
+        )
 
         # combine both dataframes for writing
         combined_df = pd.concat(
