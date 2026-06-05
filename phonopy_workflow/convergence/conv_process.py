@@ -123,8 +123,8 @@ def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
                 )
                 chosen_cutoff = float(first_valid_row.iloc[0]["Cutoff [eV]"])
 
-    print(chosen_cutoff)
-    print(chosen_k_points)
+    # print(chosen_cutoff)
+    # print(chosen_k_points)
     return (chosen_cutoff, chosen_k_points)
 
 
@@ -157,7 +157,7 @@ def process_conv(
         ev_ref_encut, pressure_ref_encut = conv_df.loc[
             conv_df["Cutoff [eV]"] == max_cut, ["E_0 [eV]", "p_ext [kbar]"]
         ].iloc[0]
-        print(ev_ref_encut, pressure_ref_encut)
+        # print(ev_ref_encut, pressure_ref_encut)
 
         # find reference values for kpoints (max kpoints)
         mask = (
@@ -171,7 +171,7 @@ def process_conv(
         ev_ref_k_points = max_k_row["E_0 [eV]"]
         pressure_ref_k_points = max_k_row["p_ext [kbar]"]
 
-        print(ev_ref_k_points, pressure_ref_k_points)
+        # print(ev_ref_k_points, pressure_ref_k_points)
 
         # filter df to have only rows with minimum kpoints
         # use to find encut
@@ -231,7 +231,7 @@ def process_conv(
         )[1]
 
         print("\n Planewave cutoff selected = ", encut_select, " eV")
-        print("\n k-points selected = ", k_point_select)
+        print("\n k-points selected = ", k_point_select, "\n")
         # function to make INCAR...
         vp.write_incar(conv_path, encut_select, "INCAR_CONV", "conv", struct_mode)
         # function to write new KPOINTS file:
