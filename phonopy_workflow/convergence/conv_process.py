@@ -80,7 +80,7 @@ def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
         print(negative_values)
 
     # make columns absolute to check if within threshold value
-    cols = ["relative_p_ext [kbar]", "relative E_0 [meV / atom]"]
+    cols = ["relative_p_ext [kbar]", "relative E_0 [meV / atom]"].copy()
     conv_df[cols] = conv_df[cols].abs()
 
     if safe_mode:
@@ -164,7 +164,7 @@ def process_conv(
             & (conv_df["nk_3"] == max_kz)
         )
         # save row with max k in all columns
-        max_k_row = conv_df.loc[mask].iloc[0]
+        max_k_row = conv_df.loc[mask].iloc[0].copy()
         # save variables for reference
         ev_ref_k_points = max_k_row["E_0 [eV]"]
         pressure_ref_k_points = max_k_row["p_ext [kbar]"]
@@ -179,7 +179,7 @@ def process_conv(
             & (conv_df["nk_3"] == min_kz)
         )
         # filtered df
-        filtered_encut_df = conv_df.loc[mask_encut]
+        filtered_encut_df = conv_df.loc[mask_encut].copy()
         # calculate relative E_0 as meV/atom
         filtered_encut_df["relative E_0 [meV / atom]"] = (
             (filtered_encut_df["E_0 [eV]"] - ev_ref_encut) * 1000
@@ -192,7 +192,7 @@ def process_conv(
         # filter df to have only rows with min encut
         # use to find kpoints
         mask_kpoints = conv_df["Cutoff [eV]"] == min_cut
-        filtered_kpoints_df = conv_df.loc[mask_kpoints]
+        filtered_kpoints_df = conv_df.loc[mask_kpoints].copy()
 
         # combine both dataframes for writing
         combined_df = pd.concat(
