@@ -208,7 +208,8 @@ def process_conv(
         combined_df = pd.concat(
             [filtered_encut_df, filtered_kpoints_df], ignore_index=True
         )
-        combined_df.to_csv("full_convergence_data.csv", index=False)
+        csv_file_path = Path(conv_csv_path).stem / "full_convergence_data.csv"
+        combined_df.to_csv(csv_file_path, index=False)
 
         # calculate relative E_0 as meV/atom
         filtered_kpoints_df["relative E_0 [meV / atom]"] = (
@@ -229,7 +230,7 @@ def process_conv(
             filtered_kpoints_df, threshold_cut, threshold_k, safe_mode
         )[1]
 
-        print("\n Planewave cutoff selected = ", encut_select, " eV \n")
+        print("\n Planewave cutoff selected = ", encut_select, " eV")
         print("\n k-points selected = ", k_point_select)
         # function to make INCAR...
         vp.write_incar(conv_path, encut_select, "INCAR_CONV", "conv", struct_mode)
