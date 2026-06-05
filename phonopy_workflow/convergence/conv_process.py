@@ -62,27 +62,46 @@ def conv_setup(
         shutil.rmtree(conv_folder_path)
 
 
-def find_k_point_convergence(conv_df, threshold_k, safe_mode):
-    # process df to find lowest kpoints with acceptable conv
-    # Filter rows where column 'relative_p_ext [kbar]' has negative values
-    negative_values = conv_df[conv_df["relative_p_ext [kbar]"] < 0]
+def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
+    # process df to find lowest encut and kpoints with acceptable conv
+    # Filter rows where column 'relative_p_ext [kbar]' or 'relative E_0 [meV / atom]' has negative values
+    negative_values = conv_df[
+        (conv_df["relative_p_ext [kbar]"] < 0)
+        | (conv_df["relative E_0 [meV / atom]"] < 0)
+    ]
+
+    # count negative values
     count_neg = negative_values.shape[0]
-    print("Warning!", count_neg, "negative values found compared to max k-points.")
-    print("Check convergence result carefully.")
-    print(negative_values)
+    if count_neg > 0:
+        print(
+            "Warning!", count_neg, "negative values found compared to reference values."
+        )
+        print("Check convergence result carefully.")
+        print(negative_values)
+
+    # make columns absolute to check if within threshold value
+    cols = ["relative_p_ext [kbar]", "relative E_0 [meV / atom]"]
+    conv_df[cols] = conv_df[cols].abs()
 
     if safe_mode:
         # Check if all values after each index are below the threshold
+        # Check both encut and p_ext
         for i in range(len(conv_df)):
             if (
                 conv_df.loc[i, "relative_p_ext [kbar]"] < threshold_k
                 and (conv_df.loc[i + 1 :, "relative_p_ext [kbar]"] < threshold_k).all()
+                and conv_df.loc[i, "relative E_0 [meV / atom]"] < threshold_cut
+                and (
+                    conv_df.loc[i + 1 :, "relative E_0 [meV / atom]"] < threshold_cut
+                ).all()
             ):
-                first_valid_k_points = conv_df.loc[[i]]
-                print(first_valid_k_points)
-                k_points = (
-                    first_valid_k_points[["nk_1", "nk_2", "nk_3"]].iloc[0].tolist()
+
+                first_valid_row = conv_df.loc[[i]]
+                print(first_valid_row)
+                chosen_k_points = (
+                    first_valid_row[["nk_1", "nk_2", "nk_3"]].iloc[0].tolist()
                 )
+                chosen_cutoff = float(first_valid_row.iloc[0]["Cutoff [eV]"])
                 break
         else:
             print(
@@ -90,57 +109,21 @@ def find_k_point_convergence(conv_df, threshold_k, safe_mode):
             )
     else:
         # Find the first row where column 'relative_p_ext [kbar]' is less than the threshold
-        first_valid_k_points = conv_df[
-            conv_df["relative_p_ext [kbar]"] < threshold_k
-        ].head(1)
-        print(first_valid_k_points)
-        k_points = first_valid_k_points[["nk_1", "nk_2", "nk_3"]].iloc[0].tolist()
-
-    print(k_points)
-    return k_points
-
-
-def find_cutoff_convergence(conv_df, threshold_cut, safe_mode):
-    # process df to find lowest cutoff with acceptable conv
-    # Filter rows where column 'relative E_0 [meV / atom]' has negative values
-    negative_values = conv_df[conv_df["relative E_0 [meV / atom]"] < 0]
-    count_neg = negative_values.shape[0]
-    print("Warning!", count_neg, "negative values found compared to max cutoff.")
-    print("Check convergence result carefully.")
-    print(negative_values)
-
-    if safe_mode:
-        # Check if all values after each index are below the threshold
-        clean_conv_df = conv_df.dropna(subset=["relative E_0 [meV / atom]"])
-
-        for i in range(len(clean_conv_df)):
+        for i in range(len(conv_df)):
             if (
-                clean_conv_df.loc[i, "relative E_0 [meV / atom]"] < threshold_cut
-                and (
-                    clean_conv_df.loc[i + 1 :, "relative E_0 [meV / atom]"]
-                    < threshold_cut
-                ).all()
+                conv_df.loc[i, "relative_p_ext [kbar]"] < threshold_k
+                and conv_df.loc[i, "relative E_0 [meV / atom]"] < threshold_cut
             ):
-                first_valid_cutoff = clean_conv_df.loc[[i]]
-                print(first_valid_cutoff)
-                # Extract the value from row 1, column 'relative E_0 [meV / atom]'
-                cutoff = float(first_valid_cutoff.iloc[0]["Cutoff [eV]"])
-                break
-        else:
-            print(
-                "No value meets the condition. Check convergence achieved for reference, or run without safe_mode (risky)."
-            )
-    else:
-        # Find the first row where column 'relative E_0 [meV / atom]' is less than the threshold
-        first_valid_cutoff = conv_df[
-            conv_df["relative E_0 [meV / atom]"] < threshold_cut
-        ].head(1)
-        print(first_valid_cutoff)
-        # Extract the value from row 1, column 'relative E_0 [meV / atom]'
-        cutoff = float(first_valid_cutoff.iloc[0]["Cutoff [eV]"])
+                first_valid_row = conv_df.loc[[i]]
+                print(first_valid_row)
+                chosen_k_points = (
+                    first_valid_row[["nk_1", "nk_2", "nk_3"]].iloc[0].tolist()
+                )
+                chosen_cutoff = float(first_valid_row.iloc[0]["Cutoff [eV]"])
 
-    print(cutoff)
-    return cutoff
+    print(chosen_cutoff)
+    print(chosen_k_points)
+    return (chosen_cutoff, chosen_k_points)
 
 
 def process_conv(
@@ -157,62 +140,85 @@ def process_conv(
         conv_path = Path(conv_csv_path)
         conv_df = pd.read_csv(conv_path)
 
-        # find minimum eV cutoff for k-point convergence
-        min_cut = max_cut = conv_df["Cutoff [eV]"].min()
-        conv_df_kpoints = conv_df.loc[conv_df["Cutoff [eV]"] == min_cut]
-        # use only lowest cutoff to find pressure reference value
-        conv_df_kpoint_const = conv_df_kpoints["p_ext [kbar]"].iloc[-1]
-        # extract pressure for all of conv table (change back to conv_df_kpoints for constant encut)
-        conv_df_kpoint_vol = conv_df["p_ext [kbar]"]
-        # subtract from entire dataframe instead of just constant cutoff - better conv check
-        # now kpoints df has all values for entire table
-        conv_df_kpoints = conv_df_kpoint_vol - conv_df_kpoint_const
-
-        # find max cutoff for cutoff convergence and min k_points
+        # find max cutoff for cutoff convergence and max k_points
         max_cut = conv_df["Cutoff [eV]"].max()
+        max_kx = conv_df["nk_1"].max()
+        max_ky = conv_df["nk_2"].max()
+        max_kz = conv_df["nk_3"].max()
+        # find min encut and kpoints
+        min_cut = conv_df["Cutoff [eV]"].min()
         min_kx = conv_df["nk_1"].min()
         min_ky = conv_df["nk_2"].min()
         min_kz = conv_df["nk_3"].min()
 
-        # filter by minimum k_points - only necessary if focussed on constant K
-        conv_df_cutoff = conv_df[
+        # find reference values for encut (max planewave cutoff)
+        ev_ref_encut, pressure_ref_encut = conv_df.loc[
+            conv_df["Cutoff [eV]"] == max_cut, ["E_0 [eV]", "p_ext [kbar]"]
+        ].iloc[0]
+        print(ev_ref_encut, pressure_ref_encut)
+
+        # find reference values for kpoints (max kpoints)
+        mask = (
+            (conv_df["nk_1"] == max_kx)
+            & (conv_df["nk_2"] == max_ky)
+            & (conv_df["nk_3"] == max_kz)
+        )
+        # save row with max k in all columns
+        max_k_row = conv_df.loc[mask].iloc[0]
+        # save variables for reference
+        ev_ref_k_points = max_k_row["E_0 [eV]"]
+        pressure_ref_k_points = max_k_row["p_ext [kbar]"]
+
+        print(ev_ref_k_points, pressure_ref_k_points)
+
+        # filter df to have only rows with minimum kpoints
+        # use to find encut
+        mask_encut = (
             (conv_df["nk_1"] == min_kx)
             & (conv_df["nk_2"] == min_ky)
             & (conv_df["nk_3"] == min_kz)
-        ]
+        )
+        # filtered df
+        filtered_encut_df = conv_df.loc[mask_encut]
+        # calculate relative E_0 as meV/atom
+        filtered_encut_df["relative E_0 [meV / atom]"] = (
+            (filtered_encut_df["E_0 [eV]"] - ev_ref_encut) * 1000
+        ) / num_atoms
+        # calculate relative pressure in kbar
+        filtered_encut_df["relative_p_ext [kbar]"] = (
+            filtered_encut_df["p_ext [kbar]"] - pressure_ref_encut
+        )
 
-        # find max encut value in eV from dataframe
-        conv_df_cutoff_const = conv_df.loc[conv_df["Cutoff [eV]"] == max_cut]
-        # convert to single value
-        cutoff_value = conv_df_cutoff_const["E_0 [eV]"].values
+        # filter df to have only rows with min encut
+        # use to find kpoints
+        mask_kpoints = conv_df["Cutoff [eV]"] == min_cut
+        filtered_kpoints_df = conv_df.loc[mask_kpoints]
 
-        # subtract from entire table for better conv (change back to conv_df_cutoff for constant K only)
-        conv_df_subtracted = ((conv_df["E_0 [eV]"] - cutoff_value) * 1000) / num_atoms
-
-        # values relative to max k
-        conv_df["relative_p_ext [kbar]"] = conv_df_kpoints
-        # values relative to max cut
-        conv_df["relative E_0 [meV / atom]"] = conv_df_subtracted
-
-        # save as new dataframe
-        full_df_path = Path(conv_path).with_name("full_conv.csv")
-        conv_df.to_csv(full_df_path)
-
-        # print full dataframe for debug
-        # print(conv_df)
+        # calculate relative E_0 as meV/atom
+        filtered_kpoints_df["relative E_0 [meV / atom]"] = (
+            (filtered_kpoints_df["E_0 [eV]"] - ev_ref_k_points) * 1000
+        ) / num_atoms
+        # calculate relative pressure in kbar
+        filtered_kpoints_df["relative_p_ext [kbar]"] = (
+            filtered_kpoints_df["p_ext [kbar]"] - pressure_ref_k_points
+        )
 
         # Use filtered dataframes to find values for convergence
-        print("\nDetermining k-points from convergence test \n")
-        k_point_select = find_k_point_convergence(conv_df, threshold_k, safe_mode)
         print("\nDetermining planewave cutoff from convergence test \n")
-        cutoff_select = find_cutoff_convergence(conv_df, threshold_cut, safe_mode)
+        encut_select = find_conv_values(
+            filtered_encut_df, threshold_cut, threshold_k, safe_mode
+        )[0]
+        print("\nDetermining k-points from convergence test \n")
+        k_point_select = find_conv_values(
+            filtered_kpoints_df, threshold_cut, threshold_k, safe_mode
+        )[1]
 
+        print("\n Planewave cutoff selected = ", encut_select, " eV \n")
         print("\n k-points selected = ", k_point_select)
-        print("\n Planewave cutoff selected = ", cutoff_select, " eV \n")
+        # function to make INCAR...
+        vp.write_incar(conv_path, encut_select, "INCAR_CONV", "conv", struct_mode)
         # function to write new KPOINTS file:
         vp.write_k_points(conv_path, k_point_select, "KPOINTS_CONV")
-        # function to make INCAR...
-        vp.write_incar(conv_path, cutoff_select, "INCAR_CONV", "conv", struct_mode)
 
     else:
         print(
