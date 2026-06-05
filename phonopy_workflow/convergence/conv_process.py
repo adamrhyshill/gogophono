@@ -208,7 +208,7 @@ def process_conv(
         combined_df = pd.concat(
             [filtered_encut_df, filtered_kpoints_df], ignore_index=True
         )
-        csv_file_path = Path(conv_csv_path).stem + "full_convergence_data.csv"
+        csv_file_path = Path(conv_csv_path).parent / "full_convergence_data.csv"
         combined_df.to_csv(csv_file_path, index=False)
 
         # calculate relative E_0 as meV/atom
