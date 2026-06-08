@@ -204,13 +204,6 @@ def process_conv(
             filtered_kpoints_df["p_ext [kbar]"] - pressure_ref_encut
         )
 
-        # combine both dataframes for writing
-        combined_df = pd.concat(
-            [filtered_encut_df, filtered_kpoints_df], ignore_index=True
-        )
-        csv_file_path = Path(conv_csv_path).parent / "full_convergence_data.csv"
-        combined_df.to_csv(csv_file_path, index=False)
-
         # calculate relative E_0 as meV/atom
         filtered_kpoints_df["relative E_0 [meV / atom]"] = (
             (filtered_kpoints_df["E_0 [eV]"] - ev_ref_k_points) * 1000
@@ -219,6 +212,13 @@ def process_conv(
         filtered_kpoints_df["relative_p_ext [kbar]"] = (
             filtered_kpoints_df["p_ext [kbar]"] - pressure_ref_k_points
         )
+
+        # combine both dataframes for writing
+        combined_df = pd.concat(
+            [filtered_encut_df, filtered_kpoints_df], ignore_index=True
+        )
+        csv_file_path = Path(conv_csv_path).parent / "full_convergence_data.csv"
+        combined_df.to_csv(csv_file_path, index=False)
 
         # Use filtered dataframes to find values for convergence
         print("\nDetermining planewave cutoff from convergence test \n")
