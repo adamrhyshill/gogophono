@@ -61,6 +61,7 @@ def cif_convert_batch(CIF_dir):
     file_list = find_files(CIF_dir, "cif")
 
     for i in tqdm(range(len(file_list))):
+        print(f"Running path {file_list[i]}")
         # find file name
         file_name = Path(file_list[i].name)
         # path relative to gogophono
@@ -93,6 +94,7 @@ def POSCAR_convert_batch(
     file_list = find_files(POSCAR_dir, "poscar")
     print("Setting up convergence folders")
     for i in tqdm(range(len(file_list))):
+        print(f"Running path {file_list[i]}")
         conv_process.conv_setup(
             file_list[i],
             struct_mode,
@@ -111,6 +113,7 @@ def batch_convergence_param_calc(
     conv_file_list = find_files(parent_dir, "converge")
     print("Processing converged simulations")
     for i in tqdm(range(len(conv_file_list))):
+        print(f"Running path {conv_file_list[i]}")
         conv_file_path = conv_file_list[i]
         poscar_file_path = conv_file_list[i].with_name("POSCAR")
         conv_process.process_conv(
@@ -141,6 +144,7 @@ def batch_optimise_calc(
     conv_file_list = find_files(parent_dir, "converge_full")
     print("Setting up optimisation simulations")
     for i in tqdm(range(len(conv_file_list))):
+        print(f"Running path {conv_file_list[i]}")
         # converged csv file
         conv_file_path = Path(conv_file_list[i])
         # parent folder
@@ -188,7 +192,7 @@ def batch_reopt_calc(
     opt_parents = list({Path(f).parent.parent for f in opt_file_list})
 
     for i in tqdm(range(len(opt_parents))):
-        # print(f"Finding last optimised folder in {opt_parents[i]}")
+        print(f"Running path {opt_parents[i]}")
         opt_path = Path(opt_parents[i] / "1_structure_optimisation")
         if validate_opt_dir(opt_path, silent):
             # print("Optimised calculation folder selected.")
@@ -221,6 +225,7 @@ def batch_gas_optimise_calc(
     gas_file_list = find_files(parent_dir, "gas")
     print("Setting up gas optimisation simulations")
     for i in tqdm(range(len(gas_file_list))):
+        print(f"Running path {gas_file_list[i]}")
         # gas poscars
         gas_file_path = Path(gas_file_list[i])
         # "grandparent" folder for structure
