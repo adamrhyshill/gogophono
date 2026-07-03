@@ -3,29 +3,29 @@ from pathlib import Path
 from art import *
 
 ## internal functions
-from phonopy_workflow.tools.vasp_parse import check_incar, check_poscar
-from phonopy_workflow.tools.common_file_conversion import (
+from gogophono.tools.vasp_parse import check_incar, check_poscar
+from gogophono.tools.common_file_conversion import (
     conversion,
     extract_confs,
     batch_confs,
 )
-from phonopy_workflow.io_menu.file_validation import (
+from gogophono.io_menu.file_validation import (
     get_file_path,
     validate_file,
     validate_conv_dir,
     validate_opt_dir,
     find_opt_final,
 )
-from phonopy_workflow.convergence.conv_process import (
+from gogophono.convergence.conv_process import (
     conv_setup,
     process_conv,
     get_conv_val,
 )
-from phonopy_workflow.optimisation.opt_process import opt_setup, reopt_setup
-from phonopy_workflow.phonopy_calcs.phonopy_process import phonopy_setup
-import phonopy_workflow.workflow.workflow as workflow
-from phonopy_workflow.io_menu.hpc_scripts import prompt_job_resources
-from phonopy_workflow.config import load_workflow_config
+from gogophono.optimisation.opt_process import opt_setup, reopt_setup
+from gogophono.phonopy_calcs.phonopy_process import phonopy_setup
+import gogophono.workflow.workflow as workflow
+from gogophono.io_menu.hpc_scripts import prompt_job_resources
+from gogophono.config import load_workflow_config
 
 silent = True
 struct_mode = "mol"
@@ -155,6 +155,7 @@ def convergence_menu():
                 break
             case _:
                 print("\nERROR: Invalid choice in convergence menu.")
+                input("Press Enter to continue...")
 
 
 ####### convergence menu function ######
@@ -308,6 +309,7 @@ def optimisation_menu():
                 break
             case _:
                 print("\nERROR: Invalid choice in optimisation menu.")
+                input("Press Enter to continue...")
 
 
 def phonopy_menu():
@@ -385,6 +387,7 @@ def phonopy_menu():
                 break
             case _:
                 print("\nERROR: Invalid choice in phonopy menu.")
+                input("Press Enter to continue...")
 
 
 def phono3py_menu():
@@ -428,6 +431,7 @@ def phono3py_menu():
                 break
             case _:
                 print("\nERROR: Invalid choice in phono3py menu.")
+                input("Press Enter to continue...")
 
 
 def amset_menu():
@@ -474,6 +478,7 @@ def amset_menu():
                 break
             case _:
                 print("\nERROR: Invalid choice in amset menu.")
+                input("Press Enter to continue...")
 
 
 def tools_menu():
@@ -704,54 +709,46 @@ def workflow_menu():
                 print("\nERROR: Invalid choice in workflow menu.")
 
 
+# main menu options mapped to the submenu they launch
+MAIN_MENU_ITEMS = {
+    "1": ("Convergence", convergence_menu),
+    "2": ("Optimisation", optimisation_menu),
+    "3": ("Phonopy", phonopy_menu),
+    "4": ("Phono3py", phono3py_menu),
+    "5": ("Amset", amset_menu),
+    "6": ("Tools", tools_menu),
+    "7": ("Workflow", workflow_menu),
+}
+
+# operation modes and their human-readable names
+MODE_NAMES = {"mol": "molecular", "mat": "materials"}
+
+
 def main_menu():
     global struct_mode
     while True:
         clear_screen()
         print("\n=== Main Menu ===")
-        print("1. Convergence")
-        print("2. Optimisation")
-        print("3. Phonopy")
-        print("4. Phono3py")
-        print("5. Amset")
-        print("6. Tools")
-        print("7. Workflow")
-        print("0. Exit")
+        for key, (label, _) in MAIN_MENU_ITEMS.items():
+            print(f"{key}. {label}")
         print(f"M. Swap Operation Mode. Currently {struct_mode} mode.")
-        choice = input("\nSelect an option by number: ")
+        print("0. Exit")
+        choice = input("\nSelect an option by number: ").strip()
 
-        match choice:
-            case "1":
-                convergence_menu()
-            case "2":
-                optimisation_menu()
-            case "3":
-                phonopy_menu()
-            case "4":
-                phono3py_menu()
-            case "5":
-                amset_menu()
-            case "6":
-                tools_menu()
-            case "7":
-                workflow_menu()
-            case "M" | "m":
-                if struct_mode == "mol":
-                    struct_mode = "mat"
-                    print(
-                        "Swapped from molecular to materials mode. Default INCAR values have changed."
-                    )
-                elif struct_mode == "mat":
-                    struct_mode = "mol"
-                    print(
-                        "Swapped from materials to molecular mode. Default INCAR values have changed."
-                    )
-                input("Press Enter to continue...")
-            case "0":
-                print("Exiting program.")
-                break
-            case _:
-                print("ERROR: Invalid selection in main menu.")
+        if choice in MAIN_MENU_ITEMS:
+            MAIN_MENU_ITEMS[choice][1]()
+        elif choice in ("M", "m"):
+            struct_mode = "mat" if struct_mode == "mol" else "mol"
+            print(
+                f"Swapped to {MODE_NAMES[struct_mode]} mode. Default INCAR values have changed."
+            )
+            input("Press Enter to continue...")
+        elif choice == "0":
+            print("Exiting program.")
+            break
+        else:
+            print("ERROR: Invalid selection in main menu.")
+            input("Press Enter to continue...")
 
 
 # Run the full menu system

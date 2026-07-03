@@ -5,10 +5,10 @@ from pymatgen.core import Structure, Molecule
 from tqdm import tqdm
 import chmpy
 import shutil
-from phonopy_workflow.workflow.workflow import find_files
+from gogophono.workflow.workflow import find_files
 
 
-from phonopy_workflow.io_menu.file_validation import get_file_path
+from gogophono.io_menu.file_validation import get_file_path
 
 ## script to convert between common filetypes using ASE
 ## intended to copy code into ichor for new options

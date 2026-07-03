@@ -2,12 +2,11 @@ import os
 import shutil
 
 from pathlib import Path
-from phonopy_workflow.io_menu.file_validation import validate_file
-import phonopy_workflow.tools.vasp_parse as vp
-import phonopy_workflow.io_menu.hpc_scripts as hpc
-from phonopy_workflow.config import get_template_dir
+from gogophono.io_menu.file_validation import validate_file
+import gogophono.tools.vasp_parse as vp
+import gogophono.io_menu.hpc_scripts as hpc
+from gogophono.config import get_template_dir
 import pandas as pd
-import os
 import subprocess as sp
 from importlib_resources import files
 
@@ -17,8 +16,8 @@ def conv_setup(
 ):
     # template directory for scripts to copy
     template_dir = get_template_dir()
-    job_template_dir = files("phonopy_workflow") / "templates" / "job_scripts"
-    python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
+    job_template_dir = files("gogophono") / "templates" / "job_scripts"
+    python_template_dir = files("gogophono") / "templates" / "python_jobs"
 
     parent_folder = Path(poscar_path).parent
     # make convergence folder
@@ -34,6 +33,9 @@ def conv_setup(
         incar_path = Path(template_dir / "INCAR_conv_mol")
     elif struct_mode == "mat":
         incar_path = Path(template_dir / "INCAR_conv_mat")
+    else:
+        print(f"Unknown struct_mode '{struct_mode}'. Expected 'mol' or 'mat'.")
+        return
     shutil.copy(incar_path, conv_folder_path / "INCAR")
     # copy python script
     conv_python_path = Path(python_template_dir / "run_conv.py")
@@ -41,20 +43,25 @@ def conv_setup(
 
     # check if folder contains POSCAR, POTCAR
     if vp.check_poscar(new_poscar_path):
+        # ensure a POTCAR exists (create one only if not already present)
+        potcar_ready = True
         if not validate_file(new_poscar_path.with_name("POTCAR"), silent):
-            if vp.create_potcar(new_poscar_path):
-                # print("CREATED POTCAR IN CONVERGENCE DIRECTORY")
-                # define jobscript path
-                sub_job_path = Path(conv_folder_path / "convergence_python_VASP.sub")
-                # create jobscript contents
-                script_contents = hpc.write_job_script(
-                    "run_conv.py", "VASP_conv", user_cores, user_time, user_nodes
-                )
-                # write jobscript
-                with open(sub_job_path, "w") as jobscript:
-                    jobscript.write(script_contents)
-                # submit job
-                hpc.submit_job(sub_job_path)
+            potcar_ready = vp.create_potcar(new_poscar_path)
+
+        if potcar_ready:
+            # define jobscript path
+            sub_job_path = Path(conv_folder_path / "convergence_python_VASP.sub")
+            # create jobscript contents
+            script_contents = hpc.write_job_script(
+                "run_conv.py", "VASP_conv", user_cores, user_time, user_nodes
+            )
+            # write jobscript
+            with open(sub_job_path, "w") as jobscript:
+                jobscript.write(script_contents)
+            # submit job
+            hpc.submit_job(sub_job_path)
+        else:
+            print("CANNOT CREATE POTCAR. Job not submitted.")
 
     else:
         print("OVERLAPPING ATOMS IN POSCAR, CONVERGENCE WILL NOT CONTINUE.")
@@ -80,10 +87,14 @@ def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
         print(negative_values)
 
     # make columns absolute to check if within threshold value
-    cols = ["relative_p_ext [kbar]", "relative E_0 [meV / atom]"].copy()
+    cols = ["relative_p_ext [kbar]", "relative E_0 [meV / atom]"]
     conv_df[cols] = conv_df[cols].abs()
 
     conv_df = conv_df.reset_index(drop=True)
+
+    # defaults so the function still returns cleanly if nothing converges
+    chosen_cutoff = None
+    chosen_k_points = None
 
     if safe_mode:
         # Check if all values after each index are below the threshold
@@ -134,7 +145,7 @@ def process_conv(
     # read POSCAR coordinates
     poscar_coords = vp.read_poscar_coords(poscar_path)
     # only proceed if no overlaps
-    if vp.check_all_overlaps:
+    if vp.check_all_overlaps(poscar_coords):
         ## Count number of atoms in POSCAR
         num_atoms = len(poscar_coords)
 
@@ -195,14 +206,6 @@ def process_conv(
         # use to find kpoints
         mask_kpoints = conv_df["Cutoff [eV]"] == min_cut
         filtered_kpoints_df = conv_df.loc[mask_kpoints].copy()
-        # calculate relative E_0 as meV/atom
-        filtered_kpoints_df["relative E_0 [meV / atom]"] = (
-            (filtered_kpoints_df["E_0 [eV]"] - ev_ref_encut) * 1000
-        ) / num_atoms
-        # calculate relative pressure in kbar
-        filtered_kpoints_df["relative_p_ext [kbar]"] = (
-            filtered_kpoints_df["p_ext [kbar]"] - pressure_ref_encut
-        )
 
         # calculate relative E_0 as meV/atom
         filtered_kpoints_df["relative E_0 [meV / atom]"] = (
@@ -229,6 +232,13 @@ def process_conv(
         k_point_select = find_conv_values(
             filtered_kpoints_df, threshold_cut, threshold_k, safe_mode
         )[1]
+
+        if encut_select is None or k_point_select is None:
+            print(
+                "Convergence not achieved for cutoff and/or k-points. "
+                "INCAR/KPOINTS not written."
+            )
+            return
 
         print("\n Planewave cutoff selected = ", encut_select, " eV")
         print("\n k-points selected = ", k_point_select, "\n")

@@ -2,7 +2,7 @@ from pathlib import Path
 import os
 import sys
 import subprocess as sp
-from phonopy_workflow.config import config, system_name
+from gogophono.config import config, system_name
 import re
 
 

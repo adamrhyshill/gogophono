@@ -1,9 +1,9 @@
 import pathlib
 from pathlib import Path
-from phonopy_workflow.tools import common_file_conversion
-from phonopy_workflow.convergence import conv_process
-from phonopy_workflow.optimisation import opt_process
-from phonopy_workflow.io_menu.file_validation import validate_conv_dir, validate_opt_dir
+from gogophono.tools import common_file_conversion
+from gogophono.convergence import conv_process
+from gogophono.optimisation import opt_process
+from gogophono.io_menu.file_validation import validate_conv_dir, validate_opt_dir
 import os
 from tqdm import tqdm
 import shutil

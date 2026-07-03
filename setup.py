@@ -6,7 +6,7 @@ setup(
     packages=find_packages(),
     include_package_data=True,
     package_data={"gogophono": ["templates/*"]},
-    entry_points={"console_scripts": ["gogophono=phonopy_workflow.main:main"]},
+    entry_points={"console_scripts": ["gogophono=gogophono.main:main"]},
     install_requires=[
         "ase",
         "tqdm",

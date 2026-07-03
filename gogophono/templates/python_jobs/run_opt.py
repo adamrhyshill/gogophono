@@ -5,8 +5,8 @@ import re
 import shutil
 import sys
 import time
-import phonopy_workflow.tools.vasp_parse as vp
-from phonopy_workflow.config import config
+import gogophono.tools.vasp_parse as vp
+from gogophono.config import config
 
 JobDirPrefix = "Opt"
 

@@ -2,11 +2,10 @@ import os
 import shutil
 
 from pathlib import Path
-from phonopy_workflow.io_menu.file_validation import validate_file, get_file_path
-import phonopy_workflow.tools.vasp_parse as vp
-import phonopy_workflow.io_menu.hpc_scripts as hpc
+from gogophono.io_menu.file_validation import validate_file, get_file_path
+import gogophono.tools.vasp_parse as vp
+import gogophono.io_menu.hpc_scripts as hpc
 import pandas as pd
-import os
 import subprocess as sp
 
 from importlib_resources import files
@@ -15,7 +14,7 @@ from importlib_resources import files
 def phonopy_setup(disp_values, opt_folder_path, exists, silent=True):
     phon_kpoints = []
     # template directory for scripts to copy
-    python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
+    python_template_dir = files("gogophono") / "templates" / "python_jobs"
     parent_folder = Path(opt_folder_path).parent
 
     # make opt folder

@@ -4,9 +4,9 @@ import shutil
 from pathlib import Path
 from importlib_resources import files
 
-import phonopy_workflow.io_menu.file_validation as fv
-import phonopy_workflow.tools.vasp_parse as vp
-import phonopy_workflow.io_menu.hpc_scripts as hpc
+import gogophono.io_menu.file_validation as fv
+import gogophono.tools.vasp_parse as vp
+import gogophono.io_menu.hpc_scripts as hpc
 
 
 def opt_setup(
@@ -21,7 +21,7 @@ def opt_setup(
     user_nodes=1,
 ):
     # template directory for scripts to copy
-    python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
+    python_template_dir = files("gogophono") / "templates" / "python_jobs"
 
     parent_folder = Path(conv_folder_path).parent
 
@@ -98,7 +98,7 @@ def reopt_setup(
     user_nodes=1,
 ):
     # template directory for scripts to copy
-    python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
+    python_template_dir = files("gogophono") / "templates" / "python_jobs"
 
     # find parent folder
     parent_folder = Path(opt_folder_path).parent
@@ -184,7 +184,7 @@ def opt_gas_setup(
 ):
     mol = gas_file_path.stem
     # template directory for scripts to copy
-    python_template_dir = files("phonopy_workflow") / "templates" / "python_jobs"
+    python_template_dir = files("gogophono") / "templates" / "python_jobs"
     # find parent folder
     parent_folder = Path(conv_parent).parent
 

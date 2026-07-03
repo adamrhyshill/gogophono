@@ -5,9 +5,9 @@ import numpy as np
 import shutil
 import argparse
 from pathlib import Path
-from phonopy_workflow.io_menu.file_validation import validate_file
-from phonopy_workflow.config import config
-from phonopy_workflow.config import get_template_dir
+from gogophono.io_menu.file_validation import validate_file
+from gogophono.config import config
+from gogophono.config import get_template_dir
 
 from importlib_resources import files
 

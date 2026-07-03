@@ -21,7 +21,7 @@ def ensure_user_templates():
     user_dir.mkdir(parents=True, exist_ok=True)
 
     # Package default templates
-    pkg_dir = files("phonopy_workflow") / "templates" / "vasp_inputs"
+    pkg_dir = files("gogophono") / "templates" / "vasp_inputs"
 
     # Populate only if empty
     if not any(user_dir.iterdir()):
@@ -41,7 +41,7 @@ def get_template_dir():
         return user_dir
 
     # Fallback to package templates
-    return files("phonopy_workflow") / "templates" / "vasp_inputs"
+    return files("gogophono") / "templates" / "vasp_inputs"
 
 
 def ensure_user_workflow_config():
