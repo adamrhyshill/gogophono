@@ -314,7 +314,69 @@ def check_poscar(poscar_path):
         return True
 
 
-# TODO: Read magnetisation from OSZICAR file (if present).
+# Elements that commonly carry a local magnetic moment, with a sensible
+# starting |MAGMOM| (Bohr magnetons) for a spin-polarised VASP run.
+# Values follow the pymatgen/Materials Project defaults.
+magnetic_elements = {
+    "Sc": 5.0, "Ti": 5.0, "V": 5.0, "Cr": 5.0, "Mn": 5.0,
+    "Fe": 5.0, "Co": 5.0, "Ni": 5.0, "Cu": 5.0,
+    "Nb": 5.0, "Mo": 5.0, "Ru": 5.0, "Rh": 5.0, "W": 5.0,
+    "Ce": 5.0, "Pr": 5.0, "Nd": 5.0, "Sm": 5.0, "Eu": 10.0,
+    "Gd": 7.0, "Tb": 5.0, "Dy": 5.0, "Ho": 5.0, "Er": 5.0,
+    "U": 5.0, "Np": 5.0, "Pu": 5.0,
+}
+
+
+# Check POSCAR for potentially magnetic elements
+def check_magnetic(poscar_path):
+    """
+    Flag whether a structure is *potentially* magnetic based on its
+    composition. A POSCAR contains no spin data, so this is a composition
+    heuristic (matching how pymatgen/Materials Project seed MAGMOM), not a
+    definitive result -- the converged moment must be read from OSZICAR/OUTCAR.
+
+    Returns:
+        (is_magnetic, magmom) where is_magnetic is a bool and magmom is a list
+        of starting moments, one per atom in POSCAR species order, ready to
+        write to INCAR.
+    """
+    with open(poscar_path, "r") as poscar:
+        pos_data = poscar.readlines()
+
+    # line 6: species, line 7: counts
+    atom_types = pos_data[5].split()
+    atom_counts = list(map(int, pos_data[6].split()))
+
+    magnetic_species = [a for a in atom_types if a in magnetic_elements]
+    is_magnetic = len(magnetic_species) > 0
+
+    # per-atom MAGMOM in POSCAR species order (0.6 default for the rest)
+    magmom = []
+    for atom, count in zip(atom_types, atom_counts):
+        magmom.extend([magnetic_elements.get(atom, 0.6)] * count)
+
+    if is_magnetic:
+        print(
+            f"Potentially magnetic: found {', '.join(magnetic_species)}. "
+            "Setting ISPIN=2 and MAGMOM."
+        )
+    else:
+        print("No common magnetic elements found; likely non-magnetic.")
+
+    return is_magnetic, magmom
+
+
+def format_magmom(magmom):
+    """Compress a per-atom MAGMOM list into VASP's 'n*value' shorthand."""
+    groups = []
+    for value in magmom:
+        if groups and groups[-1][1] == value:
+            groups[-1][0] += 1
+        else:
+            groups.append([1, value])
+    return " ".join(f"{count}*{value}" for count, value in groups)
+
+
 def read_ibzkpt(file_path=r"IBZKPT"):
     # Read k-point coordinates and weights from IBZKPT files.
 
@@ -427,6 +489,149 @@ def read_oszicar(file_path=r"OSZICAR"):
     assert len(total_energies) == len(scf_step_counts)
 
     return (total_energies, scf_step_counts)
+
+
+def read_oszicar_magnetisation(file_path=r"OSZICAR"):
+    """
+    Read the total cell magnetisation from each ionic step of an OSZICAR.
+
+    Returns a list of the 'mag=' values, one per ionic step. Each entry is a
+    float for collinear (ISPIN=2) runs or a list [mx, my, mz] for non-collinear
+    runs. Returns an empty list if no magnetisation is present (e.g. an ISPIN=1
+    run), which itself indicates a non-spin-polarised calculation.
+    """
+    mag_regex = re.compile(r"mag=\s*(?P<mag>[-+.\dEe\s]+?)\s*$")
+
+    magnetisations = []
+    with open(file_path, "r") as input_reader:
+        for line in input_reader:
+            match = mag_regex.search(line.rstrip())
+            if match:
+                values = [float(v) for v in match.group("mag").split()]
+                magnetisations.append(values[0] if len(values) == 1 else values)
+
+    return magnetisations
+
+
+def read_outcar_magnetisation(file_path=r"OUTCAR"):
+    """
+    Parse per-ion magnetic moments from the final 'magnetization (x)' block of
+    an OUTCAR (collinear ISPIN=2 runs).
+
+    Returns a list of per-ion total moments (Bohr magnetons) from the last such
+    block, or an empty list if none is present.
+    """
+    with open(file_path, "r") as input_reader:
+        lines = input_reader.readlines()
+
+    # locate the last 'magnetization (x)' block (OUTCAR writes one per step)
+    block_start = None
+    for i, line in enumerate(lines):
+        if line.strip().startswith("magnetization (x)"):
+            block_start = i
+
+    if block_start is None:
+        return []
+
+    # walk the block: ion rows begin with an integer index, 'tot' ends it
+    moments = []
+    for line in lines[block_start:]:
+        stripped = line.strip()
+        parts = stripped.split()
+        if parts and parts[0].isdigit():
+            moments.append(float(parts[-1]))
+        elif stripped.startswith("tot") and moments:
+            break
+
+    return moments
+
+
+def check_magnetic_output(sim_dir=".", tol=0.1, silent=False, require_complete=True):
+    """
+    Confirm from completed VASP outputs whether a material is actually magnetic.
+
+    Uses the total cell moment from OSZICAR and, when available, per-ion moments
+    from OUTCAR. The cell is called magnetic if the final total moment or any
+    per-ion moment exceeds `tol` (Bohr magnetons). Ordering is inferred from the
+    per-ion moments: opposite signs summing to ~0 => antiferromagnetic;
+    opposite signs with a net moment => ferrimagnetic; otherwise ferromagnetic.
+
+    If `require_complete` is True the OUTCAR is first checked with
+    `check_complete`; if the run did not finish cleanly the moments are not
+    trusted and 'magnetic' is returned as None.
+
+    Returns a dict:
+    {'magnetic', 'total_moment', 'per_ion', 'ordering', 'complete'}.
+    """
+    sim_dir = Path(sim_dir)
+    oszicar = sim_dir / "OSZICAR"
+    outcar = sim_dir / "OUTCAR"
+
+    # only trust the numbers if the run actually finished
+    complete = check_complete(outcar) != -1
+    if require_complete and not complete:
+        if not silent:
+            print(
+                "VASP run did not complete cleanly (OUTCAR incomplete); "
+                "magnetisation not trusted."
+            )
+        return {
+            "magnetic": None,
+            "total_moment": None,
+            "per_ion": [],
+            "ordering": "unknown",
+            "complete": False,
+        }
+
+    total_moment = None
+    if validate_file(oszicar, silent=True):
+        mags = read_oszicar_magnetisation(oszicar)
+        if mags:
+            total_moment = mags[-1]
+
+    per_ion = []
+    if validate_file(outcar, silent=True):
+        per_ion = read_outcar_magnetisation(outcar)
+
+    # collapse the total moment to a scalar magnitude (handles non-collinear)
+    if total_moment is None:
+        total_scalar = None
+    elif isinstance(total_moment, list):
+        total_scalar = float(np.linalg.norm(total_moment))
+    else:
+        total_scalar = abs(total_moment)
+
+    max_ion = max((abs(m) for m in per_ion), default=0.0)
+
+    magnetic = (total_scalar is not None and total_scalar > tol) or max_ion > tol
+
+    ordering = "non-magnetic"
+    if magnetic:
+        ordering = "ferromagnetic"
+        has_up = any(m > tol for m in per_ion)
+        has_down = any(m < -tol for m in per_ion)
+        if has_up and has_down:
+            if total_scalar is not None and total_scalar < tol:
+                ordering = "antiferromagnetic"
+            else:
+                ordering = "ferrimagnetic"
+
+    if not silent:
+        if total_moment is None and not per_ion:
+            print("No magnetisation data found (non-spin-polarised run?).")
+        else:
+            print(f"Total cell moment: {total_moment} muB")
+            if per_ion:
+                print(f"Per-ion moments (tot): {per_ion}")
+            print(f"Magnetic: {magnetic} ({ordering})")
+
+    return {
+        "magnetic": magnetic,
+        "total_moment": total_moment,
+        "per_ion": per_ion,
+        "ordering": ordering,
+        "complete": complete,
+    }
 
 
 def get_default_cutoffs_from_potcar(file_path=r"POTCAR"):
@@ -600,6 +805,15 @@ def write_incar(path, cutoff, name, stage, mode, cores=12):
     incar_data = parse_incar(template_incar_path)
     incar_data["ENCUT"] = cutoff
 
+    # if a POSCAR sits alongside the INCAR and contains magnetic elements,
+    # enable spin polarisation and seed MAGMOM
+    poscar_path = path.with_name("POSCAR")
+    if validate_file(poscar_path, silent):
+        is_magnetic, magmom = check_magnetic(poscar_path)
+        if is_magnetic:
+            incar_data["ISPIN"] = 2
+            incar_data["MAGMOM"] = format_magmom(magmom)
+
     # make file called name
     incar_path = path.with_name(name)
 
@@ -652,14 +866,25 @@ def check_complete(file_path=r"OUTCAR"):
 
 def main():
     parser = argparse.ArgumentParser(description="Run specific functions")
-    parser.add_argument("command", choices=["potcar", "poscar"], help="Function to run")
-    parser.add_argument("path", help="path to input POSCAR")
+    parser.add_argument(
+        "command",
+        choices=["potcar", "poscar", "magnetic", "magout"],
+        help="Function to run",
+    )
+    parser.add_argument(
+        "path",
+        help="path to input POSCAR, or (for 'magout') the run directory",
+    )
     args = parser.parse_args()
 
     if args.command == "potcar":
         create_potcar(args.path)
     elif args.command == "poscar":
         check_poscar(args.path)
+    elif args.command == "magnetic":
+        check_magnetic(args.path)
+    elif args.command == "magout":
+        check_magnetic_output(args.path)
 
 
 if __name__ == "__main__":
