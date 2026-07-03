@@ -6,7 +6,7 @@ import shutil
 import argparse
 from pathlib import Path
 from gogophono.io_menu.file_validation import validate_file
-from gogophono.config import config
+from gogophono.config import get_config
 from gogophono.config import get_template_dir
 
 from importlib_resources import files
@@ -256,7 +256,7 @@ def create_potcar(poscar_path):
 
     # specify POTCAR directory location - READ FROM LOCATION IN YAML
     ######
-    potcar_dir = Path(config["pot_dir"])
+    potcar_dir = Path(get_config()["pot_dir"])
     #####
 
     # copy POTCARs to folder

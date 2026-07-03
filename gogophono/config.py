@@ -96,9 +96,43 @@ def detect_system(all_configs):
     )
 
 
-# override yaml with user yaml if found
-all_configs = load_workflow_config()
+# System detection is deferred and cached rather than run at import time, so
+# that importing this module (and the package) does not fail on hosts that are
+# not registered in the YAML. Package code should call the accessor functions;
+# the module-level ``all_configs`` / ``system_name`` / ``config`` names remain
+# available (computed on first access) via __getattr__ for backward
+# compatibility with the standalone job templates.
+_all_configs = None
+_system_name = None
+_config = None
 
 
-system_name = detect_system(all_configs)
-config = all_configs.get(system_name)
+def get_all_configs():
+    global _all_configs
+    if _all_configs is None:
+        _all_configs = load_workflow_config()
+    return _all_configs
+
+
+def get_system_name():
+    global _system_name
+    if _system_name is None:
+        _system_name = detect_system(get_all_configs())
+    return _system_name
+
+
+def get_config():
+    global _config
+    if _config is None:
+        _config = get_all_configs().get(get_system_name())
+    return _config
+
+
+def __getattr__(name):
+    if name == "all_configs":
+        return get_all_configs()
+    if name == "system_name":
+        return get_system_name()
+    if name == "config":
+        return get_config()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

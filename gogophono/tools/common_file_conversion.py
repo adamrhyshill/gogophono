@@ -5,7 +5,7 @@ from pymatgen.core import Structure, Molecule
 from tqdm import tqdm
 import chmpy
 import shutil
-from gogophono.workflow.workflow import find_files
+from gogophono.tools.file_search import find_files
 
 
 from gogophono.io_menu.file_validation import get_file_path
@@ -266,22 +266,45 @@ def parse_formats():
     return chosen_format, format_ext
 
 
+def setup_gas_confs(cif_path):
+    """Extract gas conformers for a single cif into its own structure folder.
+
+    Builds ``<cif_parent>/<stem>/Gas_mols`` (a subdirectory within the
+    structure subdirectory, matching the solid workflow layout), copies the
+    cif in, extracts the gas ``.poscar`` files there, then removes the copied
+    cif so it is not picked up again in cif search loops.
+    """
+    cif_path = Path(cif_path)
+    # the structure folder is named after the cif stem. Anchor to the cif's
+    # actual location so nested cifs / a different working directory still land
+    # in the right place. If the cif already lives inside its stem folder (e.g.
+    # a copy left by the solid conversion), reuse it rather than nesting again.
+    if cif_path.parent.name == cif_path.stem:
+        struct_folder = cif_path.parent
+    else:
+        struct_folder = cif_path.parent / cif_path.stem
+    gas_dir = struct_folder / "Gas_mols"
+    dest_name = gas_dir / cif_path.name
+    # make folder
+    os.makedirs(gas_dir, exist_ok=True)
+    # copy the cif that was actually found into its gas folder
+    shutil.copy(cif_path, dest_name)
+    extract_confs(dest_name)
+    # remove cif to tidy and avoid infinite loops
+    os.remove(dest_name)
+
+
 def batch_confs(CIF_dir):
     # search for cifs
     print("scanning all CIFs")
     file_list = find_files(CIF_dir, "cif")
-    if len(file_list) > 0:
-        for i in tqdm(range(len(file_list))):
-            file_name = Path(file_list[i].name)
-            dir_name = Path(file_list[i].stem + "/Gas_mols")
-            dest_name = Path(dir_name / file_name)
-            # make folder
-            os.makedirs(dir_name, exist_ok=True)
-            # copy cif into folder
-            shutil.copy(file_name, dest_name)
-            extract_confs(dest_name)
-            # remove cif to tidy and avoid infinite loops
-            os.remove(dest_name)
+    if file_list:
+        for src in tqdm(file_list):
+            # skip cif copies that already live inside a structure folder
+            # (e.g. left by the solid conversion) to avoid nesting them again
+            if src.parent.name == src.stem:
+                continue
+            setup_gas_confs(src)
     else:
         print("NO CIF FILES FOUND IN DIRECTORY FOR GAS TRANSFORM")
 

@@ -6,7 +6,7 @@ from art import *
 from gogophono.tools.vasp_parse import check_incar, check_poscar
 from gogophono.tools.common_file_conversion import (
     conversion,
-    extract_confs,
+    setup_gas_confs,
     batch_confs,
 )
 from gogophono.io_menu.file_validation import (
@@ -541,10 +541,11 @@ def workflow_menu():
     # defaults for now
     threshold_k = 1.0
     threshold_cut = 1.0
-    conv_values = [0, 0, 0, 0]
-    override = False
     while True:
         clear_screen()
+        # reset per-operation state so user overrides don't leak between runs
+        conv_values = [0, 0, 0, 0]
+        override = False
         print("\n--- Workflow Menu ---")
         print("1. Batch convergence calc CIFs")
         print("2. Batch convergence calc POSCARs")
@@ -560,20 +561,35 @@ def workflow_menu():
             case "1":
                 print("Batch convergence submit for CIFs")
                 cif_dir = get_file_path("dir containing CIFs")
+                if not os.path.isdir(cif_dir):
+                    print(f"Directory does not exist: {cif_dir}")
+                    input("Press Enter to continue...")
+                    continue
                 workflow.cif_convert_batch(cif_dir)
-                user_cores, user_time, user_nodes = prompt_job_resources()
-                workflow.POSCAR_convert_batch(
-                    cif_dir,
-                    struct_mode,
-                    silent,
-                    user_cores,
-                    user_time,
-                    user_nodes,
-                )
+                # only set up jobs if the conversion actually produced POSCARs
+                if workflow.find_files(cif_dir, "poscar"):
+                    user_cores, user_time, user_nodes = prompt_job_resources()
+                    workflow.POSCAR_convert_batch(
+                        cif_dir,
+                        struct_mode,
+                        silent,
+                        user_cores,
+                        user_time,
+                        user_nodes,
+                    )
                 input("Press Enter to continue...")
             case "2":
                 print("Batch convergence submit for POSCARs")
                 poscar_parent_dir = get_file_path("Parent dir containing POSCARs")
+                if not os.path.isdir(poscar_parent_dir):
+                    print(f"Directory does not exist: {poscar_parent_dir}")
+                    input("Press Enter to continue...")
+                    continue
+                # scan before prompting for job resources so we don't ask
+                # the user for cores/time/nodes when there is nothing to run
+                if not workflow.find_files(poscar_parent_dir, "poscar"):
+                    input("Press Enter to continue...")
+                    continue
                 user_cores, user_time, user_nodes = prompt_job_resources()
                 workflow.POSCAR_convert_batch(
                     poscar_parent_dir,
@@ -588,6 +604,10 @@ def workflow_menu():
                 # run batch convergence threshold check
                 print("Batch calculate convergence thresholds")
                 parent_dir = get_file_path("Parent dir containing converged calcs")
+                if not os.path.isdir(parent_dir):
+                    print(f"Directory does not exist: {parent_dir}")
+                    input("Press Enter to continue...")
+                    continue
                 # check if user wants to override safe mode
                 if get_confirm("Run in safe mode? (y/n): "):
                     safe_mode = True
@@ -612,7 +632,14 @@ def workflow_menu():
                 parent_dir = get_file_path(
                     "Parent dir containing completed convergence tests"
                 )
-                override = False
+                if not os.path.isdir(parent_dir):
+                    print(f"Directory does not exist: {parent_dir}")
+                    input("Press Enter to continue...")
+                    continue
+                # bail before prompting if there are no completed convergence tests
+                if not workflow.find_files(parent_dir, "converge_full"):
+                    input("Press Enter to continue...")
+                    continue
                 # check if user wants to override kpoints with value
                 if get_confirm("Override convergence set with user values? (y/n): "):
                     conv_values[0] = get_int("Enter a new number for kx points: ")
@@ -640,6 +667,14 @@ def workflow_menu():
                 parent_dir = get_file_path(
                     "Parent dir containing completed convergence tests"
                 )
+                if not os.path.isdir(parent_dir):
+                    print(f"Directory does not exist: {parent_dir}")
+                    input("Press Enter to continue...")
+                    continue
+                # bail before prompting if there are no completed optimisations
+                if not workflow.find_files(parent_dir, "opt"):
+                    input("Press Enter to continue...")
+                    continue
                 if get_confirm("Change INCAR parameter? (y/n): "):
                     incar_tag_read = input(
                         "Type replacement parameter keys from INCAR (e.g. ISIF or IVDW) separated by commas: "
@@ -673,14 +708,19 @@ def workflow_menu():
                 )
                 # extract confs first
                 if validate_file(cif_path, silent):
-                    extract_confs(cif_path)
+                    setup_gas_confs(cif_path)
                 elif os.path.isdir(cif_path):
                     batch_confs(cif_path)
                 else:
                     print("CIF does not exist.")
-                override = False
+                    input("Press Enter to continue...")
+                    continue
                 # ask to run opts
                 if get_confirm("Run optimisation on gas structure? (y/n): "):
+                    # bail before prompting if no gas POSCARs were produced
+                    if not workflow.find_files(cif_path, "gas"):
+                        input("Press Enter to continue...")
+                        continue
                     # ask to override conv values
                     if get_confirm(
                         "Override convergence set with user values (applies to files)? (y/n): "

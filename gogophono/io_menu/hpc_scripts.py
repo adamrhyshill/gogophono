@@ -2,7 +2,7 @@ from pathlib import Path
 import os
 import sys
 import subprocess as sp
-from gogophono.config import config, system_name
+from gogophono.config import get_config, get_system_name
 import re
 
 
@@ -76,6 +76,8 @@ def prompt_job_resources():
 
 
 def write_job_script(job_type, job_name, cores, walltime, nodes):
+    config = get_config()
+    system_name = get_system_name()
     if config["type"] == "SLURM":
         if system_name == "ARCHER":
             # Extract values from YAML

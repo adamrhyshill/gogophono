@@ -1,0 +1,221 @@
+"""Directory-structure tests for the gas-phase workflow.
+
+These exercise the path/orchestration logic only -- the chemistry step
+(``extract_confs``, which needs a real CIF plus ase/pymatgen/chmpy) is mocked
+out, so the tests confirm *where* files land without running any VASP or CIF
+parsing.
+
+The modules under test import several heavy third-party libraries at load time
+even though the functions exercised here never call them. To keep the test
+runnable in a bare interpreter, those libraries are replaced with lightweight
+stand-ins *only when they are not installed*; in the full project environment
+the real libraries are used instead.
+"""
+
+import sys
+import types
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+
+def _stub_missing_dependencies():
+    # tqdm needs to stay iterable (it wraps the batch loops), so give it a
+    # transparent pass-through rather than a MagicMock.
+    try:
+        import tqdm  # noqa: F401
+    except Exception:
+        fake_tqdm = types.ModuleType("tqdm")
+        fake_tqdm.tqdm = lambda iterable=None, *a, **k: (
+            iterable if iterable is not None else []
+        )
+        sys.modules["tqdm"] = fake_tqdm
+
+    # Everything else is only touched inside code paths we don't drive here, so
+    # a MagicMock that fabricates any attribute/submodule access is enough.
+    optional = [
+        "ase",
+        "ase.io",
+        "pymatgen",
+        "pymatgen.core",
+        "chmpy",
+        "pandas",
+        "numpy",
+        "matplotlib",
+        "prompt_toolkit",
+        "prompt_toolkit.completion",
+        "importlib_resources",
+        "yaml",
+    ]
+    for name in optional:
+        try:
+            __import__(name)
+        except Exception:
+            sys.modules[name] = mock.MagicMock()
+
+
+_stub_missing_dependencies()
+
+from gogophono.tools.file_search import find_files  # noqa: E402
+from gogophono.tools import common_file_conversion  # noqa: E402
+from gogophono.tools.common_file_conversion import (  # noqa: E402
+    setup_gas_confs,
+    batch_confs,
+)
+
+
+def _write(path, text="stub"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def _fake_extract_confs(input_struct):
+    """Stand-in for extract_confs: drop two gas .poscar files next to its input."""
+    p = Path(input_struct)
+    _write(p.with_name(p.stem + "_0.poscar"))
+    _write(p.with_name(p.stem + "_1.poscar"))
+
+
+class FindFilesTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        # a small tree mixing solid POSCARs and gas .poscar files
+        _write(self.tmp / "a.cif")
+        _write(self.tmp / "sub" / "b.cif")
+        _write(self.tmp / "struct1" / "POSCAR")
+        _write(self.tmp / "struct1" / "Gas_mols" / "g_0.poscar")
+        _write(self.tmp / "struct1" / "Gas_mols" / "g_1.poscar")
+
+    def test_cif_search_is_recursive(self):
+        found = find_files(self.tmp, "cif")
+        self.assertEqual({p.name for p in found}, {"a.cif", "b.cif"})
+
+    def test_empty_result_is_a_list_not_none(self):
+        empty = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, empty, ignore_errors=True)
+        result = find_files(empty, "cif")
+        self.assertEqual(result, [])  # would be None before the fix -> len() crash
+
+    def test_unknown_search_type_returns_empty_list(self):
+        self.assertEqual(find_files(self.tmp, "not_a_type"), [])
+
+    def test_poscar_search_excludes_gas_poscar_files(self):
+        found = find_files(self.tmp, "poscar")
+        # only the solid POSCAR, never the gas ".poscar" conformers
+        self.assertEqual([p.name for p in found], ["POSCAR"])
+        self.assertTrue(all(p.suffix.lower() != ".poscar" for p in found))
+
+    def test_poscar_search_has_no_duplicates(self):
+        # regression: the old two-glob search double-counted on case-insensitive
+        # (Windows) filesystems
+        _write(self.tmp / "struct2" / "POSCAR")
+        found = find_files(self.tmp, "poscar")
+        self.assertEqual(len(found), len(set(found)))
+        self.assertEqual(len(found), 2)
+
+    def test_gas_search_finds_only_poscar_extension(self):
+        found = find_files(self.tmp, "gas")
+        self.assertEqual({p.name for p in found}, {"g_0.poscar", "g_1.poscar"})
+
+    def test_file_path_input_searches_containing_directory(self):
+        # handing a file (not a dir) should search the file's parent
+        found = find_files(self.tmp / "a.cif", "cif")
+        self.assertEqual({p.name for p in found}, {"a.cif", "b.cif"})
+
+
+class SetupGasConfsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.patcher = mock.patch.object(
+            common_file_conversion, "extract_confs", _fake_extract_confs
+        )
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def test_creates_stem_folder_with_gas_mols_subfolder(self):
+        cif = _write(self.tmp / "foo.cif")
+        setup_gas_confs(cif)
+
+        struct = self.tmp / "foo"
+        gas = struct / "Gas_mols"
+        self.assertTrue(gas.is_dir())
+        poscars = sorted(gas.glob("*.poscar"))
+        self.assertEqual([p.name for p in poscars], ["foo_0.poscar", "foo_1.poscar"])
+        # the copied cif is cleaned up so cif searches don't loop on it
+        self.assertFalse((gas / "foo.cif").exists())
+        # original cif is left untouched
+        self.assertTrue(cif.exists())
+
+    def test_layout_matches_batch_gas_optimise_expectations(self):
+        # a gas poscar's grandparent must be the structure folder, so that
+        # batch_gas_optimise_calc derives conv_parent = <stem>/0_convergence_test
+        cif = _write(self.tmp / "foo.cif")
+        setup_gas_confs(cif)
+
+        gas_poscar = next((self.tmp / "foo" / "Gas_mols").glob("*.poscar"))
+        struct_parent = gas_poscar.parent.parent
+        self.assertEqual(struct_parent, self.tmp / "foo")
+        self.assertEqual(
+            struct_parent / "0_convergence_test",
+            self.tmp / "foo" / "0_convergence_test",
+        )
+
+    def test_cif_already_inside_stem_folder_is_not_double_nested(self):
+        # a cif copy left inside its own stem folder (e.g. by the solid
+        # conversion) must reuse that folder, not create <stem>/<stem>/Gas_mols
+        inner = self.tmp / "foo"
+        cif = _write(inner / "foo.cif")
+        setup_gas_confs(cif)
+
+        self.assertTrue((inner / "Gas_mols").is_dir())
+        self.assertFalse((inner / "foo").exists())
+
+    def test_folders_land_next_to_cif_regardless_of_cwd(self):
+        # regression for the old cwd-relative bug: nested cif, called from an
+        # unrelated working directory
+        cif = _write(self.tmp / "deep" / "bar.cif")
+        other_cwd = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, other_cwd, ignore_errors=True)
+        prev = os.getcwd()
+        os.chdir(other_cwd)
+        try:
+            setup_gas_confs(cif)
+        finally:
+            os.chdir(prev)
+
+        self.assertTrue((self.tmp / "deep" / "bar" / "Gas_mols").is_dir())
+        # nothing was written under the unrelated working directory
+        self.assertEqual(list(other_cwd.iterdir()), [])
+
+
+class BatchConfsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.patcher = mock.patch.object(
+            common_file_conversion, "extract_confs", _fake_extract_confs
+        )
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def test_processes_every_cif_and_skips_copies_inside_stem_folders(self):
+        _write(self.tmp / "x.cif")            # flat -> processed
+        _write(self.tmp / "deep" / "z.cif")   # nested -> processed
+        _write(self.tmp / "w" / "w.cif")      # copy inside its stem folder -> skipped
+
+        batch_confs(self.tmp)
+
+        self.assertTrue((self.tmp / "x" / "Gas_mols").is_dir())
+        self.assertTrue((self.tmp / "deep" / "z" / "Gas_mols").is_dir())
+        # skipped: no double-nested folder created for the in-stem copy
+        self.assertFalse((self.tmp / "w" / "w" / "Gas_mols").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
