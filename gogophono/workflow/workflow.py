@@ -41,6 +41,12 @@ def cif_convert_batch(CIF_dir):
             common_file_conversion.conversion(
                 batch=True, file_path=dest_name, fmt_in="cif", fmt_out="vasp"
             )
+            # remove the copied cif now the POSCAR has been generated, so a
+            # rerun doesn't find a stray cif in the subfolder and process it a
+            # second time (the original in the parent directory is untouched).
+            # If the conversion above raised, this is skipped and the copy is
+            # left for the rerun guard to skip instead.
+            dest_name.unlink(missing_ok=True)
             success += 1
         except Exception as exc:
             failed += 1

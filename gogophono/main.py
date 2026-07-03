@@ -6,6 +6,7 @@ from art import *
 from gogophono.tools.vasp_parse import check_incar, check_poscar
 from gogophono.tools.common_file_conversion import (
     conversion,
+    cif_convert,
     setup_gas_confs,
     batch_confs,
 )
@@ -100,19 +101,29 @@ def convergence_menu():
         match choice:
             case "1":
                 print("Set up convergence calculation: ")
-                poscar_path = get_file_path("POSCAR for convergence calc")
-                if validate_file(poscar_path, silent):
-                    user_cores, user_time, user_nodes = prompt_job_resources()
-                    conv_setup(
-                        poscar_path,
-                        struct_mode,
-                        silent,
-                        user_cores,
-                        user_time,
-                        user_nodes,
-                    )
+                struct_path = get_file_path("POSCAR or CIF for convergence calc")
+                if not validate_file(struct_path, silent):
+                    print("Input structure does not exist.")
                 else:
-                    print("POSCAR does not exist.")
+                    # a CIF is converted to a POSCAR first; a POSCAR is used as-is
+                    if struct_path.suffix.lower() == ".cif":
+                        print("CIF provided - converting to POSCAR.")
+                        poscar_path = cif_convert(struct_path)
+                    else:
+                        poscar_path = struct_path
+
+                    if poscar_path and validate_file(poscar_path, silent):
+                        user_cores, user_time, user_nodes = prompt_job_resources()
+                        conv_setup(
+                            poscar_path,
+                            struct_mode,
+                            silent,
+                            user_cores,
+                            user_time,
+                            user_nodes,
+                        )
+                    else:
+                        print("Could not obtain a valid POSCAR from the CIF.")
                 input("Press Enter to continue...")
 
             case "2":

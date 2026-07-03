@@ -65,6 +65,7 @@ from gogophono.tools.common_file_conversion import (  # noqa: E402
     setup_gas_confs,
     batch_confs,
 )
+from gogophono.workflow.workflow import cif_convert_batch  # noqa: E402
 
 
 def _write(path, text="stub"):
@@ -215,6 +216,42 @@ class BatchConfsTests(unittest.TestCase):
         self.assertTrue((self.tmp / "deep" / "z" / "Gas_mols").is_dir())
         # skipped: no double-nested folder created for the in-stem copy
         self.assertFalse((self.tmp / "w" / "w" / "Gas_mols").exists())
+
+
+class CifConvertBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+        # stand-in for the real cif->vasp conversion: drop a POSCAR next to the
+        # cif, as cif_convert would
+        def fake_conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
+            _write(Path(file_path).with_name("POSCAR"))
+
+        self.patcher = mock.patch.object(
+            common_file_conversion, "conversion", fake_conversion
+        )
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def test_copied_cif_is_removed_after_conversion(self):
+        _write(self.tmp / "foo.cif")
+        cif_convert_batch(self.tmp)
+
+        struct = self.tmp / "foo"
+        self.assertTrue((struct / "POSCAR").exists())
+        # the copied cif must be cleaned up so a rerun can't reprocess it
+        self.assertFalse((struct / "foo.cif").exists())
+        # the original cif in the parent directory is left untouched
+        self.assertTrue((self.tmp / "foo.cif").exists())
+
+    def test_rerun_does_not_double_process_into_nested_folder(self):
+        _write(self.tmp / "foo.cif")
+        cif_convert_batch(self.tmp)
+        cif_convert_batch(self.tmp)
+
+        # no nested foo/foo folder from reprocessing a stray copied cif
+        self.assertFalse((self.tmp / "foo" / "foo").exists())
 
 
 if __name__ == "__main__":

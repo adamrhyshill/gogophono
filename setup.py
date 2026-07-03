@@ -17,6 +17,8 @@ setup(
         "prompt_toolkit",
         "importlib_resources",
         "chmpy",
+        "art",
+        "PyYAML",
     ],
     author="Adam Hill",
     description="Workflow tool for setting up phonon calculations with CLI",

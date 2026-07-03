@@ -6,6 +6,7 @@ csf3:
 
   hpc:
     parallel_environments: "multicore"
+    qos: ""
 
   software:
     vasp_std:
@@ -28,6 +29,7 @@ csf4:
 
   hpc:
     parallel_environments: "multicore"
+    qos: ""
 
   software:
     vasp_std:
