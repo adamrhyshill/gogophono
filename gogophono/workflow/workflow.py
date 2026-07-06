@@ -4,9 +4,8 @@ from gogophono.tools.file_search import find_files
 from gogophono.convergence import conv_process
 from gogophono.optimisation import opt_process
 from gogophono.io_menu.file_validation import validate_conv_dir, validate_opt_dir
-from gogophono.output import say
+from gogophono.output import say, progress
 import os
-from tqdm import tqdm
 import shutil
 
 # find_files is re-exported here so existing ``workflow.find_files`` references
@@ -23,7 +22,7 @@ def cif_convert_batch(CIF_dir):
         return
 
     success, failed = 0, 0
-    for src in tqdm(file_list):
+    for src in progress(file_list):
         # skip copies made on a previous run: those already live inside a
         # folder named after the cif, so re-scanning would nest them further
         if src.parent.name == src.stem:
@@ -63,7 +62,7 @@ def POSCAR_convert_batch(POSCAR_dir, resources):
         return
     say("Setting up convergence folders")
     success, failed = 0, 0
-    for poscar_path in tqdm(file_list):
+    for poscar_path in progress(file_list):
         say(f"Running path {poscar_path}")
         try:
             conv_process.conv_setup(poscar_path, resources)
@@ -83,7 +82,7 @@ def batch_convergence_param_calc(
         return
     say("Processing converged simulations")
     success, failed = 0, 0
-    for conv_file_path in tqdm(conv_file_list):
+    for conv_file_path in progress(conv_file_list):
         say(f"Running path {conv_file_path}")
         try:
             poscar_file_path = conv_file_path.with_name("POSCAR")
@@ -108,7 +107,7 @@ def batch_optimise_calc(parent_dir, override, conv_values, resources):
         return
     say("Setting up optimisation simulations")
     success, failed, skipped = 0, 0, 0
-    for conv_file_path in tqdm(conv_file_list):
+    for conv_file_path in progress(conv_file_list):
         conv_file_path = Path(conv_file_path)
         say(f"Running path {conv_file_path}")
         # parent folder
@@ -151,7 +150,7 @@ def batch_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resources
     opt_parents = list({Path(f).parent.parent for f in opt_file_list})
 
     success, failed, skipped = 0, 0, 0
-    for opt_parent in tqdm(opt_parents):
+    for opt_parent in progress(opt_parents):
         say(f"Running path {opt_parent}")
         opt_path = opt_parent / "1_structure_optimisation"
         if not validate_opt_dir(opt_path):
@@ -182,7 +181,7 @@ def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
         return
     say("Setting up gas optimisation simulations")
     success, failed, skipped = 0, 0, 0
-    for gas_file_path in tqdm(gas_file_list):
+    for gas_file_path in progress(gas_file_list):
         gas_file_path = Path(gas_file_path)
         say(f"Running path {gas_file_path}")
         # "grandparent" folder for structure
