@@ -52,61 +52,72 @@ def say(*args, silent=None, **kwargs):
 class _TqdmProxy:
     """File-like wrapper that routes writes through :func:`tqdm.write`.
 
-    Ordinary ``print``/``say`` output produced inside a progress-bar loop is
-    printed on its own line above the bar instead of corrupting it. Output is
-    line-buffered so a multi-argument ``print`` stays on a single line.
+    Ordinary ``print``/``say`` output (and library ``warnings``) produced inside
+    a progress-bar loop is printed on its own line above the bar instead of
+    corrupting it. Output is line-buffered so a multi-argument ``print`` stays
+    on a single line.
+
+    ``own`` is the original stream this proxy stands in for (used for attribute
+    delegation such as ``isatty``/``encoding``). ``target`` is the real stream
+    the bar is drawn on: every :func:`tqdm.write` is aimed there because tqdm
+    only clears a bar when the write targets the bar's own stream, so both the
+    stdout and stderr proxies must share one target or the bar is never cleared.
     """
 
-    def __init__(self, real):
-        self._real = real
+    def __init__(self, own, target):
+        self._own = own
+        self._target = target
         self._buf = ""
 
     def write(self, text):
         self._buf += text
         while "\n" in self._buf:
             line, self._buf = self._buf.split("\n", 1)
-            tqdm.write(line, file=self._real)
+            tqdm.write(line, file=self._target)
 
     def flush(self):
-        getattr(self._real, "flush", lambda: None)()
+        getattr(self._own, "flush", lambda: None)()
 
     def _drain(self):
         # emit any trailing text that was not newline-terminated
         if self._buf:
-            tqdm.write(self._buf, file=self._real)
+            tqdm.write(self._buf, file=self._target)
             self._buf = ""
 
     def __getattr__(self, name):
         # delegate everything else (isatty, encoding, ...) to the real stream
-        return getattr(self._real, name)
+        return getattr(self._own, name)
 
 
 @contextlib.contextmanager
 def _redirect_through_tqdm():
     """Temporarily route ``stdout``/``stderr`` through :func:`tqdm.write`.
 
-    Yields the original stdout so the progress bar can be pointed at it; the bar
-    itself must not be routed back through the proxy.
+    The bar is drawn on the original stderr (tqdm's default, and where library
+    warnings already go) and both proxies target that same stream, so tqdm
+    clears the bar before every routed message. Yields the bar's stream so the
+    caller can point the progress bar at it.
     """
     real_out, real_err = sys.stdout, sys.stderr
-    proxy_out, proxy_err = _TqdmProxy(real_out), _TqdmProxy(real_err)
-    sys.stdout, sys.stderr = proxy_out, proxy_err
+    bar_stream = real_err
+    sys.stdout = _TqdmProxy(real_out, bar_stream)
+    sys.stderr = _TqdmProxy(real_err, bar_stream)
     try:
-        yield real_out
+        yield bar_stream
     finally:
-        proxy_out._drain()
-        proxy_err._drain()
+        sys.stdout._drain()
+        sys.stderr._drain()
         sys.stdout, sys.stderr = real_out, real_err
 
 
 def progress(iterable, **kwargs):
     """Wrap ``iterable`` in a tqdm progress bar that keeps its own line.
 
-    Drop-in replacement for ``tqdm(...)``: any message printed from within the
-    loop body (via ``print`` or :func:`say`, including from nested calls) is
-    routed through :func:`tqdm.write`, so the bar stays intact on its own line
-    and each message appears on the line above it.
+    Drop-in replacement for ``tqdm(...)``: any message emitted from within the
+    loop body (via ``print``, :func:`say` or the ``warnings`` module, including
+    from nested calls) is routed through :func:`tqdm.write`, so the bar stays
+    intact on its own line and each message appears on the line above it.
     """
-    with _redirect_through_tqdm() as real_out:
-        for item in tqdm(iterable, file=real_out, **kwargs):
+    with _redirect_through_tqdm() as bar_stream:
+        for item in tqdm(iterable, file=bar_stream, **kwargs):
             yield item
