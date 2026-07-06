@@ -14,6 +14,10 @@ stage leaves behind:
   convergence data have been processed and k-points/ENCUT selected.
 * ``1_structure_optimisation/POSCAR.Opt`` -- written by ``run_opt.py`` when the
   optimisation converges; ``Opt-NNN`` folders are the per-restart run dirs.
+
+Gas-phase reference molecules are reported separately: they skip convergence
+entirely (they only provide a baseline energy for lattice-energy calculations)
+and just run an optimisation, living in ``Gas_mols/1_<mol>_optimisation``.
 """
 
 import math
@@ -25,6 +29,7 @@ from gogophono.io_menu.file_validation import validate_conv_dir, validate_opt_di
 
 CONV_DIR_NAME = "0_convergence_test"
 OPT_DIR_NAME = "1_structure_optimisation"
+GAS_DIR_NAME = "Gas_mols"
 CONV_CSV_NAME = "convergence_test.csv"
 
 # Parameter sweep constants mirrored from templates/python_jobs/run_conv.py so we
@@ -107,9 +112,11 @@ def processing_status(conv_dir):
         return "DONE"
 
 
-def optimisation_status(struct_dir):
-    """Return text describing the structure optimisation."""
-    opt_dir = Path(struct_dir) / OPT_DIR_NAME
+def opt_dir_status(opt_dir):
+    """Return text describing the optimisation in ``opt_dir`` (the folder that
+    holds ``POSCAR.Opt``/``Opt-NNN`` directly). Shared by crystal-structure and
+    gas-phase optimisations."""
+    opt_dir = Path(opt_dir)
     if not opt_dir.is_dir():
         return "not started"
     if validate_opt_dir(opt_dir):  # POSCAR.Opt present and non-empty
@@ -118,6 +125,25 @@ def optimisation_status(struct_dir):
     if cycles:
         return f"running (restart cycle {len(cycles)})"
     return "queued / no output yet"
+
+
+def optimisation_status(struct_dir):
+    """Return text describing a crystal structure's optimisation."""
+    return opt_dir_status(Path(struct_dir) / OPT_DIR_NAME)
+
+
+def find_gas_optimisations(parent_dir):
+    """Return gas-phase optimisation folders (``Gas_mols/1_<mol>_optimisation``)
+    under ``parent_dir``, sorted by name. These have no convergence stage."""
+    parent = Path(parent_dir)
+    gas_opts = []
+    for gas_root in parent.rglob(GAS_DIR_NAME):
+        if not gas_root.is_dir():
+            continue
+        gas_opts.extend(
+            opt_dir for opt_dir in gas_root.glob("1_*_optimisation") if opt_dir.is_dir()
+        )
+    return sorted(gas_opts, key=lambda d: d.name)
 
 
 def structure_status(struct_dir):
@@ -138,37 +164,59 @@ def structure_status(struct_dir):
 
 
 def report_progress(parent_dir):
-    """Print a per-structure progress report for everything under ``parent_dir``."""
+    """Print a progress report for everything under ``parent_dir``.
+
+    Crystal structures are reported through the full convergence -> processing
+    -> optimisation pipeline; gas-phase reference molecules are reported
+    separately with only their optimisation status.
+    """
     parent = Path(parent_dir)
     structures = find_structures(parent)
-    if not structures:
+    gas_opts = find_gas_optimisations(parent)
+
+    if not structures and not gas_opts:
         print(
-            f"No structures found under {parent} "
-            f"(looked for '{CONV_DIR_NAME}' folders)."
+            f"No calculations found under {parent} "
+            f"(looked for '{CONV_DIR_NAME}' and '{GAS_DIR_NAME}' folders)."
         )
         return
 
     print(f"\n=== Calculation progress: {parent} ===")
-    print(f"Found {len(structures)} structure(s).\n")
 
-    n_conv = n_proc = n_opt = 0
-    for i, struct in enumerate(structures, 1):
-        try:
-            status = structure_status(struct)
-        except Exception as exc:
-            print(f"[{i}] {Path(struct).name}: ERROR reading status: {exc}\n")
-            continue
-        n_conv += status["conv_done"]
-        n_proc += status["processed"]
-        n_opt += status["optimised"]
-        print(f"[{i}] {status['name']}")
-        print(f"    Convergence : {status['conv_text']}")
-        print(f"    Processing  : {status['proc_text']}")
-        print(f"    Optimisation: {status['opt_text']}")
-        print()
+    if structures:
+        print(f"\nCrystal structures ({len(structures)}):\n")
+        n_conv = n_proc = n_opt = 0
+        for i, struct in enumerate(structures, 1):
+            try:
+                status = structure_status(struct)
+            except Exception as exc:
+                print(f"[{i}] {Path(struct).name}: ERROR reading status: {exc}\n")
+                continue
+            n_conv += status["conv_done"]
+            n_proc += status["processed"]
+            n_opt += status["optimised"]
+            print(f"[{i}] {status['name']}")
+            print(f"    Convergence : {status['conv_text']}")
+            print(f"    Processing  : {status['proc_text']}")
+            print(f"    Optimisation: {status['opt_text']}")
+            print()
+        total = len(structures)
+        print(
+            f"Crystal summary: {n_conv}/{total} convergence complete, "
+            f"{n_proc}/{total} processed, {n_opt}/{total} optimised."
+        )
 
-    total = len(structures)
-    print(
-        f"Summary: {n_conv}/{total} convergence complete, "
-        f"{n_proc}/{total} processed, {n_opt}/{total} optimised."
-    )
+    if gas_opts:
+        print(f"\nGas-phase molecules ({len(gas_opts)}, optimisation only):\n")
+        n_gas = 0
+        for i, opt_dir in enumerate(gas_opts, 1):
+            state = opt_dir_status(opt_dir)
+            n_gas += state == "COMPLETE"
+            # folder is "1_<mol>_optimisation"; show the <mol> part
+            name = opt_dir.name
+            if name.startswith("1_") and name.endswith("_optimisation"):
+                name = name[len("1_") : -len("_optimisation")]
+            print(f"[G{i}] {name}")
+            print(f"    Optimisation: {state}")
+            print()
+        print(f"Gas summary: {n_gas}/{len(gas_opts)} optimised.")

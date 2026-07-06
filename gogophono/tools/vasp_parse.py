@@ -453,6 +453,31 @@ def read_outcar(file_path=r"OUTCAR"):
         return None
 
 
+def read_outcar_energy(file_path=r"OUTCAR"):
+    """Return the final total energy, energy(sigma->0) in eV, from an OUTCAR.
+
+    Reads the value from the last ionic step. Returns None if the run did not
+    finish cleanly (no "Voluntary context switches" line) or no energy was
+    found, so callers never use an energy from an incomplete run.
+    """
+    energy_regex = re.compile(
+        r"energy\(sigma->0\)\s*=\s*(?P<e>[+-]?\d+\.\d+)"
+    )
+    energy = None
+    completed = False
+
+    with open(file_path, "r") as input_reader:
+        for line in input_reader:
+            match = energy_regex.search(line)
+            if match:
+                energy = float(match.group("e"))
+            elif "Voluntary context switches" in line:
+                completed = True
+                break
+
+    return energy if completed else None
+
+
 def read_oszicar(file_path=r"OSZICAR"):
     # Read an OSZICAR file and return the total energy and number of electronic steps in each ionic step.
     e0_regex = re.compile(r"E0\s*=\s*(?P<e_0>[+-]?(\d+)?(\.\d*)?(E[+-]?\d+)?)")

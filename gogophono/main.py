@@ -31,6 +31,7 @@ from gogophono import output
 from gogophono import mode
 from gogophono import defaults
 from gogophono import status_report
+from gogophono import lattice_energy
 
 # Terminal verbosity: the default lives in gogophono.defaults; applying it here
 # propagates to every module that prints through gogophono.output.say().
@@ -518,6 +519,7 @@ def tools_menu():
         print("4. Check POSCAR for errors.")
         print("5. Check INCAR for errors.")
         print("6. Convert between common file types.")
+        print("7. Compute lattice energies.")
         print("0. Return to main menu")
         choice = input("\nChoose a tools menu option: ")
 
@@ -556,6 +558,14 @@ def tools_menu():
             case "6":
                 print("Convert between common file types: ")
                 conversion()
+            case "7":
+                print("Compute lattice energies")
+                parent_dir = get_valid_dir("Parent dir containing calculations")
+                if parent_dir is None:
+                    pause()
+                    continue
+                lattice_energy.report_lattice_energies(parent_dir)
+                pause()
             case "0":
                 break
             case _:
