@@ -4,6 +4,7 @@ from gogophono.tools.file_search import find_files
 from gogophono.convergence import conv_process
 from gogophono.optimisation import opt_process
 from gogophono.io_menu.file_validation import validate_conv_dir, validate_opt_dir
+from gogophono.output import say
 import os
 from tqdm import tqdm
 import shutil
@@ -16,7 +17,7 @@ __all__ = ["find_files"]
 
 def cif_convert_batch(CIF_dir):
     # search for cifs
-    print("scanning all CIFs")
+    say("scanning all CIFs")
     file_list = find_files(CIF_dir, "cif")
     if not file_list:
         return
@@ -27,7 +28,7 @@ def cif_convert_batch(CIF_dir):
         # folder named after the cif, so re-scanning would nest them further
         if src.parent.name == src.stem:
             continue
-        print(f"Running path {src}")
+        say(f"Running path {src}")
         try:
             # structure folder sits next to the source cif so cifs with the
             # same name in different subfolders don't collide
@@ -51,53 +52,39 @@ def cif_convert_batch(CIF_dir):
         except Exception as exc:
             failed += 1
             print(f"ERROR processing {src}: {exc}")
-    print(f"CIF conversion complete: {success} succeeded, {failed} failed.")
+    say(f"CIF conversion complete: {success} succeeded, {failed} failed.")
 
 
-def POSCAR_convert_batch(
-    POSCAR_dir,
-    struct_mode,
-    silent,
-    user_cores,
-    user_time,
-    user_nodes,
-):
+def POSCAR_convert_batch(POSCAR_dir, resources):
     # search for POSCARS
-    print("Scanning for POSCARs")
+    say("Scanning for POSCARs")
     file_list = find_files(POSCAR_dir, "poscar")
     if not file_list:
         return
-    print("Setting up convergence folders")
+    say("Setting up convergence folders")
     success, failed = 0, 0
     for poscar_path in tqdm(file_list):
-        print(f"Running path {poscar_path}")
+        say(f"Running path {poscar_path}")
         try:
-            conv_process.conv_setup(
-                poscar_path,
-                struct_mode,
-                silent,
-                user_cores,
-                user_time,
-                user_nodes,
-            )
+            conv_process.conv_setup(poscar_path, resources)
             success += 1
         except Exception as exc:
             failed += 1
             print(f"ERROR processing {poscar_path}: {exc}")
-    print(f"Convergence setup complete: {success} succeeded, {failed} failed.")
+    say(f"Convergence setup complete: {success} succeeded, {failed} failed.")
 
 
 def batch_convergence_param_calc(
-    parent_dir, safe_mode, threshold_cut, threshold_k, struct_mode
+    parent_dir, safe_mode, threshold_cut, threshold_k
 ):
-    print("Convergence calculation batch")
+    say("Convergence calculation batch")
     conv_file_list = find_files(parent_dir, "converge")
     if not conv_file_list:
         return
-    print("Processing converged simulations")
+    say("Processing converged simulations")
     success, failed = 0, 0
     for conv_file_path in tqdm(conv_file_list):
-        print(f"Running path {conv_file_path}")
+        say(f"Running path {conv_file_path}")
         try:
             poscar_file_path = conv_file_path.with_name("POSCAR")
             conv_process.process_conv(
@@ -106,34 +93,24 @@ def batch_convergence_param_calc(
                 threshold_k,
                 threshold_cut,
                 safe_mode,
-                struct_mode,
             )
             success += 1
         except Exception as exc:
             failed += 1
             print(f"ERROR processing {conv_file_path}: {exc}")
-    print(f"Convergence processing complete: {success} succeeded, {failed} failed.")
+    say(f"Convergence processing complete: {success} succeeded, {failed} failed.")
 
 
-def batch_optimise_calc(
-    parent_dir,
-    override,
-    conv_values,
-    struct_mode,
-    silent,
-    user_cores,
-    user_time,
-    user_nodes,
-):
-    print("Running batch optimisation calculation")
+def batch_optimise_calc(parent_dir, override, conv_values, resources):
+    say("Running batch optimisation calculation")
     conv_file_list = find_files(parent_dir, "converge_full")
     if not conv_file_list:
         return
-    print("Setting up optimisation simulations")
+    say("Setting up optimisation simulations")
     success, failed, skipped = 0, 0, 0
     for conv_file_path in tqdm(conv_file_list):
         conv_file_path = Path(conv_file_path)
-        print(f"Running path {conv_file_path}")
+        say(f"Running path {conv_file_path}")
         # parent folder
         conv_parent = conv_file_path.parent
 
@@ -153,34 +130,21 @@ def batch_optimise_calc(
                 file_conv_values,
                 override,
                 True,
-                struct_mode,
-                silent,
-                user_cores,
-                user_time,
-                user_nodes,
+                resources,
             )
             success += 1
         except Exception as exc:
             failed += 1
             print(f"ERROR processing {conv_file_path}: {exc}")
-    print(
+    say(
         f"Optimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
 
 
-def batch_reopt_calc(
-    parent_dir,
-    incar_tag_change,
-    incar_value_change,
-    struct_mode,
-    silent,
-    user_cores,
-    user_time,
-    user_nodes,
-):
-    print("Running batch reoptimisation calculation")
-    print("Finding all completed optimisation simulations")
+def batch_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resources):
+    say("Running batch reoptimisation calculation")
+    say("Finding all completed optimisation simulations")
     opt_file_list = find_files(parent_dir, "opt")
     if not opt_file_list:
         return
@@ -188,9 +152,9 @@ def batch_reopt_calc(
 
     success, failed, skipped = 0, 0, 0
     for opt_parent in tqdm(opt_parents):
-        print(f"Running path {opt_parent}")
+        say(f"Running path {opt_parent}")
         opt_path = opt_parent / "1_structure_optimisation"
-        if not validate_opt_dir(opt_path, silent):
+        if not validate_opt_dir(opt_path):
             skipped += 1
             print(f"NO OPTIMISATION DATA FOR {opt_path}! SKIPPING FILE")
             continue
@@ -199,41 +163,28 @@ def batch_reopt_calc(
                 opt_path,
                 incar_tag_change,
                 incar_value_change,
-                struct_mode,
-                silent,
-                user_cores,
-                user_time,
-                user_nodes,
+                resources,
             )
             success += 1
         except Exception as exc:
             failed += 1
             print(f"ERROR processing {opt_path}: {exc}")
-    print(
+    say(
         f"Reoptimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
 
 
-def batch_gas_optimise_calc(
-    parent_dir,
-    override,
-    conv_values,
-    struct_mode,
-    silent,
-    user_cores,
-    user_time,
-    user_nodes,
-):
-    print("Running batch gas optimisation calculation")
+def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
+    say("Running batch gas optimisation calculation")
     gas_file_list = find_files(parent_dir, "gas")
     if not gas_file_list:
         return
-    print("Setting up gas optimisation simulations")
+    say("Setting up gas optimisation simulations")
     success, failed, skipped = 0, 0, 0
     for gas_file_path in tqdm(gas_file_list):
         gas_file_path = Path(gas_file_path)
-        print(f"Running path {gas_file_path}")
+        say(f"Running path {gas_file_path}")
         # "grandparent" folder for structure
         struct_parent = gas_file_path.parent.parent
         conv_parent = struct_parent / "0_convergence_test"
@@ -257,17 +208,13 @@ def batch_gas_optimise_calc(
                 gas_file_path,
                 conv_parent,
                 file_conv_values,
-                struct_mode,
-                silent,
-                user_cores,
-                user_time,
-                user_nodes,
+                resources,
             )
             success += 1
         except Exception as exc:
             failed += 1
             print(f"ERROR processing {gas_file_path}: {exc}")
-    print(
+    say(
         f"Gas optimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )

@@ -5,6 +5,7 @@ import string
 from pathlib import Path
 from prompt_toolkit import prompt
 from prompt_toolkit.completion import PathCompleter
+from gogophono.output import say
 
 
 # completer to find file path
@@ -19,40 +20,33 @@ def get_file_path(prompt_str):
 def validate_conv_dir(path, silent=True):
     # does dir exist
     if not os.path.exists(path):
-        if not silent:
-            print("Path does not exist.")
+        say("Path does not exist.", silent=silent)
         return False
     # is it a directory
     if not os.path.isdir(path):
-        if not silent:
-            print("Path is not a directory.")
+        say("Path is not a directory.", silent=silent)
         return False
     # paths for converged inputs
     incar_conv = Path(path / "INCAR_CONV")
     kpoints_conv = Path(path / "KPOINTS_CONV")
     # is INCAR a file
     if not os.path.isfile(incar_conv):
-        if not silent:
-            print("Converged INCAR does not exist.")
+        say("Converged INCAR does not exist.", silent=silent)
         return False
     # does it contain data
     if os.path.getsize(incar_conv) == 0:
-        if not silent:
-            print("Converged INCAR is empty.")
+        say("Converged INCAR is empty.", silent=silent)
         return False
     # is KPOINTS a file
     if not os.path.isfile(kpoints_conv):
-        if not silent:
-            print("Converged KPOINTS does not exist.")
+        say("Converged KPOINTS does not exist.", silent=silent)
         return False
     # does it contain data
     if os.path.getsize(kpoints_conv) == 0:
-        if not silent:
-            print("Converged KPOINTS is empty.")
+        say("Converged KPOINTS is empty.", silent=silent)
         return False
     # return true if all tests passed
-    if not silent:
-        print(" Converged file is valid.")
+    say(" Converged file is valid.", silent=silent)
     return True
 
 
@@ -60,52 +54,42 @@ def validate_conv_dir(path, silent=True):
 def validate_opt_dir(path, silent=True):
     # does dir exist
     if not os.path.exists(path):
-        if not silent:
-            print("Path does not exist.")
+        say("Path does not exist.", silent=silent)
         return False
     # is it a directory
     if not os.path.isdir(path):
-        if not silent:
-            print("Path is not a directory.")
+        say("Path is not a directory.", silent=silent)
         return False
     # paths for converged inputs
     opt_poscar = Path(path / "POSCAR.Opt")
     # is INCAR a file
     if not os.path.isfile(opt_poscar):
-        if not silent:
-            print("Optimised POSCAR does not exist.")
+        say("Optimised POSCAR does not exist.", silent=silent)
         return False
     # does it contain data
     if os.path.getsize(opt_poscar) == 0:
-        if not silent:
-            print("Optimised POSCAR is empty.")
+        say("Optimised POSCAR is empty.", silent=silent)
         return False
     # return true if all tests passed
-    if not silent:
-        print(" Optimised file is valid.")
+    say(" Optimised file is valid.", silent=silent)
     return True
 
 
 # function to check if file exists
 def validate_file(path, silent=True):
     if not os.path.exists(path):
-        if not silent:
-            print("Path does not exist.")
+        say("Path does not exist.", silent=silent)
         return False
     if not os.path.isfile(path):
-        if not silent:
-            print("Path is not a file.")
+        say("Path is not a file.", silent=silent)
         return False
     if not os.access(path, os.R_OK):
-        if not silent:
-            print("No read permission.")
+        say("No read permission.", silent=silent)
         return False
     if os.path.getsize(path) == 0:
-        if not silent:
-            print("File is empty.")
+        say("File is empty.", silent=silent)
         return False
-    if not silent:
-        print(" File is valid.")
+    say(" File is valid.", silent=silent)
     return True
 
 
@@ -161,14 +145,12 @@ def extract_label(dir_path):
 def find_opt_final(parent_folder, silent=True):
     opt_dirs_list = find_opt_dirs(parent_folder)
 
-    if not silent:
-        print(opt_dirs_list)
+    say(opt_dirs_list, silent=silent)
 
     # find labels from folder names
     labels = [extract_label(opt_dir) for opt_dir in opt_dirs_list]
 
-    if not silent:
-        print(labels)
+    say(labels, silent=silent)
     # parse label to find max one
     max_label_folder = max_label(labels)
     max_path = Path(parent_folder / f"{max_label_folder}_structure_optimisation")

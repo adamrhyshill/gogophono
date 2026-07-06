@@ -6,14 +6,16 @@ from gogophono.io_menu.file_validation import validate_file
 import gogophono.tools.vasp_parse as vp
 import gogophono.io_menu.hpc_scripts as hpc
 from gogophono.config import get_template_dir
+from gogophono.output import say
+from gogophono.mode import get_struct_mode
 import pandas as pd
 import subprocess as sp
 from importlib_resources import files
 
 
-def conv_setup(
-    poscar_path, struct_mode, silent, user_cores=12, user_time="1-0", user_nodes=1
-):
+def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
+    # operation mode ('mol'/'mat') comes from the central control point
+    struct_mode = get_struct_mode()
     # template directory for scripts to copy
     template_dir = get_template_dir()
     job_template_dir = files("gogophono") / "templates" / "job_scripts"
@@ -45,7 +47,7 @@ def conv_setup(
     if vp.check_poscar(new_poscar_path):
         # ensure a POTCAR exists (create one only if not already present)
         potcar_ready = True
-        if not validate_file(new_poscar_path.with_name("POTCAR"), silent):
+        if not validate_file(new_poscar_path.with_name("POTCAR")):
             potcar_ready = vp.create_potcar(new_poscar_path)
 
         if potcar_ready:
@@ -53,7 +55,11 @@ def conv_setup(
             sub_job_path = Path(conv_folder_path / "convergence_python_VASP.sub")
             # create jobscript contents
             script_contents = hpc.write_job_script(
-                "run_conv.py", "VASP_conv", user_cores, user_time, user_nodes
+                "run_conv.py",
+                "VASP_conv",
+                resources.cores,
+                resources.time,
+                resources.nodes,
             )
             # write jobscript
             with open(sub_job_path, "w") as jobscript:
@@ -110,7 +116,7 @@ def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
             ):
 
                 first_valid_row = conv_df.loc[[i]]
-                print(first_valid_row)
+                say(first_valid_row)
                 chosen_k_points = (
                     first_valid_row[["nk_1", "nk_2", "nk_3"]].iloc[0].tolist()
                 )
@@ -128,7 +134,7 @@ def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
                 and conv_df.loc[i, "relative E_0 [meV / atom]"] < threshold_cut
             ):
                 first_valid_row = conv_df.loc[[i]]
-                print(first_valid_row)
+                say(first_valid_row)
                 chosen_k_points = (
                     first_valid_row[["nk_1", "nk_2", "nk_3"]].iloc[0].tolist()
                 )
@@ -140,7 +146,7 @@ def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
 
 
 def process_conv(
-    poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mode, struct_mode
+    poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mode
 ):
     # read POSCAR coordinates
     poscar_coords = vp.read_poscar_coords(poscar_path)
@@ -224,11 +230,11 @@ def process_conv(
         combined_df.to_csv(csv_file_path, index=False)
 
         # Use filtered dataframes to find values for convergence
-        print("\nDetermining planewave cutoff from convergence test \n")
+        say("\nDetermining planewave cutoff from convergence test \n")
         encut_select = find_conv_values(
             filtered_encut_df, threshold_cut, threshold_k, safe_mode
         )[0]
-        print("\nDetermining k-points from convergence test \n")
+        say("\nDetermining k-points from convergence test \n")
         k_point_select = find_conv_values(
             filtered_kpoints_df, threshold_cut, threshold_k, safe_mode
         )[1]
@@ -240,10 +246,10 @@ def process_conv(
             )
             return
 
-        print("\n Planewave cutoff selected = ", encut_select, " eV")
-        print("\n k-points selected = ", k_point_select, "\n")
+        say("\n Planewave cutoff selected = ", encut_select, " eV")
+        say("\n k-points selected = ", k_point_select, "\n")
         # function to make INCAR...
-        vp.write_incar(conv_path, encut_select, "INCAR_CONV", "conv", struct_mode)
+        vp.write_incar(conv_path, encut_select, "INCAR_CONV", "conv")
         # function to write new KPOINTS file:
         vp.write_k_points(conv_path, k_point_select, "KPOINTS_CONV")
 

@@ -11,7 +11,7 @@ import subprocess as sp
 from importlib_resources import files
 
 
-def phonopy_setup(disp_values, opt_folder_path, exists, silent=True):
+def phonopy_setup(disp_values, opt_folder_path, exists):
     phon_kpoints = []
     # template directory for scripts to copy
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
@@ -55,7 +55,7 @@ def phonopy_setup(disp_values, opt_folder_path, exists, silent=True):
     else:
         print("Choose own POSCAR - risky if not optimised")
         poscar_path = get_file_path("POSCAR for optimisation calc")
-        if validate_file(poscar_path, silent):
+        if validate_file(poscar_path):
             shutil.copy(poscar_path, opt_folder_path / "POSCAR")
             new_poscar_path = Path(opt_folder_path / "POSCAR")
             if not vp.create_potcar(new_poscar_path):

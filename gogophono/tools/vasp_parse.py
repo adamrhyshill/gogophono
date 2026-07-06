@@ -8,6 +8,7 @@ from pathlib import Path
 from gogophono.io_menu.file_validation import validate_file
 from gogophono.config import get_config
 from gogophono.config import get_template_dir
+from gogophono.mode import get_struct_mode
 
 from importlib_resources import files
 
@@ -787,7 +788,9 @@ def write_k_points(path, k_points, name):
     k_file.write("0  0  0 \n")
 
 
-def write_incar(path, cutoff, name, stage, mode, cores=12):
+def write_incar(path, cutoff, name, stage, cores=12):
+    # operation mode ('mol'/'mat') comes from the central control point
+    mode = get_struct_mode()
     # template directory for scripts to copy
     template_dir = get_template_dir()
     # copy initial INCAR - WILL NEED TO UPDATE THIS FOR GENERALITY

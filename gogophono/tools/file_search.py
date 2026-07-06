@@ -1,5 +1,7 @@
 import pathlib
 
+from gogophono.output import say
+
 
 def find_files(dir_read, string_search):
     dir_path = pathlib.Path(dir_read)
@@ -10,10 +12,10 @@ def find_files(dir_read, string_search):
     if string_search == "cif":
         file_list = list(dir_path.rglob("*.cif"))
         if not file_list:
-            print("NO CIFS FOUND")
+            say("NO CIFS FOUND")
         return file_list
     elif string_search == "poscar":
-        print("SEARCHING FOR POSCARS")
+        say("SEARCHING FOR POSCARS")
         # match solid VASP POSCAR files (POSCAR, POSCAR_1, ...) but exclude the
         # gas ".poscar" files, which are kept separate on purpose. A single glob
         # also avoids duplicate hits on case-insensitive filesystems (Windows).
@@ -21,30 +23,30 @@ def find_files(dir_read, string_search):
             p for p in dir_path.rglob("*POSCAR*") if p.suffix.lower() != ".poscar"
         ]
         if not file_list:
-            print("NO POSCARS FOUND")
+            say("NO POSCARS FOUND")
         return file_list
     elif string_search == "converge":
-        print("SEARCHING FOR CONVERGENCE TESTS")
+        say("SEARCHING FOR CONVERGENCE TESTS")
         file_list = list(dir_path.rglob("convergence_test.csv"))
         if not file_list:
-            print("NO CONVERGENCE TESTS FOUND")
+            say("NO CONVERGENCE TESTS FOUND")
         return file_list
     elif string_search == "converge_full":
-        print("SEARCHING FOR CONVERGENCE TESTS")
+        say("SEARCHING FOR CONVERGENCE TESTS")
         file_list = list(dir_path.rglob("full_conv.csv"))
         if not file_list:
-            print("NO COMPLETED CONVERGENCE TESTS FOUND")
+            say("NO COMPLETED CONVERGENCE TESTS FOUND")
         return file_list
     elif string_search == "opt":
         file_list = list(dir_path.rglob("POSCAR.Opt"))
         if not file_list:
-            print("NO COMPLETE OPTIMISATIONS FOUND")
+            say("NO COMPLETE OPTIMISATIONS FOUND")
         return file_list
     elif string_search == "gas":
         file_list = list(dir_path.rglob("*.poscar"))
         if not file_list:
-            print("NO GAS POSCARS FOUND")
+            say("NO GAS POSCARS FOUND")
         return file_list
     else:
-        print(f"UNKNOWN SEARCH TYPE: {string_search}")
+        say(f"UNKNOWN SEARCH TYPE: {string_search}")
         return []

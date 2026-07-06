@@ -1,9 +1,19 @@
 from pathlib import Path
+from typing import NamedTuple
 import os
 import sys
 import subprocess as sp
 from gogophono.config import get_config, get_system_name
+from gogophono.output import say
 import re
+
+
+class JobResources(NamedTuple):
+    """HPC job resources gathered once and threaded through setup functions."""
+
+    cores: int
+    time: str
+    nodes: int
 
 
 def detect_python_environment():
@@ -72,7 +82,7 @@ def prompt_job_resources():
             break
         print("Nodes must be a positive integer")
 
-    return cores, walltime, nodes
+    return JobResources(cores, walltime, nodes)
 
 
 def write_job_script(job_type, job_name, cores, walltime, nodes):
@@ -89,7 +99,7 @@ def write_job_script(job_type, job_name, cores, walltime, nodes):
 
             # Detect active Python environment
             env_info = detect_python_environment()
-            print(env_info)
+            say(env_info)
             python_exe = env_info["python_exe"]
             if env_info["env_type"] == "virtualenv":
                 activate_cmd = f"source {env_info['env_path']}/bin/activate"
@@ -125,7 +135,7 @@ export OPENBLAS_NUM_THREADS=1
 conda deactivate
 """
         else:
-            print("Making job script for SLURM systems")
+            say("Making job script for SLURM systems")
 
             # Extract values from YAML
             account_name = config["job"]["account"]
@@ -136,7 +146,7 @@ conda deactivate
 
             # Detect active Python environment
             env_info = detect_python_environment()
-            print(env_info)
+            say(env_info)
             python_exe = env_info["python_exe"]
             if env_info["env_type"] == "virtualenv":
                 activate_cmd = f"source {env_info['env_path']}/bin/activate"
@@ -167,7 +177,7 @@ source deactivate
 """
         return script
     elif config["type"] == "SGE":
-        print("Making job script for SGE")
+        say("Making job script for SGE")
         ### NEED TO POPULATE THIS FOR SGE ###
 
 
@@ -183,8 +193,8 @@ def submit_job(job_path):
         result = sp.run(
             ["sbatch", job_name], check=True, capture_output=True, text=True
         )
-        print(f"Job {job_path} submitted successfully:")
-        print(result.stdout)
+        say(f"Job {job_path} submitted successfully:")
+        say(result.stdout)
     except sp.CalledProcessError as e:
         print("Error submitting job:")
         print(e.stderr)

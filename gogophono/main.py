@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from art import *
+from art import tprint
 
 ## internal functions
 from gogophono.tools.vasp_parse import check_incar, check_poscar
@@ -27,9 +27,20 @@ from gogophono.phonopy_calcs.phonopy_process import phonopy_setup
 import gogophono.workflow.workflow as workflow
 from gogophono.io_menu.hpc_scripts import prompt_job_resources
 from gogophono.config import load_workflow_config
+from gogophono import output
+from gogophono import mode
+from gogophono import defaults
 
-silent = True
-struct_mode = "mol"
+# Terminal verbosity: the default lives in gogophono.defaults; applying it here
+# propagates to every module that prints through gogophono.output.say().
+silent = defaults.SILENT
+output.set_silent(silent)
+
+# Operation mode ('mol' molecular crystal vs 'mat' material): the default lives
+# in gogophono.defaults; applying it here (and on swap) propagates to every
+# module that reads gogophono.mode.get_struct_mode().
+struct_mode = defaults.STRUCT_MODE
+mode.set_struct_mode(struct_mode)
 
 # ensure yaml file is present - copy if not
 load_workflow_config()
@@ -37,14 +48,45 @@ load_workflow_config()
 
 # clear the screen to tidy menu
 def clear_screen():
-    # Windows
-    if os.name == "nt":
-        os.system("cls")
-        tprint("GoGoPhono", font="small")
-    # macOS and Linux
-    else:
-        os.system("clear")
-        tprint("GoGoPhono", font="small")
+    # "cls" on Windows, "clear" on macOS/Linux
+    os.system("cls" if os.name == "nt" else "clear")
+    tprint("GoGoPhono", font="small")
+
+
+# pause so the user can read output before the screen is cleared
+def pause():
+    input("Press Enter to continue...")
+
+
+# prompt for optional INCAR tag/value replacements (shared by re-optimisation
+# flows). Returns (tags, values) as parallel lists, or (None, None) if declined.
+def prompt_incar_changes():
+    if not get_confirm("Change INCAR parameter? (y/n): "):
+        return None, None
+    tags = [
+        tag.strip()
+        for tag in input(
+            "Type replacement parameter keys from INCAR (e.g. ISIF or IVDW) separated by commas: "
+        )
+        .upper()
+        .split(",")
+    ]
+    values = [
+        value.strip()
+        for value in input(
+            "Type new values for INCAR parameters (e.g. number or .TRUE.) separated by commas: "
+        ).split(",")
+    ]
+    return tags, values
+
+
+# prompt for a directory path and validate it exists; returns the Path or None
+def get_valid_dir(prompt_str):
+    path = get_file_path(prompt_str)
+    if os.path.isdir(path):
+        return path
+    print(f"Directory does not exist: {path}")
+    return None
 
 
 # checking that a float has been entered
@@ -79,10 +121,10 @@ def get_confirm(prompt):
 
 ####### convergence menu function ######
 def convergence_menu():
-    safe_mode = True
-    # defaults for now
-    threshold_k = 1.0
-    threshold_cut = 1.0
+    # start from the central defaults; the menu can override them per run
+    safe_mode = defaults.SAFE_MODE
+    threshold_k = defaults.THRESHOLD_K
+    threshold_cut = defaults.THRESHOLD_CUT
 
     while True:
         clear_screen()
@@ -102,7 +144,7 @@ def convergence_menu():
             case "1":
                 print("Set up convergence calculation: ")
                 struct_path = get_file_path("POSCAR or CIF for convergence calc")
-                if not validate_file(struct_path, silent):
+                if not validate_file(struct_path, silent=False):
                     print("Input structure does not exist.")
                 else:
                     # a CIF is converted to a POSCAR first; a POSCAR is used as-is
@@ -112,38 +154,30 @@ def convergence_menu():
                     else:
                         poscar_path = struct_path
 
-                    if poscar_path and validate_file(poscar_path, silent):
-                        user_cores, user_time, user_nodes = prompt_job_resources()
-                        conv_setup(
-                            poscar_path,
-                            struct_mode,
-                            silent,
-                            user_cores,
-                            user_time,
-                            user_nodes,
-                        )
+                    if poscar_path and validate_file(poscar_path, silent=False):
+                        resources = prompt_job_resources()
+                        conv_setup(poscar_path, resources)
                     else:
                         print("Could not obtain a valid POSCAR from the CIF.")
-                input("Press Enter to continue...")
+                pause()
 
             case "2":
                 poscar_path = get_file_path("POSCAR for convergence calc")
-                if validate_file(poscar_path, silent):
+                if validate_file(poscar_path, silent=False):
                     conv_csv_path = get_file_path("csv containing convergence data")
-                    if validate_file(conv_csv_path, silent):
+                    if validate_file(conv_csv_path, silent=False):
                         process_conv(
                             poscar_path,
                             conv_csv_path,
                             threshold_k,
                             threshold_cut,
                             safe_mode,
-                            struct_mode,
                         )
                     else:
                         print("csv path does not exist.")
                 else:
                     print("POSCAR does not exist.")
-                input("Press Enter to continue...")
+                pause()
 
             case "3":
                 if safe_mode:
@@ -166,10 +200,10 @@ def convergence_menu():
                 break
             case _:
                 print("\nERROR: Invalid choice in convergence menu.")
-                input("Press Enter to continue...")
+                pause()
 
 
-####### convergence menu function ######
+####### optimisation menu function ######
 def optimisation_menu():
     # default path is where program is started for now
     convergence_path = Path("./0_convergence_test")
@@ -218,14 +252,14 @@ def optimisation_menu():
             case "1":
                 print("1. Update path to converged calculation folder: ")
                 convergence_path = get_file_path("Converged calculation folder")
-                if validate_conv_dir(convergence_path, silent):
+                if validate_conv_dir(convergence_path, silent=False):
                     print("New converged calculation folder selected.")
                     override = False
                 else:
                     print(
                         "Error with converged calculation folder. Please check your results."
                     )
-                input("Press Enter to continue...")
+                pause()
             # setup optimisation
             case "2":
                 print("Set up optimisation calculation: ")
@@ -246,34 +280,31 @@ def optimisation_menu():
                         confirm = False
                 # if no override - use values from converged calcs
                 else:
-                    if validate_conv_dir(convergence_path, silent):
+                    if validate_conv_dir(convergence_path, silent=False):
                         print("Valid convergence folder found. Continuing.")
                         confirm = True
                 # will only go ahead if confirmation given
                 if confirm:
-                    user_cores, user_time, user_nodes = prompt_job_resources()
+                    resources = prompt_job_resources()
                     opt_setup(
                         convergence_path,
                         conv_values,
                         override,
                         conv_existing,
-                        struct_mode,
-                        silent,
-                        user_cores,
-                        user_time,
-                        user_nodes,
+                        resources,
                     )
                 else:
                     print("OPTIMISATION CANCELLED - NO INPUT DATA AVAILABLE")
-                input("Press Enter to continue...")
+                pause()
             case "3":
                 print("Path for optimised calculation: ")
                 # Export data from optimised calc
-                input("Press Enter to continue...")
+                pause()
             case "4":
-                conv_values[0] = get_int("Enter a new number for kx points: ")
-                conv_values[1] = get_int("Enter a new number for ky points: ")
-                conv_values[2] = get_int("Enter a new number for kz points: ")
+                kx = get_int("Enter a new number for kx points: ")
+                ky = get_int("Enter a new number for ky points: ")
+                kz = get_int("Enter a new number for kz points: ")
+                conv_values[0:3] = [kx, ky, kz]
                 override = True
                 ## function to edit kpoints file
             case "5":
@@ -283,51 +314,34 @@ def optimisation_menu():
                 override = True
             case "6":
                 print("Set up a reoptimisation with new parameters")
-                if get_confirm("Change INCAR parameter? (y/n): "):
-                    incar_tag_read = input(
-                        "Type replacement parameter keys from INCAR (e.g. ISIF or IVDW) separated by commas: "
-                    ).upper()
-                    incar_tag_change = incar_tag_read.split(",")
-                    print(incar_tag_change)
-                    incar_value_read = input(
-                        "Type new values for INCAR parameters (e.g. number or .TRUE.) separated by commas: "
-                    )
-                    incar_value_change = incar_value_read.split(",")
-                    print(incar_value_change)
-                else:
-                    incar_tag_change = None
-                    incar_value_change = None
+                incar_tag_change, incar_value_change = prompt_incar_changes()
                 opt_path = get_file_path("Optimised calculation folder")
                 if validate_opt_dir(opt_path, silent=False):
                     print("Optimised calculation folder selected.")
-                    user_cores, user_time, user_nodes = prompt_job_resources()
+                    resources = prompt_job_resources()
                     reopt_setup(
                         opt_path,
                         incar_tag_change,
                         incar_value_change,
-                        struct_mode,
-                        silent,
-                        user_cores,
-                        user_time,
-                        user_nodes,
+                        resources,
                     )
                 else:
                     print(
                         "Error with optimised calculation folder. Please check your results."
                     )
-                input("Press Enter to continue...")
+                pause()
             case "0":
                 break
             case _:
                 print("\nERROR: Invalid choice in optimisation menu.")
-                input("Press Enter to continue...")
+                pause()
 
 
 def phonopy_menu():
     disp_values = [0, 0, 0]
     # default path is where program is started for now
     parent_folder = Path("./")
-    last_opt_path = find_opt_final(parent_folder, False)
+    last_opt_path = find_opt_final(parent_folder)
     opt_exists = False
     ### function to find last optimised calc
     while True:
@@ -361,20 +375,21 @@ def phonopy_menu():
             case "1":
                 print("Update path to optimised calculation folder: ")
                 opt_path = get_file_path("Optimised calculation folder")
-                if validate_opt_dir(opt_path, silent):
+                if validate_opt_dir(opt_path, silent=False):
                     print("New optimisation calculation folder selected.")
                     opt_exists = True
                 else:
                     print(
                         "Error with optimised calculation folder. Please check your results."
                     )
-                input("Press Enter to continue...")
+                pause()
             case "2":
                 print("Create displaced supercells: ")
-                disp_values[0] = get_int("Enter value for supercell (a-axis): ")
-                disp_values[1] = get_int("Enter value for supercell (b-axis): ")
-                disp_values[2] = get_int("Enter value for supercell (c-axis): ")
-                phonopy_setup(disp_values, opt_path, opt_exists, silent)
+                na = get_int("Enter value for supercell (a-axis): ")
+                nb = get_int("Enter value for supercell (b-axis): ")
+                nc = get_int("Enter value for supercell (c-axis): ")
+                disp_values = [na, nb, nc]
+                phonopy_setup(disp_values, opt_path, opt_exists)
                 # phonopy produce displaced files
                 # parameters for displaced cells
                 # call job script
@@ -398,7 +413,7 @@ def phonopy_menu():
                 break
             case _:
                 print("\nERROR: Invalid choice in phonopy menu.")
-                input("Press Enter to continue...")
+                pause()
 
 
 def phono3py_menu():
@@ -442,7 +457,7 @@ def phono3py_menu():
                 break
             case _:
                 print("\nERROR: Invalid choice in phono3py menu.")
-                input("Press Enter to continue...")
+                pause()
 
 
 def amset_menu():
@@ -489,7 +504,7 @@ def amset_menu():
                 break
             case _:
                 print("\nERROR: Invalid choice in amset menu.")
-                input("Press Enter to continue...")
+                pause()
 
 
 def tools_menu():
@@ -522,21 +537,21 @@ def tools_menu():
                 # check for POSCAR file path with autocompleter
                 poscar_path = get_file_path("POSCAR for error checking")
                 # if file exists, try reading POSCAR
-                if validate_file(poscar_path, silent):
+                if validate_file(poscar_path, silent=False):
                     check_poscar(poscar_path)
                 else:
                     print("POSCAR does not exist.")
-                input("Press Enter to continue...")
+                pause()
             case "5":
                 print("Checking INCAR... ")
                 # check for INCAR file path with autocompleter
                 incar_path = get_file_path("INCAR for error checking")
                 # if file exists, try reading INCAR
-                if validate_file(incar_path, silent):
+                if validate_file(incar_path, silent=False):
                     check_incar(incar_path)
                 else:
                     print("INCAR does not exist.")
-                input("Press Enter to continue...")
+                pause()
             case "6":
                 print("Convert between common file types: ")
                 conversion()
@@ -544,14 +559,14 @@ def tools_menu():
                 break
             case _:
                 print("\nERROR: Invalid choice in tools menu.")
-                input("Press Enter to continue...")
+                pause()
 
 
 def workflow_menu():
-    safe_mode = True
-    # defaults for now
-    threshold_k = 1.0
-    threshold_cut = 1.0
+    # start from the central defaults; the menu can override them per run
+    safe_mode = defaults.SAFE_MODE
+    threshold_k = defaults.THRESHOLD_K
+    threshold_cut = defaults.THRESHOLD_CUT
     while True:
         clear_screen()
         # reset per-operation state so user overrides don't leak between runs
@@ -571,53 +586,36 @@ def workflow_menu():
         match choice:
             case "1":
                 print("Batch convergence submit for CIFs")
-                cif_dir = get_file_path("dir containing CIFs")
-                if not os.path.isdir(cif_dir):
-                    print(f"Directory does not exist: {cif_dir}")
-                    input("Press Enter to continue...")
+                cif_dir = get_valid_dir("dir containing CIFs")
+                if cif_dir is None:
+                    pause()
                     continue
                 workflow.cif_convert_batch(cif_dir)
                 # only set up jobs if the conversion actually produced POSCARs
                 if workflow.find_files(cif_dir, "poscar"):
-                    user_cores, user_time, user_nodes = prompt_job_resources()
-                    workflow.POSCAR_convert_batch(
-                        cif_dir,
-                        struct_mode,
-                        silent,
-                        user_cores,
-                        user_time,
-                        user_nodes,
-                    )
-                input("Press Enter to continue...")
+                    resources = prompt_job_resources()
+                    workflow.POSCAR_convert_batch(cif_dir, resources)
+                pause()
             case "2":
                 print("Batch convergence submit for POSCARs")
-                poscar_parent_dir = get_file_path("Parent dir containing POSCARs")
-                if not os.path.isdir(poscar_parent_dir):
-                    print(f"Directory does not exist: {poscar_parent_dir}")
-                    input("Press Enter to continue...")
+                poscar_parent_dir = get_valid_dir("Parent dir containing POSCARs")
+                if poscar_parent_dir is None:
+                    pause()
                     continue
                 # scan before prompting for job resources so we don't ask
                 # the user for cores/time/nodes when there is nothing to run
                 if not workflow.find_files(poscar_parent_dir, "poscar"):
-                    input("Press Enter to continue...")
+                    pause()
                     continue
-                user_cores, user_time, user_nodes = prompt_job_resources()
-                workflow.POSCAR_convert_batch(
-                    poscar_parent_dir,
-                    struct_mode,
-                    silent,
-                    user_cores,
-                    user_time,
-                    user_nodes,
-                )
-                input("Press Enter to continue...")
+                resources = prompt_job_resources()
+                workflow.POSCAR_convert_batch(poscar_parent_dir, resources)
+                pause()
             case "3":
                 # run batch convergence threshold check
                 print("Batch calculate convergence thresholds")
-                parent_dir = get_file_path("Parent dir containing converged calcs")
-                if not os.path.isdir(parent_dir):
-                    print(f"Directory does not exist: {parent_dir}")
-                    input("Press Enter to continue...")
+                parent_dir = get_valid_dir("Parent dir containing converged calcs")
+                if parent_dir is None:
+                    pause()
                     continue
                 # check if user wants to override safe mode
                 if get_confirm("Run in safe mode? (y/n): "):
@@ -635,125 +633,100 @@ def workflow_menu():
                         "Enter a new value for planewaves cutoff (meV/atom): "
                     )
                 workflow.batch_convergence_param_calc(
-                    parent_dir, safe_mode, threshold_cut, threshold_k, struct_mode
+                    parent_dir, safe_mode, threshold_cut, threshold_k
                 )
-                input("Press Enter to continue...")
+                pause()
             case "4":
                 print("Batch calculate optimisation on converged calculations")
-                parent_dir = get_file_path(
+                parent_dir = get_valid_dir(
                     "Parent dir containing completed convergence tests"
                 )
-                if not os.path.isdir(parent_dir):
-                    print(f"Directory does not exist: {parent_dir}")
-                    input("Press Enter to continue...")
+                if parent_dir is None:
+                    pause()
                     continue
                 # bail before prompting if there are no completed convergence tests
                 if not workflow.find_files(parent_dir, "converge_full"):
-                    input("Press Enter to continue...")
+                    pause()
                     continue
                 # check if user wants to override kpoints with value
                 if get_confirm("Override convergence set with user values? (y/n): "):
-                    conv_values[0] = get_int("Enter a new number for kx points: ")
-                    conv_values[1] = get_int("Enter a new number for ky points: ")
-                    conv_values[2] = get_int("Enter a new number for kz points: ")
-                    conv_values[3] = get_float(
-                        "Enter a new value for planewave cutoff (eV): "
-                    )
+                    kx = get_int("Enter a new number for kx points: ")
+                    ky = get_int("Enter a new number for ky points: ")
+                    kz = get_int("Enter a new number for kz points: ")
+                    encut = get_float("Enter a new value for planewave cutoff (eV): ")
+                    conv_values = [kx, ky, kz, encut]
                     override = True
-                user_cores, user_time, user_nodes = prompt_job_resources()
+                resources = prompt_job_resources()
                 workflow.batch_optimise_calc(
                     parent_dir,
                     override,
                     conv_values,
-                    struct_mode,
-                    silent,
-                    user_cores,
-                    user_time,
-                    user_nodes,
+                    resources,
                 )
 
-                input("Press Enter to continue...")
+                pause()
             case "5":
                 print("Batch reoptimisation on optimised calculations")
-                parent_dir = get_file_path(
+                parent_dir = get_valid_dir(
                     "Parent dir containing completed convergence tests"
                 )
-                if not os.path.isdir(parent_dir):
-                    print(f"Directory does not exist: {parent_dir}")
-                    input("Press Enter to continue...")
+                if parent_dir is None:
+                    pause()
                     continue
                 # bail before prompting if there are no completed optimisations
                 if not workflow.find_files(parent_dir, "opt"):
-                    input("Press Enter to continue...")
+                    pause()
                     continue
-                if get_confirm("Change INCAR parameter? (y/n): "):
-                    incar_tag_read = input(
-                        "Type replacement parameter keys from INCAR (e.g. ISIF or IVDW) separated by commas: "
-                    ).upper()
-                    incar_tag_change = incar_tag_read.split(",")
-                    incar_value_read = input(
-                        "Type new values for INCAR parameters (e.g. number or .TRUE.) separated by commas: "
-                    )
-                    incar_value_change = incar_value_read.split(",")
-                else:
-                    incar_tag_change = None
-                    incar_value_change = None
+                incar_tag_change, incar_value_change = prompt_incar_changes()
 
-                user_cores, user_time, user_nodes = prompt_job_resources()
+                resources = prompt_job_resources()
                 workflow.batch_reopt_calc(
                     parent_dir,
                     incar_tag_change,
                     incar_value_change,
-                    struct_mode,
-                    silent,
-                    user_cores,
-                    user_time,
-                    user_nodes,
+                    resources,
                 )
 
-                input("Press Enter to continue...")
+                pause()
             case "6":
                 print("Extract all unique molecules for gas phase calc.")
                 cif_path = get_file_path(
                     "CIF to extract molecules or directory containing batch of CIFs"
                 )
                 # extract confs first
-                if validate_file(cif_path, silent):
+                if validate_file(cif_path, silent=False):
                     setup_gas_confs(cif_path)
                 elif os.path.isdir(cif_path):
                     batch_confs(cif_path)
                 else:
                     print("CIF does not exist.")
-                    input("Press Enter to continue...")
+                    pause()
                     continue
                 # ask to run opts
                 if get_confirm("Run optimisation on gas structure? (y/n): "):
                     # bail before prompting if no gas POSCARs were produced
                     if not workflow.find_files(cif_path, "gas"):
-                        input("Press Enter to continue...")
+                        pause()
                         continue
                     # ask to override conv values
                     if get_confirm(
                         "Override convergence set with user values (applies to files)? (y/n): "
                     ):
-                        conv_values[0:3] = [1, 1, 1]
-                        conv_values[3] = get_float(
+                        # gas molecules use a single k-point (gamma) per axis
+                        encut = get_float(
                             "Enter a new value for planewave cutoff (eV): "
                         )
+                        conv_values = [1, 1, 1, encut]
                         override = True
-                    user_cores, user_time, user_nodes = prompt_job_resources()
+                    resources = prompt_job_resources()
                     print("running gas opt")
                     workflow.batch_gas_optimise_calc(
                         cif_path,
                         override,
                         conv_values,
-                        struct_mode,
-                        silent,
-                        user_cores,
-                        user_time,
-                        user_nodes,
+                        resources,
                     )
-                input("Press Enter to continue...")
+                pause()
             case "0":
                 break
             case _:
@@ -771,10 +744,6 @@ MAIN_MENU_ITEMS = {
     "7": ("Workflow", workflow_menu),
 }
 
-# operation modes and their human-readable names
-MODE_NAMES = {"mol": "molecular", "mat": "materials"}
-
-
 def main_menu():
     global struct_mode
     while True:
@@ -790,16 +759,18 @@ def main_menu():
             MAIN_MENU_ITEMS[choice][1]()
         elif choice in ("M", "m"):
             struct_mode = "mat" if struct_mode == "mol" else "mol"
+            # propagate the swap to the single control point
+            mode.set_struct_mode(struct_mode)
             print(
-                f"Swapped to {MODE_NAMES[struct_mode]} mode. Default INCAR values have changed."
+                f"Swapped to {mode.MODE_NAMES[struct_mode]} mode. Default INCAR values have changed."
             )
-            input("Press Enter to continue...")
+            pause()
         elif choice == "0":
             print("Exiting program.")
             break
         else:
             print("ERROR: Invalid selection in main menu.")
-            input("Press Enter to continue...")
+            pause()
 
 
 # Run the full menu system

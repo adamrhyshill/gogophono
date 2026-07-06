@@ -9,6 +9,7 @@ from gogophono.tools.file_search import find_files
 
 
 from gogophono.io_menu.file_validation import get_file_path
+from gogophono.output import say
 
 ## script to convert between common filetypes using ASE
 ## intended to copy code into ichor for new options
@@ -118,10 +119,10 @@ def path_find_and_read(batch=False, file_path=""):
             try:
                 file_path = get_file_path("file conversion input")
                 if os.path.exists(file_path) and os.stat(file_path).st_size > 0:
-                    print("\n" + "Input file found. Reading data.\n")
+                    say("\n" + "Input file found. Reading data.\n")
                     try:
                         loaded_atoms = io.read(file_path)
-                        print("Input file read in as atoms object.\n")
+                        say("Input file read in as atoms object.\n")
                         correct_response = True
                     except io.formats.UnknownFileTypeError and ValueError:
                         print("ERROR! Unsupported file format chosen for input file.\n")
@@ -139,15 +140,15 @@ def path_find_and_read(batch=False, file_path=""):
     else:
         try:
             loaded_atoms = io.read(file_path)
-            print("Input file read in as atoms object.\n")
+            say("Input file read in as atoms object.\n")
             correct_response = True
         except io.formats.UnknownFileTypeError and ValueError:
             print("ERROR! Unsupported file format chosen for input file.\n")
             return
 
     # returns path
-    print("Input file is", file_path)
-    print("Atom data loaded.")
+    say("Input file is", file_path)
+    say("Atom data loaded.")
     return file_path, loaded_atoms
 
 
@@ -296,7 +297,7 @@ def setup_gas_confs(cif_path):
 
 def batch_confs(CIF_dir):
     # search for cifs
-    print("scanning all CIFs")
+    say("scanning all CIFs")
     file_list = find_files(CIF_dir, "cif")
     if file_list:
         for src in tqdm(file_list):
@@ -318,7 +319,7 @@ def extract_confs(input_struct):
 
     for mol_list in mols.values():
         for i, m in enumerate(mol_list):
-            print(i, m)
+            say(i, m)
             xyz_out = Path(input_struct).with_name(
                 str(file_out) + f"_{m.molecular_formula}" + f"_{i}" + ".xyz"
             )
@@ -362,7 +363,7 @@ def file_write(atom_data, file_format, file_format_str, input_path):
 
 
 def cif_convert(input_path):
-    print("Creating POSCAR from CIF with pymatgen")
+    say("Creating POSCAR from CIF with pymatgen")
     try:
         s = Structure.from_file(input_path)
     except ValueError:
@@ -398,9 +399,9 @@ def conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
     else:
         file_out = cif_convert(input_path)
     if len(str(file_out)) > 0:
-        print("Output file written to ", file_out)
+        say("Output file written to ", file_out)
     else:
-        print("File skipped")
+        say("File skipped")
 
     ## function to check if POSCAR needs to be symmetrized
     # if file_ext == "poscar":

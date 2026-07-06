@@ -7,6 +7,7 @@ from importlib_resources import files
 import gogophono.io_menu.file_validation as fv
 import gogophono.tools.vasp_parse as vp
 import gogophono.io_menu.hpc_scripts as hpc
+from gogophono.output import say
 
 
 def opt_setup(
@@ -14,11 +15,7 @@ def opt_setup(
     conv_data,
     override,
     exists,
-    struct_mode,
-    silent,
-    user_cores=12,
-    user_time="1-0",
-    user_nodes=1,
+    resources=hpc.JobResources(12, "1-0", 1),
 ):
     # template directory for scripts to copy
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
@@ -42,7 +39,7 @@ def opt_setup(
     ## write new INCAR
     opt_data_path = Path(opt_folder_path / "INCAR")
     # overwrite with new cutoff value
-    vp.write_incar(opt_data_path, conv_data[3], "INCAR", "opt", struct_mode, user_cores)
+    vp.write_incar(opt_data_path, conv_data[3], "INCAR", "opt", resources.cores)
 
     # make new KPOINTS file from converged data
     vp.write_k_points(opt_data_path, conv_data[:3], "KPOINTS")
@@ -52,7 +49,7 @@ def opt_setup(
         if not exists:
             print("User inputs chosen, a POSCAR is needed for atom positions.")
             poscar_path = fv.get_file_path("POSCAR for optimisation calc")
-            if fv.validate_file(poscar_path, silent):
+            if fv.validate_file(poscar_path):
                 shutil.copy(poscar_path, opt_folder_path / "POSCAR")
                 new_poscar_path = Path(opt_folder_path / "POSCAR")
                 if not vp.create_potcar(new_poscar_path):
@@ -68,13 +65,16 @@ def opt_setup(
 
     # check if folder contains POSCAR, POTCAR
     if vp.check_poscar(new_poscar_path):
-        if not silent:
-            print("FOLDER SET UP FOR OPTIMISATION")
+        say("FOLDER SET UP FOR OPTIMISATION")
         # define jobscript path
         sub_job_path = Path(opt_folder_path / "optimise_python_VASP.sub")
         # create jobscript contents
         script_contents = hpc.write_job_script(
-            "run_opt.py", "VASP_opt", user_cores, user_time, user_nodes
+            "run_opt.py",
+            "VASP_opt",
+            resources.cores,
+            resources.time,
+            resources.nodes,
         )
         # write jobscript
         with open(sub_job_path, "w") as jobscript:
@@ -91,11 +91,7 @@ def reopt_setup(
     opt_folder_path,
     incar_tag_change,
     incar_value_change,
-    struct_mode,
-    silent,
-    user_cores=12,
-    user_time="1-0",
-    user_nodes=1,
+    resources=hpc.JobResources(12, "1-0", 1),
 ):
     # template directory for scripts to copy
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
@@ -104,14 +100,12 @@ def reopt_setup(
     parent_folder = Path(opt_folder_path).parent
     opt_dirs_list = fv.find_opt_dirs(parent_folder)
 
-    if not silent:
-        print(opt_dirs_list)
+    say(opt_dirs_list)
 
     # find labels from folder names
     labels = [fv.extract_label(opt_dir) for opt_dir in opt_dirs_list]
 
-    if not silent:
-        print(labels)
+    say(labels)
     # parse label to find max one
     max_label_folder = fv.max_label(labels)
 
@@ -153,13 +147,16 @@ def reopt_setup(
 
     # check if folder contains POSCAR, POTCAR
     if vp.check_poscar(new_poscar_path):
-        if not silent:
-            print("FOLDER SET UP FOR OPTIMISATION")
+        say("FOLDER SET UP FOR OPTIMISATION")
         # define jobscript path
         sub_job_path = Path(opt_folder_path / "optimise_python_VASP.sub")
         # create jobscript contents
         script_contents = hpc.write_job_script(
-            "run_opt.py", "VASP_opt", user_cores, user_time, user_nodes
+            "run_opt.py",
+            "VASP_opt",
+            resources.cores,
+            resources.time,
+            resources.nodes,
         )
         # write jobscript
         with open(sub_job_path, "w") as jobscript:
@@ -176,11 +173,7 @@ def opt_gas_setup(
     gas_file_path,
     conv_parent,
     conv_values,
-    struct_mode,
-    silent,
-    user_cores=12,
-    user_time="1-0",
-    user_nodes=1,
+    resources=hpc.JobResources(12, "1-0", 1),
 ):
     mol = gas_file_path.stem
     # template directory for scripts to copy
@@ -202,7 +195,7 @@ def opt_gas_setup(
     opt_data_path = Path(opt_folder_path / "INCAR")
     # overwrite with new cutoff value
     vp.write_incar(
-        opt_data_path, conv_values[3], "INCAR", "opt", struct_mode, user_cores
+        opt_data_path, conv_values[3], "INCAR", "opt", resources.cores
     )
     # fix cell size for gas
     vp.incar_change(opt_data_path, ["ISIF"], [1])
@@ -215,13 +208,16 @@ def opt_gas_setup(
 
     # check if folder contains POSCAR, POTCAR
     if vp.check_poscar(new_poscar_path):
-        if not silent:
-            print("FOLDER SET UP FOR OPTIMISATION")
+        say("FOLDER SET UP FOR OPTIMISATION")
         # define jobscript path
         sub_job_path = Path(opt_folder_path / "optimise_python_VASP.sub")
         # create jobscript contents
         script_contents = hpc.write_job_script(
-            "run_opt.py", "VASP_opt", user_cores, user_time, user_nodes
+            "run_opt.py",
+            "VASP_opt",
+            resources.cores,
+            resources.time,
+            resources.nodes,
         )
         # write jobscript
         with open(sub_job_path, "w") as jobscript:

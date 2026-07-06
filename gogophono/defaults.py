@@ -1,0 +1,35 @@
+"""Default parameters for gogophono.
+
+This is the one convenient place to change the program-wide defaults. Edit the
+values below and every part of the program that starts from them picks up the
+new value. Menus still let the user override these per run -- these are just the
+starting points.
+"""
+
+# --- Interface / operation defaults ---
+
+# Silent mode. When True, informational status output is suppressed (see
+# gogophono.output); interactive menus, prompts and errors are still shown.
+SILENT = True
+
+# Operation mode: "mol" for molecular crystals or "mat" for extended materials
+# (decides which default INCAR values are used; see gogophono.mode).
+STRUCT_MODE = "mol"
+
+# --- Convergence acceptance thresholds ---
+
+# Pressure / k-points convergence threshold, in kbar. A parameter counts as
+# converged once its pressure change relative to the reference is below this.
+THRESHOLD_K = 1.0
+
+# Planewave energy-cutoff convergence threshold, in meV per atom. A parameter
+# counts as converged once its energy change relative to the reference is below
+# this.
+THRESHOLD_CUT = 1.0
+
+# --- Convergence selection behaviour ---
+
+# Safe mode. When True, a value is only accepted as converged if it AND every
+# larger/subsequent value stay within threshold (stricter, recommended). When
+# False, the first value within threshold is accepted (faster but riskier).
+SAFE_MODE = True
