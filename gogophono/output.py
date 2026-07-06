@@ -15,10 +15,36 @@ from inside the loop (via ``print`` or :func:`say`) is routed through
 
 import contextlib
 import sys
+import warnings
 from tqdm import tqdm
 
 # Module-level verbosity flag. False => informational output is shown.
 _silent = False
+
+# Known-benign, chatty warnings emitted by ase/pymatgen while reading CIFs.
+# Matched against the START of the warning text (warnings filters use re.match).
+# These are muted in silent mode and re-shown in verbose mode; see
+# :func:`_apply_warning_filters`.
+_MUTED_WARNINGS = (
+    "crystal system",  # ase: "crystal system '...' is not interpreted ..."
+    "Issues encountered while parsing CIF",  # pymatgen stoichiometry-check notice
+)
+
+
+def _apply_warning_filters():
+    """Mute the benign ase/pymatgen CIF warnings while silent, restore them when
+    verbose. Reapplied on every :func:`set_silent` call so the verbosity toggle
+    takes effect immediately. Only the filters this module installs are touched,
+    so warnings from other sources (deprecations etc.) are left untouched."""
+    # drop any filters we previously installed, identified by their message
+    warnings.filters[:] = [
+        f
+        for f in warnings.filters
+        if not (f[1] is not None and f[1].pattern in _MUTED_WARNINGS)
+    ]
+    if _silent:
+        for message in _MUTED_WARNINGS:
+            warnings.filterwarnings("ignore", message=message)
 
 
 def set_silent(value):
@@ -26,9 +52,12 @@ def set_silent(value):
 
     This is the single control point: call it once (from ``main.py``) and every
     module that prints through :func:`say` becomes quiet or verbose together.
+    Also (un)mutes the known-benign library CIF warnings via
+    :func:`_apply_warning_filters`.
     """
     global _silent
     _silent = bool(value)
+    _apply_warning_filters()
 
 
 def is_silent():

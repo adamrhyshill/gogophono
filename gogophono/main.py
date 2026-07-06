@@ -752,6 +752,8 @@ def main_menu():
         for key, (label, _) in MAIN_MENU_ITEMS.items():
             print(f"{key}. {label}")
         print(f"M. Swap Operation Mode. Currently {struct_mode} mode.")
+        output_state = "silent" if output.is_silent() else "verbose"
+        print(f"V. Toggle Verbose Output. Currently {output_state}.")
         print("0. Exit")
         choice = input("\nSelect an option by number: ").strip()
 
@@ -764,6 +766,13 @@ def main_menu():
             print(
                 f"Swapped to {mode.MODE_NAMES[struct_mode]} mode. Default INCAR values have changed."
             )
+            pause()
+        elif choice in ("V", "v"):
+            # flip verbosity via the single control point; this also (un)mutes
+            # the benign ase/pymatgen CIF warnings
+            output.set_silent(not output.is_silent())
+            new_state = "silent" if output.is_silent() else "verbose"
+            print(f"Output is now {new_state}.")
             pause()
         elif choice == "0":
             print("Exiting program.")
