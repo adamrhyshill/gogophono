@@ -70,7 +70,7 @@ def POSCAR_convert_batch(POSCAR_dir, resources):
         except Exception as exc:
             failed += 1
             print(f"ERROR processing {poscar_path}: {exc}")
-    say(f"Convergence setup complete: {success} succeeded, {failed} failed.")
+    print(f"Convergence setup complete: {success} succeeded, {failed} failed.")
 
 
 def batch_convergence_param_calc(
@@ -97,7 +97,7 @@ def batch_convergence_param_calc(
         except Exception as exc:
             failed += 1
             print(f"ERROR processing {conv_file_path}: {exc}")
-    say(f"Convergence processing complete: {success} succeeded, {failed} failed.")
+    print(f"Convergence processing complete: {success} succeeded, {failed} failed.")
 
 
 def batch_optimise_calc(parent_dir, override, conv_values, resources):
@@ -135,7 +135,7 @@ def batch_optimise_calc(parent_dir, override, conv_values, resources):
         except Exception as exc:
             failed += 1
             print(f"ERROR processing {conv_file_path}: {exc}")
-    say(
+    print(
         f"Optimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
@@ -168,7 +168,7 @@ def batch_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resources
         except Exception as exc:
             failed += 1
             print(f"ERROR processing {opt_path}: {exc}")
-    say(
+    print(
         f"Reoptimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
@@ -213,7 +213,7 @@ def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
         except Exception as exc:
             failed += 1
             print(f"ERROR processing {gas_file_path}: {exc}")
-    say(
+    print(
         f"Gas optimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )

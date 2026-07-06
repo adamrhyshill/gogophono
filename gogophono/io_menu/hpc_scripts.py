@@ -390,8 +390,15 @@ def submit_job(job_path):
         result = sp.run(
             ["sbatch", job_name], check=True, capture_output=True, text=True
         )
-        say(f"Job {job_path} submitted successfully:")
-        say(result.stdout)
+        # Always report a queued job (via print, not say) so the user gets
+        # confirmation even in the default silent mode. submit_job is the single
+        # choke point for every submission (convergence, optimise, reoptimise,
+        # gas conformer), so this one line covers them all. Inside a batch loop
+        # the output.progress proxy routes this above the tqdm bar.
+        submit_msg = result.stdout.strip()
+        # sbatch prints e.g. "Submitted batch job 123456"; surface the id if present
+        detail = f" ({submit_msg})" if submit_msg else ""
+        print(f"QUEUED: {job_path}{detail}")
     except sp.CalledProcessError as e:
         print("Error submitting job:")
         print(e.stderr)

@@ -33,7 +33,7 @@ def find_files(dir_read, string_search):
         return file_list
     elif string_search == "converge_full":
         say("SEARCHING FOR CONVERGENCE TESTS")
-        file_list = list(dir_path.rglob("full_conv.csv"))
+        file_list = list(dir_path.rglob("full_convergence_data.csv"))
         if not file_list:
             say("NO COMPLETED CONVERGENCE TESTS FOUND")
         return file_list

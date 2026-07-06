@@ -606,6 +606,11 @@ def workflow_menu():
                 if workflow.find_files(cif_dir, "poscar"):
                     resources = prompt_job_resources()
                     workflow.POSCAR_convert_batch(cif_dir, resources)
+                else:
+                    print(
+                        "No POSCARs were produced from the CIFs in "
+                        f"'{cif_dir}'. Nothing to submit."
+                    )
                 pause()
             case "2":
                 print("Batch convergence submit for POSCARs")
@@ -616,6 +621,10 @@ def workflow_menu():
                 # scan before prompting for job resources so we don't ask
                 # the user for cores/time/nodes when there is nothing to run
                 if not workflow.find_files(poscar_parent_dir, "poscar"):
+                    print(
+                        "No POSCARs found under "
+                        f"'{poscar_parent_dir}'. Nothing to submit."
+                    )
                     pause()
                     continue
                 resources = prompt_job_resources()
@@ -657,6 +666,11 @@ def workflow_menu():
                     continue
                 # bail before prompting if there are no completed convergence tests
                 if not workflow.find_files(parent_dir, "converge_full"):
+                    print(
+                        "No processed convergence tests (full_convergence_data.csv) "
+                        f"found under '{parent_dir}'. Run 'Batch compute convergence "
+                        "thresholds' (option 3) first. Nothing to submit."
+                    )
                     pause()
                     continue
                 # check if user wants to override kpoints with value
@@ -686,6 +700,10 @@ def workflow_menu():
                     continue
                 # bail before prompting if there are no completed optimisations
                 if not workflow.find_files(parent_dir, "opt"):
+                    print(
+                        "No completed optimisations (POSCAR.Opt) found under "
+                        f"'{parent_dir}'. Nothing to reoptimise."
+                    )
                     pause()
                     continue
                 incar_tag_change, incar_value_change = prompt_incar_changes()
@@ -717,6 +735,10 @@ def workflow_menu():
                 if get_confirm("Run optimisation on gas structure? (y/n): "):
                     # bail before prompting if no gas POSCARs were produced
                     if not workflow.find_files(cif_path, "gas"):
+                        print(
+                            "No gas-phase POSCARs (*.poscar) were produced from "
+                            f"'{cif_path}'. Nothing to submit."
+                        )
                         pause()
                         continue
                     # ask to override conv values
