@@ -51,6 +51,9 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
             potcar_ready = vp.create_potcar(new_poscar_path)
 
         if potcar_ready:
+            # size cores/nodes from the structure (no-op unless auto-sizing was
+            # requested)
+            resources = hpc.resolve_resources_for_poscar(resources, new_poscar_path)
             # define jobscript path
             sub_job_path = Path(conv_folder_path / "convergence_python_VASP.sub")
             # create jobscript contents

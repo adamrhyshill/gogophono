@@ -26,6 +26,12 @@ def opt_setup(
     opt_folder_path = Path(parent_folder / "1_structure_optimisation")
     os.makedirs(opt_folder_path, exist_ok=True)
 
+    # size cores/nodes from the converged structure before NCORE/jobscript are
+    # written (no-op unless auto-sizing was requested)
+    resources = hpc.resolve_resources_for_poscar(
+        resources, Path(conv_folder_path) / "POSCAR"
+    )
+
     # copy files to simulation folder if convergence exists
 
     if exists:
@@ -141,6 +147,9 @@ def reopt_setup(
     new_poscar_path = opt_folder_path / "POSCAR"
     shutil.copy(poscar_path, new_poscar_path)
 
+    # size cores/nodes from the structure (no-op unless auto-sizing was requested)
+    resources = hpc.resolve_resources_for_poscar(resources, new_poscar_path)
+
     # copy python script
     python_template_path = Path(python_template_dir / "run_opt.py")
     shutil.copy(python_template_path, opt_folder_path)
@@ -190,6 +199,10 @@ def opt_gas_setup(
     shutil.copy(gas_file_path, new_poscar_path)
     # create potcar for gas mol
     vp.create_potcar(new_poscar_path)
+
+    # size cores/nodes from the gas molecule before NCORE/jobscript are written
+    # (no-op unless auto-sizing was requested)
+    resources = hpc.resolve_resources_for_poscar(resources, new_poscar_path)
 
     ## write new INCAR
     opt_data_path = Path(opt_folder_path / "INCAR")

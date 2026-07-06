@@ -8,6 +8,25 @@ csf3:
     parallel_environments: "multicore"
     qos: ""
 
+  # optional: auto-sizing of cores/nodes from the number of atoms. Cores are
+  # requested so the allocated memory covers
+  #   (base_mem_gb + atoms * mem_per_atom_gb) * safety_factor.
+  # Raise mem_per_atom_gb if jobs still hit out-of-memory errors.
+  # CSF3 AMD Genoa nodes: 168 cores + 1.5 TB RAM (~9.1 GB/core). Single node
+  # only, but the huge per-node RAM handles large systems.
+  resources:
+    cores_per_node: 168
+    mem_per_node_gb: 1536
+    mem_per_atom_gb: 1.5
+    base_mem_gb: 8
+    safety_factor: 1.3
+    min_cores: 8
+    max_nodes: 1
+    exclusive_nodes: false
+    # default walltime used when auto-configuring (set walltime_per_atom_min > 0
+    # to scale with system size instead)
+    default_walltime: "3-00:00:00"
+
   software:
     vasp_std:
       executable_name: "vasp_std_par"
@@ -29,7 +48,22 @@ csf4:
 
   hpc:
     parallel_environments: "multicore"
+    # used automatically when a job is auto-sized onto more than one node
+    parallel_environments_multinode: "multinode"
     qos: ""
+
+  # CSF4 nodes: 40 cores + 192 GB RAM (~4.8 GB/core). Jobs needing more than one
+  # node's memory may span up to 5 nodes.
+  resources:
+    cores_per_node: 40
+    mem_per_node_gb: 192
+    mem_per_atom_gb: 1.5
+    base_mem_gb: 8
+    safety_factor: 1.3
+    min_cores: 8
+    max_nodes: 5
+    exclusive_nodes: false
+    default_walltime: "3-00:00:00"
 
   software:
     vasp_std:
@@ -53,6 +87,23 @@ ARCHER:
   hpc:
     parallel_environments: "ARCHER_QUEUE_NAME"
     qos: "short"
+
+  # ARCHER2 standard nodes: 128 cores + 256 GB RAM (~2.0 GB/core). Nodes are
+  # allocated whole (exclusive_nodes), so every job takes at least one full node
+  # and large jobs span up to max_nodes. For memory-bound jobs, lower
+  # cores_per_node below 128 to underpopulate nodes (still whole-node billing,
+  # but more RAM per rank).
+  resources:
+    cores_per_node: 128
+    mem_per_node_gb: 256
+    mem_per_atom_gb: 1.5
+    base_mem_gb: 8
+    safety_factor: 1.3
+    min_cores: 8
+    max_nodes: 8
+    exclusive_nodes: true
+    # keep within the configured qos limit (e.g. ARCHER2 "short" allows 20 min)
+    default_walltime: "1-00:00:00"
 
   software:
     vasp_std:

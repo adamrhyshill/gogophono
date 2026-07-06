@@ -175,6 +175,24 @@ def parse_incar(filepath):
     return incar_dict
 
 
+def count_atoms(poscar_path):
+    """Total number of atoms in a POSCAR/CONTCAR (sum of the species-count line).
+
+    Handles VASP5 (species names on line 6, counts on line 7) and VASP4 (counts
+    on line 6) by trying each candidate counts line in turn.
+    """
+    with open(poscar_path, "r") as handle:
+        lines = handle.readlines()
+    for index in (6, 5):  # 0-based: VASP5 counts (line 7) then VASP4 counts (line 6)
+        try:
+            counts = [int(token) for token in lines[index].split()]
+        except (ValueError, IndexError):
+            continue
+        if counts:
+            return sum(counts)
+    raise ValueError(f"Could not read atom counts from {poscar_path}")
+
+
 # extract k_points from existing file
 def parse_k_points(filepath):
     with open(filepath, "r") as file:

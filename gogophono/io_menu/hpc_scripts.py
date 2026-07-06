@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import NamedTuple
+import math
 import os
 import sys
 import subprocess as sp
@@ -9,11 +10,184 @@ import re
 
 
 class JobResources(NamedTuple):
-    """HPC job resources gathered once and threaded through setup functions."""
+    """HPC job resources gathered once and threaded through setup functions.
+
+    ``auto`` marks a request to size ``cores``/``nodes`` from the system's atom
+    count at setup time (see :func:`resolve_resources`); until then those two
+    fields are placeholders.
+    """
 
     cores: int
     time: str
     nodes: int
+    auto: bool = False
+
+
+# Default memory model for auto-sizing, overridable per system via a
+# ``resources:`` block in workflow_config.yaml. Estimated memory scales with the
+# atom count; cores are then requested so the allocated memory covers it, which
+# is what prevents out-of-memory failures on large systems.
+#   estimated_memory = (base_mem_gb + atoms * mem_per_atom_gb) * safety_factor
+#   cores_needed     = estimated_memory / (mem_per_node_gb / cores_per_node)
+# ``mem_per_atom_gb`` is the one figure to raise if jobs still run out of memory
+# (it is roughly portable across systems; the node specs come from hardware).
+DEFAULT_RESOURCE_MODEL = {
+    "cores_per_node": 40,  # cores on one compute node
+    "mem_per_node_gb": 192,  # RAM per compute node
+    "mem_per_atom_gb": 1.5,  # estimated VASP memory per atom (tune if OOM)
+    "base_mem_gb": 8,  # fixed overhead per job
+    "safety_factor": 1.3,  # headroom
+    "min_cores": 8,
+    "max_nodes": 1,  # most nodes a job may span (1 = single-node only)
+    "exclusive_nodes": None,  # whole-node allocation? None -> infer (True on ARCHER)
+    # walltime: a fixed default, or a linear estimate from atom count when
+    # walltime_per_atom_min > 0 (capped at max_walltime).
+    "default_walltime": "1-00:00:00",
+    "walltime_base_min": 30,
+    "walltime_per_atom_min": 0,  # 0 -> use default_walltime (no scaling)
+    "max_walltime": None,
+}
+
+
+def _resource_model():
+    """Resource model for the current system: defaults overlaid with any
+    ``resources:`` block in the system's config."""
+    try:
+        cfg = get_config() or {}
+    except Exception:
+        cfg = {}
+    model = dict(DEFAULT_RESOURCE_MODEL)
+    model.update(cfg.get("resources") or {})
+    return model
+
+
+def estimate_memory_gb(n_atoms, model=None):
+    """Estimated peak memory (GB) for a job with ``n_atoms`` atoms."""
+    model = model or _resource_model()
+    return (
+        float(model["base_mem_gb"]) + max(1, n_atoms) * float(model["mem_per_atom_gb"])
+    ) * float(model["safety_factor"])
+
+
+def estimate_cores_nodes(n_atoms):
+    """Estimate ``(cores, nodes)`` for a job from its atom count via the memory
+    model: request enough cores that the allocated memory covers the estimate.
+
+    ``cores`` is tasks-per-node and total ranks are ``cores * nodes``. A job that
+    fits in one node uses just the cores it needs (or a whole node where nodes
+    are allocated exclusively); a job that needs more memory spans whole nodes up
+    to ``max_nodes``.
+    """
+    model = _resource_model()
+    cores_per_node = int(model["cores_per_node"])
+    mem_per_core = float(model["mem_per_node_gb"]) / cores_per_node
+
+    cores_needed = math.ceil(estimate_memory_gb(n_atoms, model) / mem_per_core)
+    cores_needed = max(int(model["min_cores"]), cores_needed)
+    max_nodes = max(1, int(model.get("max_nodes", 1)))
+
+    exclusive = model.get("exclusive_nodes")
+    if exclusive is None:
+        try:
+            exclusive = get_system_name() == "ARCHER"
+        except Exception:
+            exclusive = False
+
+    if cores_needed <= cores_per_node:
+        # fits on one node: take a whole node if nodes are exclusive, else just
+        # the cores needed
+        return (cores_per_node if exclusive else cores_needed), 1
+
+    # needs more memory than one node holds -> spread across whole nodes
+    nodes = min(max_nodes, math.ceil(cores_needed / cores_per_node))
+    return cores_per_node, nodes
+
+
+def _walltime_to_minutes(walltime):
+    """Parse a ``D-HH:MM:SS`` / ``HH:MM:SS`` walltime string to minutes."""
+    days, rest = 0, walltime
+    if "-" in rest:
+        day_str, rest = rest.split("-", 1)
+        days = int(day_str)
+    parts = [int(p) for p in rest.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    hours, minutes, seconds = parts
+    return days * 1440 + hours * 60 + minutes + seconds / 60.0
+
+
+def _format_walltime(total_minutes):
+    """Format minutes as ``D-HH:MM:SS`` (or ``HH:MM:SS`` when under a day)."""
+    total_seconds = int(round(total_minutes * 60))
+    days, rem = divmod(total_seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if days:
+        return f"{days}-{hours:02d}:{minutes:02d}:{seconds:02d}"
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def estimate_walltime(n_atoms, model=None):
+    """Auto walltime: the configured default, or a linear estimate from the atom
+    count (``walltime_base_min + n_atoms * walltime_per_atom_min``, capped at
+    ``max_walltime``) when ``walltime_per_atom_min`` is set."""
+    model = model or _resource_model()
+    per_atom = float(model.get("walltime_per_atom_min", 0) or 0)
+    if per_atom <= 0 or not n_atoms:
+        return model.get("default_walltime", "1-00:00:00")
+    minutes = float(model.get("walltime_base_min", 30)) + n_atoms * per_atom
+    max_walltime = model.get("max_walltime")
+    if max_walltime:
+        try:
+            minutes = min(minutes, _walltime_to_minutes(max_walltime))
+        except (ValueError, AttributeError):
+            pass
+    return _format_walltime(minutes)
+
+
+def resolve_resources(resources, n_atoms):
+    """Return concrete :class:`JobResources`.
+
+    If ``resources`` was flagged ``auto``, size cores/nodes and choose a walltime
+    from ``n_atoms`` (falling back to the minimum allocation when the count is
+    unknown).
+    """
+    if not getattr(resources, "auto", False):
+        return resources
+    model = _resource_model()
+    walltime = estimate_walltime(n_atoms, model)
+    if n_atoms:
+        cores, nodes = estimate_cores_nodes(n_atoms)
+        say(
+            f"Auto-configured for {n_atoms} atoms "
+            f"(~{estimate_memory_gb(n_atoms, model):.0f} GB est.): "
+            f"{nodes} node(s) x {cores} core(s), walltime {walltime}."
+        )
+    else:
+        cores, nodes = int(model["min_cores"]), 1
+        say(
+            f"Auto-configure: atom count unavailable, using minimum allocation, "
+            f"walltime {walltime}."
+        )
+    return resources._replace(cores=cores, nodes=nodes, time=walltime, auto=False)
+
+
+def resolve_resources_for_poscar(resources, poscar_path):
+    """Auto-size ``resources`` from a POSCAR's atom count when in auto mode.
+
+    A no-op (returns ``resources`` unchanged) when not in auto mode, so it is
+    safe to call unconditionally right before writing INCAR/job scripts.
+    """
+    if not getattr(resources, "auto", False):
+        return resources
+    # imported lazily to avoid a module-level import cycle
+    import gogophono.tools.vasp_parse as vp
+
+    try:
+        n_atoms = vp.count_atoms(poscar_path)
+    except Exception:
+        n_atoms = None
+    return resolve_resources(resources, n_atoms)
 
 
 def detect_python_environment():
@@ -58,8 +232,22 @@ def validate_walltime(w):
 
 
 def prompt_job_resources():
-    # --- walltime ---
     print("\n\n")
+    # --- auto-configure cores/nodes/walltime from the number of atoms? ---
+    # sizing per structure reduces out-of-memory failures and saves re-entering
+    # the same walltime for every run
+    while True:
+        auto = input(
+            "Auto-configure job resources (cores, nodes, walltime)? (Y/n): "
+        ).strip().lower()
+        if auto in ("", "y", "yes"):
+            walltime = _resource_model().get("default_walltime", "1-00:00:00")
+            return JobResources(cores=0, time=walltime, nodes=0, auto=True)
+        if auto in ("n", "no"):
+            break
+        print("Please answer 'y' or 'n'.")
+
+    # --- walltime ---
     while True:
         walltime = input("Enter walltime (HH:MM:SS or D-HH:MM:SS): ").strip()
         if validate_walltime(walltime):
@@ -82,7 +270,7 @@ def prompt_job_resources():
             break
         print("Nodes must be a positive integer")
 
-    return JobResources(cores, walltime, nodes)
+    return JobResources(cores, walltime, nodes, auto=False)
 
 
 def write_job_script(job_type, job_name, cores, walltime, nodes):
@@ -140,6 +328,11 @@ conda deactivate
             # Extract values from YAML
             account_name = config["job"]["account"]
             pe_name = config["hpc"]["parallel_environments"]
+            # multi-node jobs need a different partition where one is configured
+            # (e.g. CSF4 "multicore" -> "multinode")
+            pe_multinode = config["hpc"].get("parallel_environments_multinode")
+            if nodes > 1 and pe_multinode:
+                pe_name = pe_multinode
             qos = config["hpc"]["qos"]
             anaconda_mod = config["software"]["anaconda"]["modules"][0]
             vasp_mod = config["software"]["vasp_std"]["modules"][0]
@@ -155,9 +348,13 @@ conda deactivate
             else:
                 activate_cmd = ""
 
+            # cores is tasks-per-node; total MPI ranks span the requested nodes
+            total_tasks = cores * nodes
+
             # Build the script text
             script = f"""#!/bin/bash --login
-#SBATCH -n {cores}
+#SBATCH -N {nodes}
+#SBATCH -n {total_tasks}
 #SBATCH -t {walltime}
 #SBATCH -p {pe_name}
 #SBATCH -J {job_name}
@@ -170,7 +367,7 @@ module load {vasp_mod}
 # Activate the environment
 {activate_cmd}
 # Run the workflow
-{python_exe} {job_type} {cores}
+{python_exe} {job_type} {total_tasks}
 
 # Optional cleanup
 source deactivate
