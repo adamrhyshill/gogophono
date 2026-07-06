@@ -30,6 +30,7 @@ from gogophono.config import load_workflow_config
 from gogophono import output
 from gogophono import mode
 from gogophono import defaults
+from gogophono import status_report
 
 # Terminal verbosity: the default lives in gogophono.defaults; applying it here
 # propagates to every module that prints through gogophono.output.say().
@@ -579,7 +580,7 @@ def workflow_menu():
         print("4. Batch optimisation of converged calcs")
         print("5. Batch reoptimisation of optimised calcs")
         print("6. Batch gas conformer calculation")
-        # print("7. Construct workflow.")
+        print("7. Check calculation progress")
         print("0. Return to main menu")
         choice = input("\nChoose a workflow menu option: ")
 
@@ -726,6 +727,14 @@ def workflow_menu():
                         conv_values,
                         resources,
                     )
+                pause()
+            case "7":
+                print("Check calculation progress")
+                parent_dir = get_valid_dir("Parent dir containing calculations")
+                if parent_dir is None:
+                    pause()
+                    continue
+                status_report.report_progress(parent_dir)
                 pause()
             case "0":
                 break
