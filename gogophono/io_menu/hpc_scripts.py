@@ -34,7 +34,7 @@ class JobResources(NamedTuple):
 DEFAULT_RESOURCE_MODEL = {
     "cores_per_node": 40,  # cores on one compute node
     "mem_per_node_gb": 192,  # RAM per compute node
-    "mem_per_atom_gb": 1.5,  # estimated VASP memory per atom (tune if OOM)
+    "mem_per_atom_gb": 1.0,  # estimated VASP memory per atom (tune if OOM)
     "base_mem_gb": 8,  # fixed overhead per job
     "safety_factor": 1.3,  # headroom
     "min_cores": 8,

@@ -17,7 +17,7 @@ csf3:
   resources:
     cores_per_node: 168
     mem_per_node_gb: 1536
-    mem_per_atom_gb: 1.5
+    mem_per_atom_gb: 1.0
     base_mem_gb: 8
     safety_factor: 1.3
     min_cores: 8
@@ -57,7 +57,7 @@ csf4:
   resources:
     cores_per_node: 40
     mem_per_node_gb: 192
-    mem_per_atom_gb: 1.5
+    mem_per_atom_gb: 1.0
     base_mem_gb: 8
     safety_factor: 1.3
     min_cores: 8
@@ -96,7 +96,7 @@ ARCHER:
   resources:
     cores_per_node: 128
     mem_per_node_gb: 256
-    mem_per_atom_gb: 1.5
+    mem_per_atom_gb: 1.0
     base_mem_gb: 8
     safety_factor: 1.3
     min_cores: 8
