@@ -116,20 +116,35 @@ pref_potcar = {
 
 
 def incar_change(incar_path, incar_tags_change, incar_values_change):
-    incar_dict = parse_incar(incar_path)
-    for i in range(len(incar_tags_change)):
-        if incar_tags_change[i] in incar_dict:
-            incar_dict[incar_tags_change[i]] = incar_values_change[i]
-            # check if file exists and delete if so
-            if validate_file(incar_path, silent):
-                incar_path.unlink()
+    """Set (or remove) INCAR tags in-place.
 
-            # write INCAR with converged encut value
-            with open(incar_path, "w") as file:
-                for key, value in incar_dict.items():
-                    file.write(f"{key}={value}\n")
+    A value of ``None`` removes the tag from the INCAR (a no-op if it is
+    absent). This is used to strip a conflicting ``NPAR`` whenever ``NCORE`` is
+    set: VASP honours only one of the two, so leaving both aborts the run with
+    ``M_divide: can not subdivide N nodes by M`` when they disagree.
+    """
+    incar_dict = parse_incar(incar_path)
+    changed = False
+    for tag, value in zip(incar_tags_change, incar_values_change):
+        if value is None:
+            # delete the tag if present; silently ignore an absent tag
+            if incar_dict.pop(tag, None) is not None:
+                changed = True
+        elif tag in incar_dict:
+            incar_dict[tag] = value
+            changed = True
         else:
             print("NO MATCHING TAG FOUND IN INCAR - CURRENTLY ONLY REPLACES VALUES")
+
+    if changed:
+        # check if file exists and delete if so
+        if validate_file(incar_path, silent):
+            incar_path.unlink()
+
+        # rewrite the INCAR with the updated tags
+        with open(incar_path, "w") as file:
+            for key, value in incar_dict.items():
+                file.write(f"{key}={value}\n")
 
 
 def parse_incar(filepath):
@@ -878,12 +893,15 @@ def write_incar(path, cutoff, name, stage, cores=12, nodes=1):
         for key, value in incar_data.items():
             file.write(f"{key}={value}\n")
 
-    # set NCORE to a divisor of the total MPI ranks (cores * nodes) so VASP
-    # doesn't abort with "M_divide: can not subdivide N nodes by M". Imported
-    # lazily to avoid a module-level import cycle with hpc_scripts.
+    # set NCORE to a divisor of the total MPI ranks (cores * nodes) and drop any
+    # NPAR (VASP honours only one of the two; leaving a stale NPAR aborts the run
+    # with "M_divide: can not subdivide N nodes by M"). Imported lazily to avoid
+    # a module-level import cycle with hpc_scripts.
     import gogophono.io_menu.hpc_scripts as hpc
 
-    incar_change(incar_path, ["NCORE"], [hpc.compute_ncore(cores, nodes)])
+    incar_change(
+        incar_path, ["NCORE", "NPAR"], [hpc.compute_ncore(cores, nodes), None]
+    )
 
 
 def check_complete(file_path=r"OUTCAR"):

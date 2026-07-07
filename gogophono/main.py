@@ -17,6 +17,7 @@ from gogophono.io_menu.file_validation import (
     validate_file,
     validate_conv_dir,
     validate_opt_dir,
+    find_opt_dirs,
     find_opt_final,
 )
 from gogophono.convergence.conv_process import (
@@ -24,7 +25,11 @@ from gogophono.convergence.conv_process import (
     process_conv,
     get_conv_val,
 )
-from gogophono.optimisation.opt_process import opt_setup, reopt_setup
+from gogophono.optimisation.opt_process import (
+    opt_setup,
+    reopt_setup,
+    check_opt_results,
+)
 from gogophono.phonopy_calcs.phonopy_process import (
     phonopy_setup,
     reduce_to_primitive,
@@ -316,8 +321,23 @@ def optimisation_menu():
                     print("OPTIMISATION CANCELLED - NO INPUT DATA AVAILABLE")
                 pause()
             case "3":
-                print("Path for optimised calculation: ")
-                # Export data from optimised calc
+                print("Check optimisation calculation results: ")
+                # optimisation folders sit alongside the convergence folder;
+                # auto-detect the latest one (highest label) to check.
+                parent_folder = Path(convergence_path).parent
+                if not find_opt_dirs(parent_folder):
+                    print(
+                        f"No optimisation folders found in {parent_folder}. "
+                        "Set up an optimisation calculation first (option 2)."
+                    )
+                else:
+                    opt_path = find_opt_final(parent_folder)
+                    if validate_opt_dir(opt_path, silent=False):
+                        check_opt_results(opt_path)
+                    else:
+                        print(
+                            "Error with optimised calculation folder. Please check your results."
+                        )
                 pause()
             case "4":
                 kx = get_int("Enter a new number for kx points: ")

@@ -320,11 +320,12 @@ def phonopy_forces_submit(
     # optimisation's resources would under-provision. No-op unless auto mode.
     resources = hpc.resolve_resources_for_poscar(resources, disp_files[0])
 
-    # keep NCORE consistent with the (possibly auto-sized) total rank count
+    # keep NCORE consistent with the (possibly auto-sized) total rank count and
+    # drop any inherited NPAR (VASP honours only one of the two)
     vp.incar_change(
         incar_path,
-        ["NCORE"],
-        [hpc.compute_ncore(resources.cores, resources.nodes)],
+        ["NCORE", "NPAR"],
+        [hpc.compute_ncore(resources.cores, resources.nodes), None],
     )
 
     # copy the python driver that runs VASP for each displacement
@@ -724,8 +725,8 @@ def phonopy_born_submit(
     )
     vp.incar_change(
         born_incar_path,
-        ["NCORE"],
-        [hpc.compute_ncore(resources.cores, resources.nodes)],
+        ["NCORE", "NPAR"],
+        [hpc.compute_ncore(resources.cores, resources.nodes), None],
     )
 
     # copy the single-run driver and submit
@@ -916,7 +917,9 @@ def phonopy_qha_setup(
 
         res = hpc.resolve_resources_for_poscar(resources, vol_dir / "POSCAR")
         vp.incar_change(
-            incar_path, ["NCORE"], [hpc.compute_ncore(res.cores, res.nodes)]
+            incar_path,
+            ["NCORE", "NPAR"],
+            [hpc.compute_ncore(res.cores, res.nodes), None],
         )
 
         shutil.copy(python_template_dir / driver, vol_dir)
@@ -1020,7 +1023,9 @@ def phonopy_qha_phonons(
 
         res = hpc.resolve_resources_for_poscar(resources, disp_files[0])
         vp.incar_change(
-            phon_incar_path, ["NCORE"], [hpc.compute_ncore(res.cores, res.nodes)]
+            phon_incar_path,
+            ["NCORE", "NPAR"],
+            [hpc.compute_ncore(res.cores, res.nodes), None],
         )
 
         shutil.copy(python_template_dir / "run_phon_sp.py", phon_dir)

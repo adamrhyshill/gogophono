@@ -55,12 +55,13 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
             # requested)
             resources = hpc.resolve_resources_for_poscar(resources, new_poscar_path)
             # match NCORE in the copied template INCAR to the resolved cores so
-            # it divides the total MPI ranks (cores * nodes); otherwise VASP
-            # aborts with "M_divide: can not subdivide N nodes by M".
+            # it divides the total MPI ranks (cores * nodes), and drop any NPAR
+            # (VASP honours only one of the two); otherwise VASP aborts with
+            # "M_divide: can not subdivide N nodes by M".
             vp.incar_change(
                 conv_folder_path / "INCAR",
-                ["NCORE"],
-                [hpc.compute_ncore(resources.cores, resources.nodes)],
+                ["NCORE", "NPAR"],
+                [hpc.compute_ncore(resources.cores, resources.nodes), None],
             )
             # define jobscript path
             sub_job_path = Path(conv_folder_path / "convergence_python_VASP.sub")
@@ -101,7 +102,7 @@ def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
             "Warning!", count_neg, "negative values found compared to reference values."
         )
         print("Check convergence result carefully.")
-        print(negative_values)
+        say(negative_values)
 
     # make columns absolute to check if within threshold value
     cols = ["relative_p_ext [kbar]", "relative E_0 [meV / atom]"]
@@ -259,6 +260,10 @@ def process_conv(
 
         say("\n Planewave cutoff selected = ", encut_select, " eV")
         say("\n k-points selected = ", k_point_select, "\n")
+        print(
+            f"\nConvergence processed: ENCUT = {encut_select} eV, "
+            f"KPOINTS = {k_point_select[0]}x{k_point_select[1]}x{k_point_select[2]}\n"
+        )
         # function to make INCAR...
         vp.write_incar(conv_path, encut_select, "INCAR_CONV", "conv")
         # function to write new KPOINTS file:

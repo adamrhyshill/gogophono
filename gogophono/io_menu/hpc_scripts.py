@@ -69,14 +69,31 @@ def estimate_memory_gb(n_atoms, model=None):
     ) * float(model["safety_factor"])
 
 
+def _decomposition_friendly_cores(cores, cores_per_node):
+    """Round a per-node task count up to one VASP can decompose cleanly.
+
+    An awkward rank count -- a prime like 31, or any odd number -- leaves VASP no
+    good way to lay out its band / plane-wave grids and, once NCORE is set to the
+    rank count, forces ``NPAR = 1`` (no band parallelism at all). Rounding up to
+    the next multiple of four (capped at ``cores_per_node``) keeps the count even
+    and factor-rich for at most three extra cores of headroom.
+    """
+    block = 4
+    if cores >= cores_per_node:
+        return cores_per_node
+    rounded = ((cores + block - 1) // block) * block
+    return min(rounded, cores_per_node)
+
+
 def estimate_cores_nodes(n_atoms):
     """Estimate ``(cores, nodes)`` for a job from its atom count via the memory
     model: request enough cores that the allocated memory covers the estimate.
 
     ``cores`` is tasks-per-node and total ranks are ``cores * nodes``. A job that
-    fits in one node uses just the cores it needs (or a whole node where nodes
-    are allocated exclusively); a job that needs more memory spans whole nodes up
-    to ``max_nodes``.
+    fits in one node uses just the cores it needs (rounded up to a
+    decomposition-friendly count, or a whole node where nodes are allocated
+    exclusively); a job that needs more memory spans whole nodes up to
+    ``max_nodes``.
     """
     model = _resource_model()
     cores_per_node = int(model["cores_per_node"])
@@ -94,9 +111,11 @@ def estimate_cores_nodes(n_atoms):
             exclusive = False
 
     if cores_needed <= cores_per_node:
-        # fits on one node: take a whole node if nodes are exclusive, else just
-        # the cores needed
-        return (cores_per_node if exclusive else cores_needed), 1
+        # fits on one node: take a whole node if nodes are exclusive, else round
+        # the cores needed up to a count VASP can decompose cleanly
+        if exclusive:
+            return cores_per_node, 1
+        return _decomposition_friendly_cores(cores_needed, cores_per_node), 1
 
     # needs more memory than one node holds -> spread across whole nodes
     nodes = min(max_nodes, math.ceil(cores_needed / cores_per_node))

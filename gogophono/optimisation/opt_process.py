@@ -95,6 +95,57 @@ def opt_setup(
         shutil.rmtree(opt_folder_path)
 
 
+def check_opt_results(opt_folder_path):
+    """Report the results of a completed structure optimisation.
+
+    Reads the OUTCAR/OSZICAR in ``opt_folder_path`` and prints whether the run
+    finished cleanly along with the key results (ionic steps, final energy,
+    external pressure and elapsed time). Results are printed directly so they
+    remain visible even in silent mode, as this is user-requested key output.
+    """
+    opt_folder_path = Path(opt_folder_path)
+    outcar_path = opt_folder_path / "OUTCAR"
+
+    if not fv.validate_file(outcar_path):
+        print(f"No OUTCAR found in {opt_folder_path}. Has the calculation run?")
+        return
+
+    # number of ionic steps if the run finished cleanly, -1 otherwise
+    num_steps = vp.check_complete(outcar_path)
+    if num_steps == -1:
+        print(
+            "Optimisation did not complete cleanly (OUTCAR incomplete). "
+            "The structure may not be fully relaxed - check the calculation."
+        )
+        return
+
+    # results from the completed run
+    final_energy = vp.read_outcar_energy(outcar_path)
+    outcar_data = vp.read_outcar(outcar_path)
+    p_ext, t_elapsed = outcar_data if outcar_data is not None else (None, None)
+
+    print("\n--- Optimisation Results ---")
+    print(f"Path                : {opt_folder_path}")
+    print(f"Completed           : yes ({num_steps} ionic steps)")
+    if final_energy is not None:
+        print(f"Final energy        : {final_energy} eV")
+    if p_ext is not None:
+        print(f"External pressure   : {p_ext} kbar")
+    if t_elapsed is not None:
+        print(f"Elapsed time        : {t_elapsed} s")
+
+    # confirm the relaxed structure was written for downstream stages
+    opt_poscar = opt_folder_path / "POSCAR.Opt"
+    if opt_poscar.is_file() and opt_poscar.stat().st_size > 0:
+        print(f"Optimised structure : {opt_poscar}")
+    else:
+        print(
+            "Optimised structure : NOT written (POSCAR.Opt missing/empty) - "
+            "downstream stages will fail."
+        )
+    print("")
+
+
 def reopt_setup(
     opt_folder_path,
     incar_tag_change,
