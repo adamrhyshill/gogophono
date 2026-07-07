@@ -1,0 +1,20 @@
+SYSTEM = phonon force single point
+NCORE = 12
+NWRITE = 2
+ISMEAR = 0
+SIGMA = 0.05
+PREC = Accurate
+EDIFF = 1.0E-08
+LREAL = .FALSE.
+ALGO = Normal
+VOSKOWN = 1
+IVDW = 11
+IBRION = -1
+NSW = 0
+ISIF = 2
+ADDGRID = .TRUE.
+LASPH = .TRUE.
+
+LEPSILON = .FALSE.
+LCHARG = .FALSE.
+LWAVE = .FALSE.

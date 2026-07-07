@@ -36,7 +36,7 @@ from gogophono.io_menu.file_validation import (
     extract_label,
     parse_label,
 )
-from gogophono import status_report as sr
+from gogophono.workflow import status_report as sr
 
 # 1 eV in kJ/mol (CODATA).
 EV_TO_KJ_MOL = 96.48533212

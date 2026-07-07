@@ -5,7 +5,15 @@ setup(
     version="0.1.0",
     packages=find_packages(),
     include_package_data=True,
-    package_data={"gogophono": ["templates/*"]},
+    package_data={
+        "gogophono": [
+            "workflow_config.yaml",
+            "templates/*.sub",
+            "templates/job_scripts/*",
+            "templates/python_jobs/*.py",
+            "templates/vasp_inputs/*",
+        ]
+    },
     entry_points={"console_scripts": ["gogophono=gogophono.main:main"]},
     install_requires=[
         "ase",
@@ -19,6 +27,8 @@ setup(
         "chmpy",
         "art",
         "PyYAML",
+        "phonopy",
+        "seekpath",
     ],
     author="Adam Hill",
     description="Workflow tool for setting up phonon calculations with CLI",

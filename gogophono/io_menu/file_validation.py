@@ -5,7 +5,7 @@ import string
 from pathlib import Path
 from prompt_toolkit import prompt
 from prompt_toolkit.completion import PathCompleter
-from gogophono.output import say
+from gogophono.io_menu.output import say
 
 
 # completer to find file path

@@ -10,8 +10,17 @@ import subprocess as sp
 
 from importlib_resources import files
 
+## TODO - finish menu design
+## TODO - check phonopy working as required install
+## TODO - decide what functions and flags can be used for phonopy plots
+## TODO - discuss what options are essential
+## TODO - add to workflow menu for high throughput
 
-def phonopy_setup(disp_values, opt_folder_path, exists):
+
+def phonopy_setup(disp_values, opt_folder_path, exists, manual_params=None):
+    # manual_params is only used on the risky no-optimisation path: a tuple
+    # (encut, [ka, kb, kc]) of an un-converged ENCUT and unit-cell KPOINTS mesh
+    # supplied by the user. None means the caller has not opted into that path.
     phon_kpoints = []
     # template directory for scripts to copy
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
@@ -30,12 +39,21 @@ def phonopy_setup(disp_values, opt_folder_path, exists):
         # copy POTCAR from opt
         potcar_path = Path(opt_folder_path / "POTCAR")
         shutil.copy(potcar_path, phon_folder_path)
-        # copy INCAR from opt
-        incar_path = Path(opt_folder_path / "INCAR")
+        # build the phonon INCAR from the (user-overridable) phonon template
+        # rather than inheriting the optimisation INCAR, so force-calc settings
+        # can differ from relaxation. The converged ENCUT is carried over from
+        # the optimisation; keep the functional in INCAR_phon_* consistent with
+        # the optimisation.
+        opt_incar_data = vp.parse_incar(opt_folder_path / "INCAR")
+        encut = opt_incar_data.get("ENCUT")
+        if encut is None:
+            # fall back to the POTCAR's recommended cutoff if the opt INCAR
+            # somehow lacks ENCUT
+            _, encut = vp.get_default_cutoffs_from_potcar(
+                phon_folder_path / "POTCAR"
+            )
         phon_incar_path = Path(phon_folder_path / "INCAR")
-        shutil.copy(incar_path, phon_incar_path)
-        # change to single point
-        vp.incar_change(phon_incar_path, ["NSW"], [1])
+        vp.write_incar(phon_incar_path, encut, "INCAR", "phon")
         # copy KPOINTS from opt - divide by supercell multipliers
         kpoints_path = Path(opt_folder_path / "KPOINTS")
         phon_kpoints_path = Path(phon_folder_path / "KPOINTS")
@@ -54,21 +72,1103 @@ def phonopy_setup(disp_values, opt_folder_path, exists):
 
     else:
         print("Choose own POSCAR - risky if not optimised")
-        poscar_path = get_file_path("POSCAR for optimisation calc")
-        if validate_file(poscar_path):
-            shutil.copy(poscar_path, opt_folder_path / "POSCAR")
-            new_poscar_path = Path(opt_folder_path / "POSCAR")
-            if not vp.create_potcar(new_poscar_path):
-                print("CANNOT CREATE COMPLETE POTCAR. ABORTING")
-                return
-        else:
-            print("POSCAR does not exist. Optimisation cannot continue.")
+        poscar_path = get_file_path("POSCAR for phonopy calc")
+        if not validate_file(poscar_path):
+            print("POSCAR does not exist. Phonopy setup cannot continue.")
             return
+        # place the chosen POSCAR in the phonopy folder - the displacement
+        # command below reads it from there
+        phon_poscar_path = Path(phon_folder_path / "POSCAR")
+        shutil.copy(poscar_path, phon_poscar_path)
+        # build a matching POTCAR alongside it in the phonopy folder
+        if not vp.create_potcar(phon_poscar_path):
+            print("CANNOT CREATE COMPLETE POTCAR. ABORTING")
+            return
+        # with no prior optimisation there is no INCAR/KPOINTS to inherit
+        # (the exists branch copies these from the opt folder). Generate them
+        # from user-supplied values if the caller opted in, otherwise leave the
+        # folder without them.
+        if manual_params is None:
+            print(
+                "NOTE: no INCAR/KPOINTS generated - add these to "
+                f"{phon_folder_path} before submitting force calculations."
+            )
+        else:
+            encut, k_mesh = manual_params
+            print(
+                "*** WARNING: writing INCAR/KPOINTS from manually supplied "
+                "values. These have NOT been convergence tested and the "
+                "structure is unrelaxed - phonon frequencies may be unreliable. "
+                "***"
+            )
+            # build the INCAR from the phonon template (already a static
+            # single point: IBRION=-1, NSW=0)
+            phon_incar_path = Path(phon_folder_path / "INCAR")
+            vp.write_incar(phon_incar_path, encut, "INCAR", "phon")
+            # the user enters the unit-cell mesh; divide by the supercell
+            # multipliers so the (larger) supercell is sampled equivalently,
+            # matching the exists branch
+            phon_kpoints_path = Path(phon_folder_path / "KPOINTS")
+            for i in range(3):
+                k_val = int(k_mesh[i] / disp_values[i])
+                if k_val == 0:
+                    k_val = 1
+                phon_kpoints.append(k_val)
+            vp.write_k_points(phon_kpoints_path, phon_kpoints, "KPOINTS")
 
-    #### CHANGE NCORE!
-    ## NSW change will be needed for both methods - add outside if statement
-    # needs INCAR and KPOINTS for run without opt
-    # then needs to run phonopy command to make the displaced cells
-    # then needs to actually run phonopy calc on single points
-    # run within same job script?
-    # then extract data
+    # NOTE: this INCAR is inherited from the optimisation, so its NCORE already
+    # divides the optimisation job's rank count. When force-calc submission
+    # (phonopy menu option 4) is wired up, size resources from the *supercell*
+    # POSCAR and reset NCORE with hpc.compute_ncore(cores, nodes) before
+    # submitting, since the supercell will use a different core/node count.
+
+    # the displacement command reads POSCAR from the phonopy folder
+    phon_poscar_path = Path(phon_folder_path / "POSCAR")
+    if not phon_poscar_path.exists():
+        print(
+            f"ERROR: no POSCAR found in {phon_folder_path}; "
+            "cannot create displaced supercells."
+        )
+        return
+
+    # generate the displaced supercells from the unit cell. --pa=auto lets
+    # phonopy determine the primitive axis itself, so this step does not depend
+    # on the symmetry/standardisation step having been run first. This writes
+    # POSCAR-001..N (one per symmetry-inequivalent displacement) and
+    # phonopy_disp.yaml into the phonopy folder.
+    dim_str = f"{disp_values[0]} {disp_values[1]} {disp_values[2]}"
+    try:
+        result = sp.run(
+            ["phonopy", "-d", f"--dim={dim_str}", "--pa=auto", "-c", "POSCAR"],
+            cwd=phon_folder_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        print(
+            "ERROR: 'phonopy' command not found. "
+            "Is phonopy installed / the anaconda module loaded?"
+        )
+        return
+    except sp.CalledProcessError as e:
+        print("ERROR: phonopy failed to create displaced supercells.")
+        print(e.stderr)
+        return
+
+    # phonopy prints the supercell / displacement summary to stdout
+    print(result.stdout)
+
+    # count the displacement files produced (POSCAR-001, POSCAR-002, ...)
+    disp_files = sorted(
+        p
+        for p in phon_folder_path.glob("POSCAR-*")
+        if p.name.split("-")[-1].isdigit()
+    )
+    if not disp_files:
+        print("ERROR: phonopy did not produce any displaced supercell files.")
+        return
+    print(
+        f"Created {len(disp_files)} displaced supercell(s) in {phon_folder_path}."
+    )
+    # next: run VASP single-point on each displacement (menu option 4),
+    # then collect forces into FORCE_SETS (menu option 5)
+
+
+def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5):
+    """Reduce the optimised cell to its primitive cell using phonopy.
+
+    Runs ``phonopy --symmetry`` in the phonopy calc folder. That writes
+    ``PPOSCAR`` (the primitive cell) and ``BPOSCAR`` (the standardised
+    conventional cell) and prints the detected space group. This should be run
+    before creating displaced supercells so the primitive cell / PRIMITIVE_AXIS
+    is known when mapping the supercell back.
+
+    Returns the path to the written PPOSCAR, or None on failure.
+    """
+    # phonopy folder sits alongside the optimisation folder
+    parent_folder = Path(opt_folder_path).parent
+    phon_folder_path = Path(parent_folder / "2_phonopy_calcs")
+    os.makedirs(phon_folder_path, exist_ok=True)
+
+    phon_poscar_path = Path(phon_folder_path / "POSCAR")
+
+    # make sure a POSCAR is in place to analyse
+    if exists:
+        # copy POSCAR from opt
+        opt_poscar_path = Path(opt_folder_path / "POSCAR.Opt")
+        shutil.copy(opt_poscar_path, phon_poscar_path)
+    elif not phon_poscar_path.exists():
+        print("Choose own POSCAR - risky if not optimised")
+        poscar_path = get_file_path("POSCAR to reduce to primitive")
+        if validate_file(poscar_path):
+            shutil.copy(poscar_path, phon_poscar_path)
+        else:
+            print("POSCAR does not exist. Cannot reduce to primitive.")
+            return None
+
+    # run phonopy's symmetry finder in the phonopy folder
+    try:
+        result = sp.run(
+            ["phonopy", "--symmetry", "-c", "POSCAR", "--tolerance", str(tolerance)],
+            cwd=phon_folder_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        print(
+            "ERROR: 'phonopy' command not found. "
+            "Is phonopy installed / the anaconda module loaded?"
+        )
+        return None
+    except sp.CalledProcessError as e:
+        print("ERROR: phonopy failed to reduce the cell to primitive.")
+        print(e.stderr)
+        return None
+
+    # phonopy prints the space group and cell info to stdout - surface it
+    print(result.stdout)
+
+    pposcar_path = Path(phon_folder_path / "PPOSCAR")
+    if not pposcar_path.exists():
+        print("ERROR: phonopy did not produce a PPOSCAR primitive cell file.")
+        return None
+
+    # report the reduction so the user can sanity-check it
+    original_atoms = vp.count_atoms(phon_poscar_path)
+    primitive_atoms = vp.count_atoms(pposcar_path)
+    print(
+        f"Primitive cell written to {pposcar_path} "
+        f"({original_atoms} -> {primitive_atoms} atoms). "
+        "Standardised conventional cell written to BPOSCAR."
+    )
+    return pposcar_path
+
+
+def _submit_or_dry(sub_job_path, dry_run):
+    """Submit a job script, or in dry-run mode report it without submitting.
+
+    Dry-run leaves all the prepared inputs (folders, INCAR/KPOINTS, job scripts,
+    displacements) in place for inspection but never queues anything, so a setup
+    can be validated without spending HPC time.
+    """
+    if dry_run:
+        print(f"[DRY RUN] prepared but not submitted: {sub_job_path}")
+    else:
+        hpc.submit_job(sub_job_path)
+
+
+def phonopy_forces_submit(
+    opt_folder_path, resources=hpc.JobResources(12, "1-0", 1), dry_run=False
+):
+    """Submit static single-point VASP calculations for every phonopy displacement.
+
+    For each displaced supercell (POSCAR-XXX) produced by :func:`phonopy_setup`,
+    VASP is run once at the displaced geometry (forced static with IBRION=-1,
+    NSW=0) inside its own disp-XXX subfolder. A single job script drives all of
+    them via the run_phon_sp.py template; the forces are collected into
+    FORCE_SETS afterwards (menu option 5).
+    """
+    # template directory for the python job script
+    python_template_dir = files("gogophono") / "templates" / "python_jobs"
+
+    # phonopy folder sits alongside the optimisation folder
+    parent_folder = Path(opt_folder_path).parent
+    phon_folder_path = Path(parent_folder / "2_phonopy_calcs")
+
+    if not phon_folder_path.is_dir():
+        print(
+            f"ERROR: phonopy folder {phon_folder_path} not found. "
+            "Create displaced supercells first (option 3)."
+        )
+        return
+
+    # displacement supercells produced by 'phonopy -d'
+    disp_files = sorted(
+        p
+        for p in phon_folder_path.glob("POSCAR-*")
+        if p.name.split("-")[-1].isdigit()
+    )
+    if not disp_files:
+        print(
+            "ERROR: no displacement files (POSCAR-XXX) in "
+            f"{phon_folder_path}. Create displaced supercells first (option 3)."
+        )
+        return
+
+    # shared VASP inputs must be present
+    missing = [
+        name
+        for name in ("INCAR", "POTCAR", "KPOINTS")
+        if not (phon_folder_path / name).exists()
+    ]
+    if missing:
+        print(
+            f"ERROR: missing VASP input(s) {missing} in {phon_folder_path}. "
+            "Add them before submitting force calculations."
+        )
+        return
+
+    # force a static single point at the displaced geometry: IBRION=-1 and
+    # NSW=0 compute forces without moving any atoms
+    incar_path = Path(phon_folder_path / "INCAR")
+    vp.incar_change(incar_path, ["IBRION", "NSW"], [-1, 0])
+
+    # size cores/nodes from a displacement supercell (all are the same size) -
+    # the supercell is much larger than the unit cell, so inheriting the
+    # optimisation's resources would under-provision. No-op unless auto mode.
+    resources = hpc.resolve_resources_for_poscar(resources, disp_files[0])
+
+    # keep NCORE consistent with the (possibly auto-sized) total rank count
+    vp.incar_change(
+        incar_path,
+        ["NCORE"],
+        [hpc.compute_ncore(resources.cores, resources.nodes)],
+    )
+
+    # copy the python driver that runs VASP for each displacement
+    python_template_path = Path(python_template_dir / "run_phon_sp.py")
+    shutil.copy(python_template_path, phon_folder_path)
+
+    # write and submit the job script
+    sub_job_path = Path(phon_folder_path / "phonopy_forces_VASP.sub")
+    script_contents = hpc.write_job_script(
+        "run_phon_sp.py",
+        "VASP_phon_sp",
+        resources.cores,
+        resources.time,
+        resources.nodes,
+    )
+    with open(sub_job_path, "w") as jobscript:
+        jobscript.write(script_contents)
+
+    print(
+        f"Submitting {len(disp_files)} displacement single-point calculation(s)."
+    )
+    _submit_or_dry(sub_job_path, dry_run)
+
+
+def phonopy_force_sets(opt_folder_path):
+    """Collect the displacement forces into a FORCE_SETS file.
+
+    Runs ``phonopy -f disp-001/vasprun.xml disp-002/vasprun.xml ...`` in the
+    phonopy folder. phonopy reads the displacements from phonopy_disp.yaml and
+    the forces from each completed single point, writing FORCE_SETS (the input
+    to the force constants / band calculation). It also prints the residual
+    drift force per displacement, which is a useful symmetry sanity check.
+
+    Returns the path to FORCE_SETS, or None on failure.
+    """
+    # phonopy folder sits alongside the optimisation folder
+    parent_folder = Path(opt_folder_path).parent
+    phon_folder_path = Path(parent_folder / "2_phonopy_calcs")
+
+    if not phon_folder_path.is_dir():
+        print(
+            f"ERROR: phonopy folder {phon_folder_path} not found. "
+            "Create displaced supercells first (option 3)."
+        )
+        return None
+
+    # phonopy needs the displacement dataset it wrote at displacement time
+    if not (phon_folder_path / "phonopy_disp.yaml").exists():
+        print(
+            "ERROR: phonopy_disp.yaml not found in "
+            f"{phon_folder_path}. Create displaced supercells first (option 3)."
+        )
+        return None
+
+    # one vasprun.xml per displacement folder, in displacement order
+    disp_dirs = sorted(
+        d
+        for d in phon_folder_path.glob("disp-*")
+        if d.is_dir() and d.name.split("-")[-1].isdigit()
+    )
+    vasprun_files = [
+        str(d / "vasprun.xml")
+        for d in disp_dirs
+        if (d / "vasprun.xml").exists()
+    ]
+    if not vasprun_files:
+        print(
+            "ERROR: no disp-XXX/vasprun.xml files found in "
+            f"{phon_folder_path}. Run the force calculations first (option 4)."
+        )
+        return None
+
+    # warn if some displacements are missing a result - phonopy will reject a
+    # count that does not match phonopy_disp.yaml, but flag it early with context
+    n_disp = len(
+        [
+            p
+            for p in phon_folder_path.glob("POSCAR-*")
+            if p.name.split("-")[-1].isdigit()
+        ]
+    )
+    if n_disp and len(vasprun_files) != n_disp:
+        print(
+            f"WARNING: found {len(vasprun_files)} vasprun.xml file(s) but "
+            f"{n_disp} displacement(s). Some force calculations may not have "
+            "finished - FORCE_SETS will be incomplete or rejected."
+        )
+
+    # run the force collection in the phonopy folder
+    try:
+        result = sp.run(
+            ["phonopy", "-f", *vasprun_files],
+            cwd=phon_folder_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        print(
+            "ERROR: 'phonopy' command not found. "
+            "Is phonopy installed / the anaconda module loaded?"
+        )
+        return None
+    except sp.CalledProcessError as e:
+        print("ERROR: phonopy failed to create FORCE_SETS.")
+        print(e.stderr)
+        return None
+
+    # phonopy prints the per-displacement drift forces to stdout - surface them
+    print(result.stdout)
+
+    force_sets_path = Path(phon_folder_path / "FORCE_SETS")
+    if not force_sets_path.exists():
+        print("ERROR: phonopy did not produce a FORCE_SETS file.")
+        return None
+
+    print(
+        f"FORCE_SETS written to {force_sets_path} "
+        f"from {len(vasprun_files)} displacement(s)."
+    )
+    return force_sets_path
+
+
+def _phon_folder(opt_folder_path):
+    """The 2_phonopy_calcs folder that sits alongside the optimisation folder."""
+    return Path(Path(opt_folder_path).parent / "2_phonopy_calcs")
+
+
+def _require_postprocess_inputs(phon_folder_path):
+    """Check the folder, phonopy_disp.yaml and FORCE_SETS are all present.
+
+    These are what phonopy-load needs to rebuild the force constants for any
+    post-processing (bands, DOS, thermal properties). Returns True if ready.
+    """
+    if not phon_folder_path.is_dir():
+        print(
+            f"ERROR: phonopy folder {phon_folder_path} not found. "
+            "Create displaced supercells first (option 3)."
+        )
+        return False
+    if not (phon_folder_path / "phonopy_disp.yaml").exists():
+        print(
+            "ERROR: phonopy_disp.yaml not found in "
+            f"{phon_folder_path}. Create displaced supercells first (option 3)."
+        )
+        return False
+    if not (phon_folder_path / "FORCE_SETS").exists():
+        print(
+            "ERROR: FORCE_SETS not found in "
+            f"{phon_folder_path}. Create force sets first (option 5)."
+        )
+        return False
+    return True
+
+
+def _run_phonopy_load(phon_folder_path, args, action):
+    """Run ``phonopy-load phonopy_disp.yaml <args>`` in the phonopy folder.
+
+    phonopy-load rebuilds the force constants from phonopy_disp.yaml + FORCE_SETS,
+    so the supercell size and primitive axis do not need to be re-specified. The
+    non-analytical term correction is switched on automatically when a BORN file
+    is present. Plotting runs headless (matplotlib Agg backend) so it works over
+    SSH without a display. Returns phonopy's stdout, or None on failure.
+    """
+    cmd = ["phonopy-load", "phonopy_disp.yaml"]
+    # include LO-TO splitting when Born charges / dielectric are available
+    if (phon_folder_path / "BORN").exists():
+        cmd.append("--nac")
+    cmd += args
+
+    # force a non-interactive matplotlib backend for the -p/-s plotting
+    env = dict(os.environ, MPLBACKEND="Agg")
+
+    try:
+        result = sp.run(
+            cmd,
+            cwd=phon_folder_path,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    except FileNotFoundError:
+        print(
+            "ERROR: 'phonopy-load' command not found. "
+            "Is phonopy installed / the anaconda module loaded?"
+        )
+        return None
+    except sp.CalledProcessError as e:
+        print(f"ERROR: phonopy failed to {action}.")
+        print(e.stderr)
+        return None
+
+    print(result.stdout)
+    return result.stdout
+
+
+def _mesh_args(mesh):
+    """phonopy-load --mesh arguments from a 3-element mesh (nargs='+')."""
+    return ["--mesh", str(mesh[0]), str(mesh[1]), str(mesh[2])]
+
+
+def phonopy_band_plot(opt_folder_path):
+    """Plot the phonon band structure along an automatic high-symmetry path.
+
+    Runs ``phonopy-load phonopy_disp.yaml --band auto -p -s``, which writes
+    band.yaml and saves band.pdf. The automatic path uses seekpath. Returns the
+    band.yaml path, or None on failure.
+    """
+    phon = _phon_folder(opt_folder_path)
+    if not _require_postprocess_inputs(phon):
+        return None
+
+    if _run_phonopy_load(
+        phon, ["--band", "auto", "-p", "-s"], "generate the band structure"
+    ) is None:
+        return None
+
+    band_yaml = Path(phon / "band.yaml")
+    if not band_yaml.exists():
+        print("ERROR: phonopy did not produce band.yaml.")
+        return None
+
+    band_pdf = Path(phon / "band.pdf")
+    plot_note = f" Plot saved to {band_pdf}." if band_pdf.exists() else ""
+    print(f"Band structure written to {band_yaml}.{plot_note}")
+    return band_yaml
+
+
+def phonopy_dos_plot(opt_folder_path, mesh=(20, 20, 20)):
+    """Plot the total phonon density of states.
+
+    Runs ``phonopy-load phonopy_disp.yaml --mesh <m> --dos -p -s``, which writes
+    total_dos.dat and saves total_dos.pdf. Returns the total_dos.dat path, or
+    None on failure.
+    """
+    phon = _phon_folder(opt_folder_path)
+    if not _require_postprocess_inputs(phon):
+        return None
+
+    if _run_phonopy_load(
+        phon, [*_mesh_args(mesh), "--dos", "-p", "-s"], "plot the phonon DOS"
+    ) is None:
+        return None
+
+    dos_dat = Path(phon / "total_dos.dat")
+    if not dos_dat.exists():
+        print("ERROR: phonopy did not produce total_dos.dat.")
+        return None
+
+    dos_pdf = Path(phon / "total_dos.pdf")
+    plot_note = f" Plot saved to {dos_pdf}." if dos_pdf.exists() else ""
+    print(f"Total DOS written to {dos_dat}.{plot_note}")
+    return dos_dat
+
+
+def phonopy_pdos_plot(opt_folder_path, mesh=(20, 20, 20)):
+    """Plot the projected (atom-resolved) phonon density of states.
+
+    Runs ``phonopy-load phonopy_disp.yaml --mesh <m> --pdos auto -p -s``. The
+    ``auto`` grouping projects onto symmetry-equivalent atom sets. Writes
+    projected_dos.dat and a plot pdf. Returns the projected_dos.dat path, or
+    None on failure.
+    """
+    phon = _phon_folder(opt_folder_path)
+    if not _require_postprocess_inputs(phon):
+        return None
+
+    if _run_phonopy_load(
+        phon, [*_mesh_args(mesh), "--pdos", "auto", "-p", "-s"], "plot the projected DOS"
+    ) is None:
+        return None
+
+    pdos_dat = Path(phon / "projected_dos.dat")
+    if not pdos_dat.exists():
+        print("ERROR: phonopy did not produce projected_dos.dat.")
+        return None
+
+    # phonopy saves the projected-DOS plot to partial_dos.pdf
+    pdos_pdf = Path(phon / "partial_dos.pdf")
+    plot_note = f" Plot saved to {pdos_pdf}." if pdos_pdf.exists() else ""
+    print(f"Projected DOS written to {pdos_dat}.{plot_note}")
+    return pdos_dat
+
+
+def phonopy_thermal_properties(opt_folder_path, mesh=(20, 20, 20)):
+    """Compute the thermal properties (free energy, entropy, heat capacity).
+
+    Runs ``phonopy-load phonopy_disp.yaml --mesh <m> -t -p -s``, which writes
+    thermal_properties.yaml (Helmholtz free energy, entropy and constant-volume
+    heat capacity vs temperature over phonopy's default 0-1000 K range) and
+    saves thermal_properties.pdf. Returns the yaml path, or None on failure.
+    """
+    phon = _phon_folder(opt_folder_path)
+    if not _require_postprocess_inputs(phon):
+        return None
+
+    if _run_phonopy_load(
+        phon, [*_mesh_args(mesh), "-t", "-p", "-s"], "compute thermal properties"
+    ) is None:
+        return None
+
+    thermal_yaml = Path(phon / "thermal_properties.yaml")
+    if not thermal_yaml.exists():
+        print("ERROR: phonopy did not produce thermal_properties.yaml.")
+        return None
+
+    thermal_pdf = Path(phon / "thermal_properties.pdf")
+    plot_note = f" Plot saved to {thermal_pdf}." if thermal_pdf.exists() else ""
+    print(f"Thermal properties written to {thermal_yaml}.{plot_note}")
+    return thermal_yaml
+
+
+def phonopy_irreps(opt_folder_path, qpoint=(0, 0, 0)):
+    """Label the phonon modes at a q-point by their irreducible representation.
+
+    Runs ``phonopy-load phonopy_disp.yaml --irreps "qx qy qz"`` (Gamma by
+    default), which assigns each mode a symmetry label and writes irreps.yaml -
+    useful for mode assignment and IR/Raman activity. Returns the irreps.yaml
+    path, or None on failure.
+    """
+    phon = _phon_folder(opt_folder_path)
+    if not _require_postprocess_inputs(phon):
+        return None
+
+    # phonopy takes the q-point as a single space-separated string ("0 0 0")
+    q_str = f"{qpoint[0]} {qpoint[1]} {qpoint[2]}"
+    if _run_phonopy_load(
+        phon,
+        ["--irreps", q_str],
+        f"determine irreducible representations at q=({q_str})",
+    ) is None:
+        return None
+
+    irreps_yaml = Path(phon / "irreps.yaml")
+    if not irreps_yaml.exists():
+        print("ERROR: phonopy did not produce irreps.yaml.")
+        return None
+
+    print(f"Irreducible representations written to {irreps_yaml}.")
+    return irreps_yaml
+
+
+def phonopy_born_submit(
+    opt_folder_path, resources=hpc.JobResources(12, "1-0", 1), dry_run=False
+):
+    """Submit the DFPT calculation that yields the dielectric tensor and Born charges.
+
+    Sets up a ``born_calc`` subfolder with the phonon unit cell and a static
+    DFPT INCAR (LEPSILON=.TRUE., IBRION=-1, NSW=0, LREAL=.FALSE.) that makes VASP
+    compute the macroscopic dielectric tensor and Born effective charges. The
+    BORN file is generated from the result afterwards (option 7). Only needed for
+    polar/insulating systems where LO-TO splitting matters.
+    """
+    python_template_dir = files("gogophono") / "templates" / "python_jobs"
+
+    phon_folder_path = _phon_folder(opt_folder_path)
+    if not phon_folder_path.is_dir():
+        print(
+            f"ERROR: phonopy folder {phon_folder_path} not found. "
+            "Create displaced supercells first (option 3)."
+        )
+        return
+
+    # the DFPT run needs the same unit-cell inputs as the force calculations
+    missing = [
+        name
+        for name in ("POSCAR", "POTCAR", "INCAR", "KPOINTS")
+        if not (phon_folder_path / name).exists()
+    ]
+    if missing:
+        print(
+            f"ERROR: missing VASP input(s) {missing} in {phon_folder_path}. "
+            "Set up the displaced supercells first (option 3)."
+        )
+        return
+
+    born_folder_path = Path(phon_folder_path / "born_calc")
+    os.makedirs(born_folder_path, exist_ok=True)
+
+    # copy the unit-cell inputs across
+    for name in ("POSCAR", "POTCAR", "KPOINTS", "INCAR"):
+        shutil.copy(phon_folder_path / name, born_folder_path / name)
+
+    # switch the INCAR to a static DFPT dielectric + Born-charge calculation.
+    # LEPSILON needs LREAL=.FALSE.; IBRION=-1/NSW=0 keep it a single static step.
+    born_incar_path = Path(born_folder_path / "INCAR")
+    vp.incar_change(
+        born_incar_path,
+        ["LEPSILON", "IBRION", "NSW", "LREAL"],
+        [".TRUE.", -1, 0, ".FALSE."],
+    )
+
+    # size cores/nodes from the unit cell (no-op unless auto mode), reset NCORE
+    resources = hpc.resolve_resources_for_poscar(
+        resources, born_folder_path / "POSCAR"
+    )
+    vp.incar_change(
+        born_incar_path,
+        ["NCORE"],
+        [hpc.compute_ncore(resources.cores, resources.nodes)],
+    )
+
+    # copy the single-run driver and submit
+    python_template_path = Path(python_template_dir / "run_phon_born.py")
+    shutil.copy(python_template_path, born_folder_path)
+
+    sub_job_path = Path(born_folder_path / "phonopy_born_VASP.sub")
+    script_contents = hpc.write_job_script(
+        "run_phon_born.py",
+        "VASP_phon_born",
+        resources.cores,
+        resources.time,
+        resources.nodes,
+    )
+    with open(sub_job_path, "w") as jobscript:
+        jobscript.write(script_contents)
+
+    print(f"Submitting DFPT dielectric/Born-charge calculation in {born_folder_path}.")
+    _submit_or_dry(sub_job_path, dry_run)
+
+
+def phonopy_born_generate(opt_folder_path):
+    """Generate the BORN file from a completed DFPT calculation.
+
+    Runs ``phonopy-vasp-born`` on born_calc/vasprun.xml (with --pa=auto to match
+    the primitive cell used for the displacements) and writes the result to a
+    BORN file in the phonopy folder, where phonopy-load picks it up for the
+    non-analytical term correction. Returns the BORN path, or None on failure.
+    """
+    phon_folder_path = _phon_folder(opt_folder_path)
+    born_folder_path = Path(phon_folder_path / "born_calc")
+
+    vasprun_path = Path(born_folder_path / "vasprun.xml")
+    if not vasprun_path.exists():
+        print(
+            f"ERROR: {vasprun_path} not found. "
+            "Run the DFPT dielectric/Born-charge calculation first (option 6)."
+        )
+        return None
+
+    # confirm the DFPT run actually finished before trusting its output
+    if vp.check_complete(born_folder_path / "OUTCAR") == -1:
+        print(
+            "ERROR: the DFPT calculation in "
+            f"{born_folder_path} did not complete cleanly; not generating BORN."
+        )
+        return None
+
+    # phonopy-vasp-born reads vasprun.xml and prints the BORN file to stdout
+    try:
+        result = sp.run(
+            ["phonopy-vasp-born", "--pa=auto", "vasprun.xml"],
+            cwd=born_folder_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        print(
+            "ERROR: 'phonopy-vasp-born' command not found. "
+            "Is phonopy installed / the anaconda module loaded?"
+        )
+        return None
+    except sp.CalledProcessError as e:
+        print("ERROR: phonopy-vasp-born failed to generate the BORN data.")
+        print(e.stderr)
+        return None
+
+    born_path = Path(phon_folder_path / "BORN")
+    with open(born_path, "w") as born_file:
+        born_file.write(result.stdout)
+
+    print(
+        f"BORN file written to {born_path}. It will be used automatically for "
+        "LO-TO splitting in the band/DOS steps."
+    )
+    return born_path
+
+
+# --- Quasi-harmonic approximation (QHA) ------------------------------------
+# The QHA needs phonons at several lattice volumes. The three stages below map
+# to the QHA sub-menu: (1) scale the optimised cell to each volume and submit
+# its energy calculation, (2) build displacements and submit force calcs per
+# volume, (3) collect FORCE_SETS + thermal properties, assemble the E-V curve
+# and run phonopy-qha.
+
+
+def _qha_folder(opt_folder_path):
+    """The 3_qha_calcs folder that sits alongside the optimisation folder."""
+    return Path(Path(opt_folder_path).parent / "3_qha_calcs")
+
+
+def _qha_vol_dirs(qha_folder):
+    """Volume folders in strain order (the vol_NN_ index prefix sorts them)."""
+    return sorted(d for d in qha_folder.glob("vol_*") if d.is_dir())
+
+
+def _qha_volume_energy(vol_dir):
+    """Final static/relaxed energy (eV) for a QHA volume, or None if incomplete.
+
+    A static single point (run_single.py) leaves OUTCAR in the volume folder; a
+    fixed-volume relaxation (run_opt.py) runs in Opt-XXX subfolders, so the last
+    one holds the converged energy.
+    """
+    energy = vp.read_outcar_energy(vol_dir / "OUTCAR")
+    if energy is not None:
+        return energy
+    opt_dirs = sorted(d for d in vol_dir.glob("Opt-*") if d.is_dir())
+    for d in reversed(opt_dirs):
+        energy = vp.read_outcar_energy(d / "OUTCAR")
+        if energy is not None:
+            return energy
+    return None
+
+
+def phonopy_qha_setup(
+    opt_folder_path,
+    strains,
+    relax,
+    resources=hpc.JobResources(12, "1-0", 1),
+    dry_run=False,
+):
+    """QHA stage 1: create volume-scaled cells and submit their energy calcs.
+
+    Each strain (percent volume change about the optimised cell) gets a vol_NN
+    folder. With relax=True a fixed-volume ISIF=4 relaxation is submitted (ions +
+    cell shape relax, volume held) - appropriate for low-symmetry/molecular
+    systems; with relax=False a static single point is submitted - fine for
+    high-symmetry metals/ionic solids. The optimised POSCAR/POTCAR/KPOINTS and
+    converged ENCUT are reused.
+    """
+    try:
+        from ase.io import read as ase_read, write as ase_write
+    except ImportError:
+        print("ERROR: ASE is required for QHA volume scaling but is not installed.")
+        return
+
+    python_template_dir = files("gogophono") / "templates" / "python_jobs"
+    parent = Path(opt_folder_path).parent
+    qha_folder = _qha_folder(opt_folder_path)
+    os.makedirs(qha_folder, exist_ok=True)
+
+    # source optimised structure + inputs
+    src_poscar = Path(opt_folder_path / "POSCAR.Opt")
+    if not src_poscar.exists():
+        src_poscar = Path(parent / "2_phonopy_calcs" / "POSCAR")
+    src_potcar = Path(opt_folder_path / "POTCAR")
+    src_kpoints = Path(opt_folder_path / "KPOINTS")
+    if not src_poscar.exists() or not src_potcar.exists():
+        print(
+            "ERROR: need an optimised POSCAR (POSCAR.Opt) and POTCAR in "
+            f"{opt_folder_path}. Run the optimisation first."
+        )
+        return
+
+    # converged plane-wave cutoff (fall back to the POTCAR recommendation)
+    encut = vp.parse_incar(opt_folder_path / "INCAR").get("ENCUT")
+    if encut is None:
+        _, encut = vp.get_default_cutoffs_from_potcar(src_potcar)
+
+    base_atoms = ase_read(str(src_poscar), format="vasp")
+    driver = "run_opt.py" if relax else "run_single.py"
+
+    for i, strain in enumerate(strains):
+        vol_dir = Path(qha_folder / f"vol_{i:02d}_{strain:+.2f}")
+        os.makedirs(vol_dir, exist_ok=True)
+
+        # isotropic scaling to the target volume strain
+        f_lin = (1.0 + strain / 100.0) ** (1.0 / 3.0)
+        atoms = base_atoms.copy()
+        atoms.set_cell(base_atoms.cell * f_lin, scale_atoms=True)
+        ase_write(
+            str(vol_dir / "POSCAR"), atoms, format="vasp", direct=True, sort=False
+        )
+
+        shutil.copy(src_potcar, vol_dir / "POTCAR")
+        if src_kpoints.exists():
+            shutil.copy(src_kpoints, vol_dir / "KPOINTS")
+
+        # INCAR: fixed-volume relaxation or static single point
+        incar_path = Path(vol_dir / "INCAR")
+        if relax:
+            vp.write_incar(incar_path, encut, "INCAR", "opt")
+            # ISIF=4 relaxes ions and cell shape at fixed volume
+            vp.incar_change(incar_path, ["ISIF", "IBRION", "NSW"], [4, 2, 60])
+        else:
+            vp.write_incar(incar_path, encut, "INCAR", "phon")
+
+        res = hpc.resolve_resources_for_poscar(resources, vol_dir / "POSCAR")
+        vp.incar_change(
+            incar_path, ["NCORE"], [hpc.compute_ncore(res.cores, res.nodes)]
+        )
+
+        shutil.copy(python_template_dir / driver, vol_dir)
+        sub_job_path = Path(vol_dir / "qha_vol_VASP.sub")
+        script_contents = hpc.write_job_script(
+            driver, f"QHA_vol_{i:02d}", res.cores, res.time, res.nodes
+        )
+        with open(sub_job_path, "w") as jobscript:
+            jobscript.write(script_contents)
+        _submit_or_dry(sub_job_path, dry_run)
+
+    verb = "Prepared" if dry_run else "Submitted"
+    mode_str = "fixed-volume relaxation" if relax else "static single point"
+    print(
+        f"{verb} {len(strains)} QHA volume calculation(s) ({mode_str}) in "
+        f"{qha_folder}."
+    )
+
+
+def phonopy_qha_phonons(
+    opt_folder_path,
+    disp_values,
+    resources=hpc.JobResources(12, "1-0", 1),
+    dry_run=False,
+):
+    """QHA stage 2: build displacements per volume and submit the force calcs.
+
+    Uses the relaxed cell (POSCAR.Opt) if a relaxation produced one, else the
+    scaled POSCAR. Displacements are built in a vol_NN/phonon subfolder with
+    --pa=auto and a static phonon INCAR, and the force single points are
+    submitted (one job per volume).
+    """
+    qha_folder = _qha_folder(opt_folder_path)
+    if not qha_folder.is_dir():
+        print(f"ERROR: {qha_folder} not found. Run QHA stage 1 first.")
+        return
+    vol_dirs = _qha_vol_dirs(qha_folder)
+    if not vol_dirs:
+        print(f"ERROR: no vol_NN folders in {qha_folder}. Run QHA stage 1 first.")
+        return
+
+    python_template_dir = files("gogophono") / "templates" / "python_jobs"
+    dim_str = f"{disp_values[0]} {disp_values[1]} {disp_values[2]}"
+
+    submitted = 0
+    for vol_dir in vol_dirs:
+        # prefer the relaxed structure; fall back to the scaled cell
+        source_poscar = Path(vol_dir / "POSCAR.Opt")
+        if not source_poscar.exists():
+            source_poscar = Path(vol_dir / "POSCAR")
+        if not source_poscar.exists():
+            print(f"WARNING: no POSCAR in {vol_dir.name}, skipping.")
+            continue
+
+        phon_dir = Path(vol_dir / "phonon")
+        os.makedirs(phon_dir, exist_ok=True)
+        shutil.copy(source_poscar, phon_dir / "POSCAR")
+        shutil.copy(vol_dir / "POTCAR", phon_dir / "POTCAR")
+        # supercell KPOINTS: divide the unit-cell mesh by the supercell size
+        if (vol_dir / "KPOINTS").exists():
+            unit_kpoints = vp.parse_k_points(vol_dir / "KPOINTS")
+            phon_kpoints = []
+            for j in range(3):
+                k_val = int(unit_kpoints[j] / disp_values[j])
+                phon_kpoints.append(max(1, k_val))
+            vp.write_k_points(Path(phon_dir / "KPOINTS"), phon_kpoints, "KPOINTS")
+
+        # static phonon INCAR at the same ENCUT
+        encut = vp.parse_incar(vol_dir / "INCAR").get("ENCUT")
+        if encut is None:
+            _, encut = vp.get_default_cutoffs_from_potcar(phon_dir / "POTCAR")
+        phon_incar_path = Path(phon_dir / "INCAR")
+        vp.write_incar(phon_incar_path, encut, "INCAR", "phon")
+
+        # create displacements
+        try:
+            sp.run(
+                ["phonopy", "-d", f"--dim={dim_str}", "--pa=auto", "-c", "POSCAR"],
+                cwd=phon_dir,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError:
+            print(
+                "ERROR: 'phonopy' command not found. "
+                "Is phonopy installed / the anaconda module loaded?"
+            )
+            return
+        except sp.CalledProcessError as e:
+            print(f"ERROR: phonopy failed to create displacements in {vol_dir.name}.")
+            print(e.stderr)
+            continue
+
+        disp_files = sorted(
+            p for p in phon_dir.glob("POSCAR-*") if p.name.split("-")[-1].isdigit()
+        )
+        if not disp_files:
+            print(f"ERROR: no displacements produced in {vol_dir.name}, skipping.")
+            continue
+
+        res = hpc.resolve_resources_for_poscar(resources, disp_files[0])
+        vp.incar_change(
+            phon_incar_path, ["NCORE"], [hpc.compute_ncore(res.cores, res.nodes)]
+        )
+
+        shutil.copy(python_template_dir / "run_phon_sp.py", phon_dir)
+        sub_job_path = Path(phon_dir / "qha_forces_VASP.sub")
+        script_contents = hpc.write_job_script(
+            "run_phon_sp.py", f"QHA_ph_{vol_dir.name}", res.cores, res.time, res.nodes
+        )
+        with open(sub_job_path, "w") as jobscript:
+            jobscript.write(script_contents)
+        print(f"{vol_dir.name}: {len(disp_files)} displacement(s).")
+        _submit_or_dry(sub_job_path, dry_run)
+        submitted += 1
+
+    verb = "Prepared" if dry_run else "Submitted"
+    print(f"{verb} phonon force jobs for {submitted} volume(s).")
+
+
+def phonopy_qha_process(opt_folder_path, mesh=(20, 20, 20)):
+    """QHA stage 3: collect per-volume thermal properties and run phonopy-qha.
+
+    For each volume: collects the displacement forces into FORCE_SETS, computes
+    thermal_properties.yaml on the given mesh, and records the cell volume and
+    static/relaxed energy. Then assembles e-v.dat and runs phonopy-qha, which
+    fits the equation of state and writes thermal expansion, bulk modulus, Gibbs
+    free energy and Cp vs temperature (with plots). Returns the QHA folder.
+    """
+    try:
+        from ase.io import read as ase_read
+    except ImportError:
+        print("ERROR: ASE is required for QHA but is not installed.")
+        return None
+
+    qha_folder = _qha_folder(opt_folder_path)
+    vol_dirs = _qha_vol_dirs(qha_folder)
+    if not vol_dirs:
+        print(f"ERROR: no vol_NN folders in {qha_folder}. Run QHA stages 1-2 first.")
+        return None
+
+    ev_rows = []  # (volume, energy) in volume-folder order
+    thermal_files = []  # thermal_properties.yaml paths, same order as ev_rows
+
+    for vol_dir in vol_dirs:
+        phon_dir = Path(vol_dir / "phonon")
+        if not (phon_dir / "phonopy_disp.yaml").exists():
+            print(f"WARNING: {vol_dir.name} has no phonon displacements; skipping.")
+            continue
+
+        # 1) FORCE_SETS from the displacement runs
+        disp_dirs = sorted(
+            d
+            for d in phon_dir.glob("disp-*")
+            if d.is_dir() and d.name.split("-")[-1].isdigit()
+        )
+        vaspruns = [
+            str(d / "vasprun.xml") for d in disp_dirs if (d / "vasprun.xml").exists()
+        ]
+        if not vaspruns:
+            print(f"WARNING: {vol_dir.name} has no completed force runs; skipping.")
+            continue
+        try:
+            sp.run(
+                ["phonopy", "-f", *vaspruns],
+                cwd=phon_dir,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError:
+            print(
+                "ERROR: 'phonopy' command not found. "
+                "Is phonopy installed / the anaconda module loaded?"
+            )
+            return None
+        except sp.CalledProcessError as e:
+            print(f"ERROR: force-set collection failed in {vol_dir.name}.")
+            print(e.stderr)
+            continue
+
+        # 2) thermal properties on the mesh
+        if (
+            _run_phonopy_load(
+                phon_dir,
+                [*_mesh_args(mesh), "-t"],
+                f"compute thermal properties for {vol_dir.name}",
+            )
+            is None
+        ):
+            continue
+        thermal_yaml = Path(phon_dir / "thermal_properties.yaml")
+        if not thermal_yaml.exists():
+            print(f"WARNING: no thermal_properties.yaml for {vol_dir.name}; skipping.")
+            continue
+
+        # 3) E-V point: the phonon cell's volume + its completed energy
+        energy = _qha_volume_energy(vol_dir)
+        if energy is None:
+            print(
+                f"WARNING: no completed energy for {vol_dir.name} "
+                "(volume calc unfinished?); skipping."
+            )
+            continue
+        volume = ase_read(str(phon_dir / "POSCAR"), format="vasp").get_volume()
+
+        ev_rows.append((volume, energy))
+        thermal_files.append(str(thermal_yaml))
+
+    if len(ev_rows) < 5:
+        print(
+            f"ERROR: only {len(ev_rows)} usable volume(s); phonopy-qha needs at "
+            "least ~5 for a stable equation-of-state fit. Check the volume and "
+            "force calculations completed."
+        )
+        return None
+
+    # e-v.dat: one 'volume energy' row per volume, in the same order as the
+    # thermal_properties.yaml arguments below
+    ev_path = Path(qha_folder / "e-v.dat")
+    with open(ev_path, "w") as ev_file:
+        for volume, energy in ev_rows:
+            ev_file.write(f"{volume:.8f} {energy:.8f}\n")
+
+    cmd = [
+        "phonopy-qha",
+        "-p",
+        "-s",
+        "e-v.dat",
+        *[os.path.relpath(t, qha_folder) for t in thermal_files],
+    ]
+    env = dict(os.environ, MPLBACKEND="Agg")
+    try:
+        result = sp.run(
+            cmd, cwd=qha_folder, check=True, capture_output=True, text=True, env=env
+        )
+    except FileNotFoundError:
+        print(
+            "ERROR: 'phonopy-qha' command not found. "
+            "Is phonopy installed / the anaconda module loaded?"
+        )
+        return None
+    except sp.CalledProcessError as e:
+        print("ERROR: phonopy-qha failed.")
+        print(e.stderr)
+        return None
+
+    print(result.stdout)
+    print(
+        f"QHA complete in {qha_folder} from {len(ev_rows)} volume(s): thermal "
+        "expansion, bulk modulus, Gibbs energy and Cp vs temperature written "
+        "(with plots)."
+    )
+    return qha_folder

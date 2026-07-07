@@ -7,7 +7,7 @@ import math
 import time
 import numpy as np
 import gogophono.tools.vasp_parse as vp
-from gogophono.config import config
+from gogophono.io_menu.config import config
 
 # Default values.
 input_files_dir = None

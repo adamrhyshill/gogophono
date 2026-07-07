@@ -23,11 +23,13 @@ def ensure_user_templates():
     # Package default templates
     pkg_dir = files("gogophono") / "templates" / "vasp_inputs"
 
-    # Populate only if empty
-    if not any(user_dir.iterdir()):
-        for f in pkg_dir.iterdir():
-            if f.is_file():
-                shutil.copy(f, user_dir)
+    # Copy across any packaged template the user does not already have. This is
+    # per-file (not all-or-nothing) so newly shipped templates - e.g. the
+    # INCAR_phon_* force-calc templates - reach existing installs, while a
+    # user's edited copies are never overwritten.
+    for f in pkg_dir.iterdir():
+        if f.is_file() and not (user_dir / f.name).exists():
+            shutil.copy(f, user_dir)
 
     return user_dir
 
@@ -52,8 +54,8 @@ def ensure_user_workflow_config():
     # User config file
     user_config = user_dir / "workflow_config.yaml"
 
-    # Package default config
-    default_config = Path(__file__).parent / "workflow_config.yaml"
+    # Package default config (lives in the package root, one level up from io_menu)
+    default_config = Path(__file__).parent.parent / "workflow_config.yaml"
 
     # Copy default only if user does not have one
     if not user_config.exists():

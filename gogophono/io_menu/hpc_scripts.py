@@ -4,8 +4,8 @@ import math
 import os
 import sys
 import subprocess as sp
-from gogophono.config import get_config, get_system_name
-from gogophono.output import say
+from gogophono.io_menu.config import get_config, get_system_name
+from gogophono.io_menu.output import say
 import re
 
 
@@ -101,6 +101,28 @@ def estimate_cores_nodes(n_atoms):
     # needs more memory than one node holds -> spread across whole nodes
     nodes = min(max_nodes, math.ceil(cores_needed / cores_per_node))
     return cores_per_node, nodes
+
+
+def compute_ncore(cores, nodes=1):
+    """VASP ``NCORE`` for a job of ``cores`` tasks-per-node across ``nodes`` nodes.
+
+    ``NCORE`` must divide the total MPI rank count (``cores * nodes``) or VASP
+    aborts before it starts with::
+
+        M_divide: can not subdivide  N nodes by  M
+
+    Using the per-node task count as ``NCORE`` makes ``NPAR`` equal the node
+    count and keeps memory per rank low (each rank holds ~1/NCORE of the data),
+    which is exactly what the memory-driven auto-sizer wants. The final divisor
+    check guards against hand-entered core/node counts that don't line up.
+    """
+    cores = max(1, int(cores))
+    nodes = max(1, int(nodes))
+    total = cores * nodes
+    ncore = min(cores, total)
+    while total % ncore != 0:
+        ncore -= 1
+    return ncore
 
 
 def _walltime_to_minutes(walltime):
@@ -237,9 +259,11 @@ def prompt_job_resources():
     # sizing per structure reduces out-of-memory failures and saves re-entering
     # the same walltime for every run
     while True:
-        auto = input(
-            "Auto-configure job resources (cores, nodes, walltime)? (Y/n): "
-        ).strip().lower()
+        auto = (
+            input("Auto-configure job resources (cores, nodes, walltime)? (Y/n): ")
+            .strip()
+            .lower()
+        )
         if auto in ("", "y", "yes"):
             walltime = _resource_model().get("default_walltime", "1-00:00:00")
             return JobResources(cores=0, time=walltime, nodes=0, auto=True)

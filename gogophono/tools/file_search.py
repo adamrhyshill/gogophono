@@ -1,6 +1,6 @@
 import pathlib
 
-from gogophono.output import say
+from gogophono.io_menu.output import say
 
 
 def find_files(dir_read, string_search):

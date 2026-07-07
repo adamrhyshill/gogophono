@@ -9,7 +9,7 @@ from gogophono.tools.file_search import find_files
 
 
 from gogophono.io_menu.file_validation import get_file_path
-from gogophono.output import say
+from gogophono.io_menu.output import say
 
 ## script to convert between common filetypes using ASE
 ## intended to copy code into ichor for new options

@@ -5,9 +5,9 @@ from pathlib import Path
 from gogophono.io_menu.file_validation import validate_file
 import gogophono.tools.vasp_parse as vp
 import gogophono.io_menu.hpc_scripts as hpc
-from gogophono.config import get_template_dir
-from gogophono.output import say
-from gogophono.mode import get_struct_mode
+from gogophono.io_menu.config import get_template_dir
+from gogophono.io_menu.output import say
+from gogophono.io_menu.mode import get_struct_mode
 import pandas as pd
 import subprocess as sp
 from importlib_resources import files
@@ -54,6 +54,14 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
             # size cores/nodes from the structure (no-op unless auto-sizing was
             # requested)
             resources = hpc.resolve_resources_for_poscar(resources, new_poscar_path)
+            # match NCORE in the copied template INCAR to the resolved cores so
+            # it divides the total MPI ranks (cores * nodes); otherwise VASP
+            # aborts with "M_divide: can not subdivide N nodes by M".
+            vp.incar_change(
+                conv_folder_path / "INCAR",
+                ["NCORE"],
+                [hpc.compute_ncore(resources.cores, resources.nodes)],
+            )
             # define jobscript path
             sub_job_path = Path(conv_folder_path / "convergence_python_VASP.sub")
             # create jobscript contents

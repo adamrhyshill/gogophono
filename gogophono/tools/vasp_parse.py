@@ -6,9 +6,9 @@ import shutil
 import argparse
 from pathlib import Path
 from gogophono.io_menu.file_validation import validate_file
-from gogophono.config import get_config
-from gogophono.config import get_template_dir
-from gogophono.mode import get_struct_mode
+from gogophono.io_menu.config import get_config
+from gogophono.io_menu.config import get_template_dir
+from gogophono.io_menu.mode import get_struct_mode
 
 from importlib_resources import files
 
@@ -831,7 +831,7 @@ def write_k_points(path, k_points, name):
     k_file.write("0  0  0 \n")
 
 
-def write_incar(path, cutoff, name, stage, cores=12):
+def write_incar(path, cutoff, name, stage, cores=12, nodes=1):
     # operation mode ('mol'/'mat') comes from the central control point
     mode = get_struct_mode()
     # template directory for scripts to copy
@@ -847,6 +847,12 @@ def write_incar(path, cutoff, name, stage, cores=12):
             template_incar_path = Path(template_dir / "INCAR_opt_mol")
         elif mode == "mat":
             template_incar_path = Path(template_dir / "INCAR_opt_mat")
+    elif stage == "phon":
+        # static single-point INCAR for phonopy force calculations
+        if mode == "mol":
+            template_incar_path = Path(template_dir / "INCAR_phon_mol")
+        elif mode == "mat":
+            template_incar_path = Path(template_dir / "INCAR_phon_mat")
 
     incar_data = parse_incar(template_incar_path)
     incar_data["ENCUT"] = cutoff
@@ -872,8 +878,12 @@ def write_incar(path, cutoff, name, stage, cores=12):
         for key, value in incar_data.items():
             file.write(f"{key}={value}\n")
 
-    # change ncores to requested cores
-    incar_change(incar_path, ["NCORE"], [cores])
+    # set NCORE to a divisor of the total MPI ranks (cores * nodes) so VASP
+    # doesn't abort with "M_divide: can not subdivide N nodes by M". Imported
+    # lazily to avoid a module-level import cycle with hpc_scripts.
+    import gogophono.io_menu.hpc_scripts as hpc
+
+    incar_change(incar_path, ["NCORE"], [hpc.compute_ncore(cores, nodes)])
 
 
 def check_complete(file_path=r"OUTCAR"):

@@ -4,7 +4,7 @@ from gogophono.tools.file_search import find_files
 from gogophono.convergence import conv_process
 from gogophono.optimisation import opt_process
 from gogophono.io_menu.file_validation import validate_conv_dir, validate_opt_dir
-from gogophono.output import say, progress
+from gogophono.io_menu.output import say, progress
 import os
 import shutil
 

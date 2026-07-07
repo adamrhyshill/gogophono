@@ -6,7 +6,7 @@ import shutil
 import sys
 import time
 import gogophono.tools.vasp_parse as vp
-from gogophono.config import config
+from gogophono.io_menu.config import config
 
 JobDirPrefix = "Opt"
 

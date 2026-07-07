@@ -9,11 +9,11 @@ starting points.
 # --- Interface / operation defaults ---
 
 # Silent mode. When True, informational status output is suppressed (see
-# gogophono.output); interactive menus, prompts and errors are still shown.
+# gogophono.io_menu.output); interactive menus, prompts and errors are still shown.
 SILENT = True
 
 # Operation mode: "mol" for molecular crystals or "mat" for extended materials
-# (decides which default INCAR values are used; see gogophono.mode).
+# (decides which default INCAR values are used; see gogophono.io_menu.mode).
 STRUCT_MODE = "mol"
 
 # --- Convergence acceptance thresholds ---

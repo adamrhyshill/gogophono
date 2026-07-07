@@ -2,6 +2,8 @@ import os
 from pathlib import Path
 from art import tprint
 
+##TODO - tidy files in parent folder so only main.py is present
+
 ## internal functions
 from gogophono.tools.vasp_parse import check_incar, check_poscar
 from gogophono.tools.common_file_conversion import (
@@ -23,24 +25,39 @@ from gogophono.convergence.conv_process import (
     get_conv_val,
 )
 from gogophono.optimisation.opt_process import opt_setup, reopt_setup
-from gogophono.phonopy_calcs.phonopy_process import phonopy_setup
+from gogophono.phonopy_calcs.phonopy_process import (
+    phonopy_setup,
+    reduce_to_primitive,
+    phonopy_forces_submit,
+    phonopy_force_sets,
+    phonopy_band_plot,
+    phonopy_dos_plot,
+    phonopy_pdos_plot,
+    phonopy_thermal_properties,
+    phonopy_irreps,
+    phonopy_born_submit,
+    phonopy_born_generate,
+    phonopy_qha_setup,
+    phonopy_qha_phonons,
+    phonopy_qha_process,
+)
 import gogophono.workflow.workflow as workflow
 from gogophono.io_menu.hpc_scripts import prompt_job_resources
-from gogophono.config import load_workflow_config
-from gogophono import output
-from gogophono import mode
-from gogophono import defaults
-from gogophono import status_report
-from gogophono import lattice_energy
+from gogophono.io_menu.config import load_workflow_config
+from gogophono.io_menu import output
+from gogophono.io_menu import mode
+from gogophono.io_menu import defaults
+from gogophono.workflow import status_report
+from gogophono.tools import lattice_energy
 
-# Terminal verbosity: the default lives in gogophono.defaults; applying it here
-# propagates to every module that prints through gogophono.output.say().
+# Terminal verbosity: the default lives in gogophono.io_menu.defaults; applying it here
+# propagates to every module that prints through gogophono.io_menu.output.say().
 silent = defaults.SILENT
 output.set_silent(silent)
 
 # Operation mode ('mol' molecular crystal vs 'mat' material): the default lives
-# in gogophono.defaults; applying it here (and on swap) propagates to every
-# module that reads gogophono.mode.get_struct_mode().
+# in gogophono.io_menu.defaults; applying it here (and on swap) propagates to every
+# module that reads gogophono.io_menu.mode.get_struct_mode().
 struct_mode = defaults.STRUCT_MODE
 mode.set_struct_mode(struct_mode)
 
@@ -339,8 +356,76 @@ def optimisation_menu():
                 pause()
 
 
+def _linspace_strains(smin, smax, npts):
+    """Evenly spaced volume strains (percent) from smin to smax over npts points."""
+    if npts < 2:
+        return [smin]
+    step = (smax - smin) / (npts - 1)
+    return [smin + step * i for i in range(npts)]
+
+
+def phonopy_qha_menu(opt_path, opt_exists, dry_run=False):
+    # QHA is a multi-volume workflow, so it lives in its own sub-menu. The
+    # relax-vs-static choice is made per system at stage 1; volume sampling is
+    # prompted each time. dry_run is inherited from the phonopy menu.
+    disp_values = [0, 0, 0]
+    while True:
+        clear_screen()
+        print("\n--- Quasi-Harmonic Approximation (QHA) Menu ---")
+        print("1. Set up volumes & submit energy calcs")
+        print("2. Set up & submit phonons for each volume")
+        print("3. Process results & run QHA analysis")
+        print("0. Back to phonopy menu")
+        if dry_run:
+            print("\n[DRY RUN] stages 1-2 will prepare inputs but NOT submit.")
+        print(f"\nOptimised calc path = {opt_path}")
+
+        choice = input("\nChoose QHA option: ")
+
+        match choice:
+            case "1":
+                if not opt_exists:
+                    print("An optimised calculation is required to set up QHA.")
+                    pause()
+                    continue
+                print("Set up QHA volumes:")
+                relax = get_confirm(
+                    "Relax ions at each fixed volume (ISIF=4)? "
+                    "y for low-symmetry/molecular, n for high-symmetry/static (y/n): "
+                )
+                smin = get_float("Enter minimum volume strain (%, e.g. -5): ")
+                smax = get_float("Enter maximum volume strain (%, e.g. 5): ")
+                npts = get_int("Enter number of volumes (e.g. 11): ")
+                strains = _linspace_strains(smin, smax, npts)
+                resources = prompt_job_resources()
+                phonopy_qha_setup(opt_path, strains, relax, resources, dry_run)
+                pause()
+            case "2":
+                print("Set up & submit phonons for each volume:")
+                na = get_int("Enter value for supercell (a-axis): ")
+                nb = get_int("Enter value for supercell (b-axis): ")
+                nc = get_int("Enter value for supercell (c-axis): ")
+                disp_values = [na, nb, nc]
+                resources = prompt_job_resources()
+                phonopy_qha_phonons(opt_path, disp_values, resources, dry_run)
+                pause()
+            case "3":
+                print("Process results & run QHA:")
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                phonopy_qha_process(opt_path, (mesh, mesh, mesh))
+                pause()
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in QHA menu.")
+                pause()
+
+
 def phonopy_menu():
     disp_values = [0, 0, 0]
+    # dry-run mode prepares job inputs/scripts without submitting to the queue,
+    # so a setup can be validated before committing HPC time
+    dry_run = False
     # default path is where program is started for now
     parent_folder = Path("./")
     last_opt_path = find_opt_final(parent_folder)
@@ -355,14 +440,25 @@ def phonopy_menu():
         else:
             opt_path = parent_folder
             opt_exists = False
-        print("\n--- Phonopy Menu (WIP) ---")
+        print("\n--- Phonopy Menu ---")
         print("1. Update path to optimised calculation folder")
-        print("2. Create displaced supercells.")
-        print("3. Create force sets.")
-        print("4. Generate BORN file.")
-        print("5. Create primitive cell.")
-        print("6. Generate band plot.")
+        print("2. Analyse symmetry / standardise cell")
+        print("3. Create displaced supercells")
+        print("4. Submit force calculations")
+        print("5. Create force sets")
+        print("6. Submit BORN/dielectric calc (optional - polar/insulating)")
+        print("7. Generate BORN file (optional)")
+        print("8. Generate band plot")
+        print("9. Plot phonon DOS")
+        print("10. Plot projected DOS (PDOS)")
+        print("11. Thermal properties")
+        print("12. Irreducible representations")
+        print("13. Quasi-harmonic approximation (QHA)")
+        print(f"D. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
         print("0. Return to main menu")
+
+        if dry_run:
+            print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
 
         if opt_exists:
             # print values for cutoffs for reference
@@ -375,42 +471,119 @@ def phonopy_menu():
 
         match choice:
             case "1":
-                print("Update path to optimised calculation folder: ")
-                opt_path = get_file_path("Optimised calculation folder")
-                if validate_opt_dir(opt_path, silent=False):
+                print("Update path to optimised calculation folder:")
+                new_path = get_file_path("Optimised calculation folder")
+                if validate_opt_dir(new_path, silent=False):
+                    last_opt_path = new_path
                     print("New optimisation calculation folder selected.")
-                    opt_exists = True
                 else:
                     print(
                         "Error with optimised calculation folder. Please check your results."
                     )
                 pause()
             case "2":
-                print("Create displaced supercells: ")
+                print("Analysing symmetry / standardising cell:")
+                reduce_to_primitive(opt_path, opt_exists)
+                pause()
+            case "3":
+                print("Create displaced supercells:")
                 na = get_int("Enter value for supercell (a-axis): ")
                 nb = get_int("Enter value for supercell (b-axis): ")
                 nc = get_int("Enter value for supercell (c-axis): ")
                 disp_values = [na, nb, nc]
-                phonopy_setup(disp_values, opt_path, opt_exists)
-                # phonopy produce displaced files
-                # parameters for displaced cells
-                # call job script
-            case "3":
-                print("Extract 1st derivative force sets data: ")
-                # Show drifts values to help with symmetry
-                # parameters for force sets calcs - what params to change?
-                # Run force sets calc command
+                # when there is no optimisation to inherit converged
+                # INCAR/KPOINTS from, optionally let the user supply them - but
+                # make the risk explicit and require confirmation
+                proceed = True
+                manual_params = None
+                if not opt_exists:
+                    print(
+                        "\n*** WARNING: no optimised calculation found in the "
+                        "selected path. ***"
+                    )
+                    print(
+                        "Building phonons from an unrelaxed structure with "
+                        "manually entered, UN-CONVERGED ENCUT/KPOINTS gives "
+                        "UNRELIABLE frequencies. Only continue if you understand "
+                        "the risk."
+                    )
+                    if get_confirm(
+                        "Enter ENCUT/KPOINTS manually and continue? (y/n): "
+                    ):
+                        encut = get_int("Enter ENCUT (eV): ")
+                        ka = get_int("Enter unit-cell KPOINTS (a-axis): ")
+                        kb = get_int("Enter unit-cell KPOINTS (b-axis): ")
+                        kc = get_int("Enter unit-cell KPOINTS (c-axis): ")
+                        manual_params = (encut, [ka, kb, kc])
+                    else:
+                        print("Aborting displaced supercell creation.")
+                        proceed = False
+                if proceed:
+                    phonopy_setup(disp_values, opt_path, opt_exists, manual_params)
+                pause()
             case "4":
-                print("Generating BORN file.")
-                # Check for quad_data.json file - WHERE DOES THIS COME FROM?
-                # If present, copy here and run calc
-                # Call job for BORN calc
+                print("Submit force calculations:")
+                # one static VASP run per displacement (POSCAR-001..N), driven
+                # by a single job script
+                resources = prompt_job_resources()
+                phonopy_forces_submit(opt_path, resources, dry_run)
+                pause()
             case "5":
-                print("Reducing cell to primitive.")
-                # Phonopy command for producing primitive unit cell.
+                print("Extract 1st derivative force sets data:")
+                # collect disp-XXX/vasprun.xml forces into FORCE_SETS (the
+                # printed per-displacement drift forces are a symmetry check)
+                phonopy_force_sets(opt_path)
+                pause()
             case "6":
-                print("Generating band plot.")
-                # Phonopy command for plotting phonon bands.
+                print("Submit BORN/dielectric (LEPSILON) calculation:")
+                # separate static DFPT run for the dielectric tensor and Born
+                # effective charges (only needed for polar/insulating systems)
+                resources = prompt_job_resources()
+                phonopy_born_submit(opt_path, resources, dry_run)
+                pause()
+            case "7":
+                print("Generating BORN file:")
+                # build the BORN file from the completed DFPT run (option 6)
+                phonopy_born_generate(opt_path)
+                pause()
+            case "8":
+                print("Generating band plot:")
+                # phonon bands along an automatic high-symmetry path
+                phonopy_band_plot(opt_path)
+                pause()
+            case "9":
+                print("Plotting phonon DOS:")
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                phonopy_dos_plot(opt_path, (mesh, mesh, mesh))
+                pause()
+            case "10":
+                print("Plotting projected DOS (PDOS):")
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                phonopy_pdos_plot(opt_path, (mesh, mesh, mesh))
+                pause()
+            case "11":
+                print("Computing thermal properties:")
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                phonopy_thermal_properties(opt_path, (mesh, mesh, mesh))
+                pause()
+            case "12":
+                print("Determining irreducible representations:")
+                # default to the Gamma point, but allow any q-point
+                if get_confirm("Use the Gamma point (0 0 0)? (y/n): "):
+                    qpoint = (0.0, 0.0, 0.0)
+                else:
+                    qx = get_float("Enter q-point component (a*): ")
+                    qy = get_float("Enter q-point component (b*): ")
+                    qz = get_float("Enter q-point component (c*): ")
+                    qpoint = (qx, qy, qz)
+                phonopy_irreps(opt_path, qpoint)
+                pause()
+            case "13":
+                phonopy_qha_menu(opt_path, opt_exists, dry_run)
+            case "d" | "D":
+                dry_run = not dry_run
+                print(f"Dry-run mode {'ON' if dry_run else 'OFF'}.")
+                pause()
             case "0":
                 break
             case _:
@@ -784,6 +957,7 @@ MAIN_MENU_ITEMS = {
     "6": ("Tools", tools_menu),
     "7": ("Workflow", workflow_menu),
 }
+
 
 def main_menu():
     global struct_mode

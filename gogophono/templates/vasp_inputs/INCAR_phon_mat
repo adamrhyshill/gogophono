@@ -1,0 +1,45 @@
+ SYSTEM = phonon force single point
+
+#  NPAR =        8
+   NCORE =       12
+   KPAR  =       1
+
+ Electronic Relaxation 1
+   PREC   = Accurate
+   ALGO   = Normal
+   NELM   = 250
+   NELMIN = 5
+   EDIFF  = 1E-08
+   GGA    = PS
+   ISPIN  = 2
+   HFSCREEN = 0.2
+   LHFCALC = .FALSE.
+   PRECFOCK = Fast
+
+ Ionic Relaxation (static single point - forces only, no relaxation)
+   NSW    =      0
+   IBRION =     -1
+   ISIF   =      2
+
+ DOS related values (Gaussian smearing is safe for sparse supercell meshes)
+   ISMEAR =      0
+   SIGMA  =     0.05
+
+ Miscellaneous:
+   LREAL  = .FALSE.
+   ADDGRID = .TRUE.
+   LORBIT =     10
+   LASPH  = .TRUE.
+
+ DFT+U Calculations:
+   LDAU   = .FALSE.
+   LDAUTYPE = 2
+   LDAUL  = -1 -1 -1
+   LDAUU  = 0.00 0.00 0.00
+   LDAUJ  = 0.00 0.00 0.00
+   LDAUPRINT = 2
+   LMAXMIX = 4
+
+LEPSILON = .FALSE.
+LCHARG = .FALSE.
+LWAVE = .FALSE.

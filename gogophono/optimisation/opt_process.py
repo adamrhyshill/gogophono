@@ -7,7 +7,7 @@ from importlib_resources import files
 import gogophono.io_menu.file_validation as fv
 import gogophono.tools.vasp_parse as vp
 import gogophono.io_menu.hpc_scripts as hpc
-from gogophono.output import say
+from gogophono.io_menu.output import say
 
 
 def opt_setup(
@@ -45,7 +45,9 @@ def opt_setup(
     ## write new INCAR
     opt_data_path = Path(opt_folder_path / "INCAR")
     # overwrite with new cutoff value
-    vp.write_incar(opt_data_path, conv_data[3], "INCAR", "opt", resources.cores)
+    vp.write_incar(
+        opt_data_path, conv_data[3], "INCAR", "opt", resources.cores, resources.nodes
+    )
 
     # make new KPOINTS file from converged data
     vp.write_k_points(opt_data_path, conv_data[:3], "KPOINTS")
@@ -208,7 +210,7 @@ def opt_gas_setup(
     opt_data_path = Path(opt_folder_path / "INCAR")
     # overwrite with new cutoff value
     vp.write_incar(
-        opt_data_path, conv_values[3], "INCAR", "opt", resources.cores
+        opt_data_path, conv_values[3], "INCAR", "opt", resources.cores, resources.nodes
     )
     # fix cell size for gas
     vp.incar_change(opt_data_path, ["ISIF"], [1])
