@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -m unittest tests.test_gas_workflow -v)",
+      "Bash(python -m unittest tests.test_gas_workflow.BatchGasOptimiseConvLocationTests -v)",
+      "Bash(python -c \"import tqdm; print\\('tqdm installed', tqdm.__version__\\)\")",
+      "Bash(git stash *)",
+      "Bash(python -m unittest tests.test_gas_workflow)",
+      "Bash(python -m unittest tests.test_gas_workflow.GasKpointsAreAlwaysGammaTests tests.test_gas_workflow.BatchGasOptimiseConvLocationTests -v)"
+    ]
+  }
+}

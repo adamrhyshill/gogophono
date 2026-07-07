@@ -2,8 +2,6 @@ import os
 from pathlib import Path
 from art import tprint
 
-##TODO - tidy files in parent folder so only main.py is present
-
 ## internal functions
 from gogophono.tools.vasp_parse import check_incar, check_poscar
 from gogophono.tools.common_file_conversion import (

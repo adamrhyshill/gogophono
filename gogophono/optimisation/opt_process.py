@@ -265,8 +265,10 @@ def opt_gas_setup(
     )
     # fix cell size for gas
     vp.incar_change(opt_data_path, ["ISIF"], [1])
-    # make new KPOINTS file from converged data
-    vp.write_k_points(opt_data_path, conv_values[:3], "KPOINTS")
+    # a gas molecule sits isolated in a box, so sample the gamma point only
+    # regardless of the crystal's converged k-mesh (only the ENCUT above is
+    # inherited from convergence)
+    vp.write_k_points(opt_data_path, [1, 1, 1], "KPOINTS")
 
     # copy python script
     python_template_path = Path(python_template_dir / "run_opt.py")

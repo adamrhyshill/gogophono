@@ -66,6 +66,9 @@ from gogophono.tools.common_file_conversion import (  # noqa: E402
     batch_confs,
 )
 from gogophono.workflow.workflow import cif_convert_batch  # noqa: E402
+from gogophono.workflow import workflow  # noqa: E402
+from gogophono.optimisation import opt_process  # noqa: E402
+from gogophono.io_menu import hpc_scripts as hpc  # noqa: E402
 
 
 def _write(path, text="stub"):
@@ -216,6 +219,140 @@ class BatchConfsTests(unittest.TestCase):
         self.assertTrue((self.tmp / "deep" / "z" / "Gas_mols").is_dir())
         # skipped: no double-nested folder created for the in-stem copy
         self.assertFalse((self.tmp / "w" / "w" / "Gas_mols").exists())
+
+
+class BatchGasOptimiseConvLocationTests(unittest.TestCase):
+    """batch_gas_optimise_calc must find convergence data whether it was left
+    by the batch flow (nested in the stem folder) or by the single-menu flow
+    (flat, beside the stem folder)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        # gas poscars always live at <stem>/Gas_mols/*.poscar
+        _write(self.tmp / "foo" / "Gas_mols" / "foo_0.poscar")
+
+        # capture the conv_parent that opt_gas_setup is invoked with, without
+        # running any real optimisation setup
+        self.calls = []
+        self._patchers = [
+            mock.patch.object(
+                workflow.opt_process,
+                "opt_gas_setup",
+                lambda gas, conv_parent, vals, res: self.calls.append(conv_parent),
+            ),
+            mock.patch.object(
+                workflow.conv_process,
+                "get_conv_val",
+                lambda conv_path: [1, 1, 1, 500],
+            ),
+            # the real progress() routes stdout through tqdm.write, which the
+            # lightweight tqdm stub used in these tests doesn't provide; the bar
+            # is irrelevant to path resolution, so make it a pass-through
+            mock.patch.object(workflow, "progress", lambda it, **k: it),
+        ]
+        for p in self._patchers:
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def _make_conv_dir(path):
+        # validate_conv_dir only requires these two files to exist
+        _write(path / "INCAR_CONV")
+        _write(path / "KPOINTS_CONV")
+
+    def test_finds_nested_convergence(self):
+        self._make_conv_dir(self.tmp / "foo" / "0_convergence_test")
+
+        workflow.batch_gas_optimise_calc(self.tmp, False, [0, 0, 0, 0], None)
+
+        self.assertEqual(self.calls, [self.tmp / "foo" / "0_convergence_test"])
+
+    def test_finds_flat_single_menu_convergence(self):
+        self._make_conv_dir(self.tmp / "0_convergence_test")
+
+        workflow.batch_gas_optimise_calc(self.tmp, False, [0, 0, 0, 0], None)
+
+        self.assertEqual(self.calls, [self.tmp / "0_convergence_test"])
+
+    def test_nested_wins_when_both_exist(self):
+        self._make_conv_dir(self.tmp / "foo" / "0_convergence_test")
+        self._make_conv_dir(self.tmp / "0_convergence_test")
+
+        workflow.batch_gas_optimise_calc(self.tmp, False, [0, 0, 0, 0], None)
+
+        self.assertEqual(self.calls, [self.tmp / "foo" / "0_convergence_test"])
+
+    def test_missing_convergence_is_skipped(self):
+        # no convergence anywhere, no override -> file skipped, no setup call
+        workflow.batch_gas_optimise_calc(self.tmp, False, [0, 0, 0, 0], None)
+
+        self.assertEqual(self.calls, [])
+
+
+class GasKpointsAreAlwaysGammaTests(unittest.TestCase):
+    """opt_gas_setup must write a gamma-only KPOINTS regardless of the k-mesh in
+    the convergence values it is handed (the molecule sits isolated in a box)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        # a gas POSCAR to feed in, and a stand-in convergence parent whose
+        # .parent is where opt_gas_setup builds the Gas_mols tree
+        self.gas_poscar = _write(self.tmp / "foo" / "0_convergence_test" / "mol.poscar")
+        self.conv_parent = self.tmp / "foo" / "0_convergence_test"
+
+        # capture the k_points argument write_k_points is called with, and stub
+        # out every other side-effecting call so no VASP/HPC work runs
+        self.kpoints_calls = []
+        patches = {
+            "shutil": mock.patch.object(opt_process.shutil, "copy", lambda *a, **k: None),
+            "files": mock.patch.object(
+                opt_process, "files", lambda pkg: self.tmp / "templates"
+            ),
+            "create_potcar": mock.patch.object(
+                opt_process.vp, "create_potcar", lambda *a, **k: True
+            ),
+            "resolve": mock.patch.object(
+                opt_process.hpc,
+                "resolve_resources_for_poscar",
+                lambda res, poscar: res,
+            ),
+            "write_incar": mock.patch.object(
+                opt_process.vp, "write_incar", lambda *a, **k: None
+            ),
+            "incar_change": mock.patch.object(
+                opt_process.vp, "incar_change", lambda *a, **k: None
+            ),
+            "write_kp": mock.patch.object(
+                opt_process.vp,
+                "write_k_points",
+                lambda path, k_points, name: self.kpoints_calls.append(list(k_points)),
+            ),
+            "check_poscar": mock.patch.object(
+                opt_process.vp, "check_poscar", lambda *a, **k: True
+            ),
+            "job_script": mock.patch.object(
+                opt_process.hpc, "write_job_script", lambda *a, **k: "script"
+            ),
+            "submit": mock.patch.object(
+                opt_process.hpc, "submit_job", lambda *a, **k: None
+            ),
+        }
+        for p in patches.values():
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_non_gamma_conv_mesh_is_forced_to_gamma(self):
+        # convergence says 4x4x4, ENCUT 520 -- gas must still be 1x1x1
+        opt_process.opt_gas_setup(
+            self.gas_poscar,
+            self.conv_parent,
+            [4, 4, 4, 520],
+            hpc.JobResources(12, "1-0", 1),
+        )
+
+        self.assertEqual(self.kpoints_calls, [[1, 1, 1]])
 
 
 class CifConvertBatchTests(unittest.TestCase):

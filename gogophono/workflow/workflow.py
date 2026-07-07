@@ -73,9 +73,7 @@ def POSCAR_convert_batch(POSCAR_dir, resources):
     print(f"Convergence setup complete: {success} succeeded, {failed} failed.")
 
 
-def batch_convergence_param_calc(
-    parent_dir, safe_mode, threshold_cut, threshold_k
-):
+def batch_convergence_param_calc(parent_dir, safe_mode, threshold_cut, threshold_k):
     say("Convergence calculation batch")
     conv_file_list = find_files(parent_dir, "converge")
     if not conv_file_list:
@@ -186,7 +184,19 @@ def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
         say(f"Running path {gas_file_path}")
         # "grandparent" folder for structure
         struct_parent = gas_file_path.parent.parent
-        conv_parent = struct_parent / "0_convergence_test"
+        # locate the convergence data. The batch layout nests it in the stem
+        # folder (<stem>/0_convergence_test); a single-menu convergence run
+        # instead leaves it flat, beside the structure folder
+        # (<stem>.parent/0_convergence_test). Prefer the nested location so
+        # batch runs are unaffected, then fall back to the flat one.
+        conv_candidates = [
+            struct_parent / "0_convergence_test",
+            struct_parent.parent / "0_convergence_test",
+        ]
+        conv_parent = next(
+            (c for c in conv_candidates if validate_conv_dir(c)),
+            conv_candidates[0],
+        )
 
         # use per-file converged values unless overridden, without mutating
         # the shared conv_values passed in
@@ -194,6 +204,8 @@ def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
         if validate_conv_dir(conv_parent):
             if not override:
                 file_conv_values = conv_process.get_conv_val(conv_parent)
+                # note: gas k-points are forced to gamma inside opt_gas_setup,
+                # so the inherited k-mesh here is not used for the gas KPOINTS
         else:
             if not override:
                 skipped += 1
