@@ -36,6 +36,7 @@ from gogophono.phonopy_calcs.phonopy_process import (
     phonopy_band_plot,
     phonopy_dos_plot,
     phonopy_pdos_plot,
+    phonopy_band_dos_plot,
     phonopy_thermal_properties,
     phonopy_irreps,
     phonopy_born_submit,
@@ -466,12 +467,7 @@ def phonopy_menu():
         print("5. Create force sets")
         print("6. Submit BORN/dielectric calc (optional - polar/insulating)")
         print("7. Generate BORN file (optional)")
-        print("8. Generate band plot")
-        print("9. Plot phonon DOS")
-        print("10. Plot projected DOS (PDOS)")
-        print("11. Thermal properties")
-        print("12. Irreducible representations")
-        print("13. Quasi-harmonic approximation (QHA)")
+        print("8. Quasi-harmonic approximation (QHA)")
         print(f"D. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
         print("0. Return to main menu")
 
@@ -565,38 +561,6 @@ def phonopy_menu():
                 phonopy_born_generate(opt_path)
                 pause()
             case "8":
-                print("Generating band plot:")
-                # phonon bands along an automatic high-symmetry path
-                phonopy_band_plot(opt_path)
-                pause()
-            case "9":
-                print("Plotting phonon DOS:")
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                phonopy_dos_plot(opt_path, (mesh, mesh, mesh))
-                pause()
-            case "10":
-                print("Plotting projected DOS (PDOS):")
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                phonopy_pdos_plot(opt_path, (mesh, mesh, mesh))
-                pause()
-            case "11":
-                print("Computing thermal properties:")
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                phonopy_thermal_properties(opt_path, (mesh, mesh, mesh))
-                pause()
-            case "12":
-                print("Determining irreducible representations:")
-                # default to the Gamma point, but allow any q-point
-                if get_confirm("Use the Gamma point (0 0 0)? (y/n): "):
-                    qpoint = (0.0, 0.0, 0.0)
-                else:
-                    qx = get_float("Enter q-point component (a*): ")
-                    qy = get_float("Enter q-point component (b*): ")
-                    qz = get_float("Enter q-point component (c*): ")
-                    qpoint = (qx, qy, qz)
-                phonopy_irreps(opt_path, qpoint)
-                pause()
-            case "13":
                 phonopy_qha_menu(opt_path, opt_exists, dry_run)
             case "d" | "D":
                 dry_run = not dry_run
@@ -700,33 +664,128 @@ def amset_menu():
                 pause()
 
 
+def analysis_menu():
+    # Post-processing / output menu: everything that reads completed
+    # calculations to produce plots, thermodynamic data or energetics. The
+    # phonon post-processing steps (band/DOS/PDOS/thermal/irreps) read the
+    # FORCE_SETS produced by the phonopy menu, so they share its optimised-calc
+    # path auto-detection.
+    parent_folder = Path("./")
+    last_opt_path = find_opt_final(parent_folder)
+    opt_exists = False
+    while True:
+        clear_screen()
+        # check if auto loaded path is correct
+        if validate_opt_dir(last_opt_path):
+            opt_path = last_opt_path
+            opt_exists = True
+        else:
+            opt_path = parent_folder
+            opt_exists = False
+        print("\n--- Analysis Menu ---")
+        print("1. Update path to optimised calculation folder")
+        print("2. Generate band plot")
+        print("3. Plot phonon DOS")
+        print("4. Plot projected DOS (PDOS)")
+        print("5. Plot band structure + DOS/PDOS together")
+        print("6. Thermal properties")
+        print("7. Irreducible representations")
+        print("8. Compute lattice energies")
+        print("9. ZT plots (WIP)")
+        print("0. Return to main menu")
+
+        if opt_exists:
+            # print path for reference
+            print(f"\nDefault optimised calc path = {opt_path}")
+        else:
+            print(f"\nNO OPTIMISED STRUCTURE FOUND IN SELECTED PATH {opt_path}")
+            print("PLEASE SELECT A FOLDER CONTAINING A COMPLETED OPTIMISATION.")
+
+        choice = input("\nChoose analysis option: ")
+
+        match choice:
+            case "1":
+                print("Update path to optimised calculation folder:")
+                new_path = get_file_path("Optimised calculation folder")
+                if validate_opt_dir(new_path, silent=False):
+                    last_opt_path = new_path
+                    print("New optimisation calculation folder selected.")
+                else:
+                    print(
+                        "Error with optimised calculation folder. Please check your results."
+                    )
+                pause()
+            case "2":
+                print("Generating band plot:")
+                # phonon bands along an automatic high-symmetry path
+                phonopy_band_plot(opt_path)
+                pause()
+            case "3":
+                print("Plotting phonon DOS:")
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                phonopy_dos_plot(opt_path, (mesh, mesh, mesh))
+                pause()
+            case "4":
+                print("Plotting projected DOS (PDOS):")
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                phonopy_pdos_plot(opt_path, (mesh, mesh, mesh))
+                pause()
+            case "5":
+                print("Plotting band structure + DOS/PDOS together:")
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                # pair the bands with either the total DOS or the atom-projected DOS
+                projected = get_confirm(
+                    "Use projected DOS (PDOS) alongside the bands? (y/n): "
+                )
+                phonopy_band_dos_plot(opt_path, (mesh, mesh, mesh), projected)
+                pause()
+            case "6":
+                print("Computing thermal properties:")
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                phonopy_thermal_properties(opt_path, (mesh, mesh, mesh))
+                pause()
+            case "7":
+                print("Determining irreducible representations:")
+                # default to the Gamma point, but allow any q-point
+                if get_confirm("Use the Gamma point (0 0 0)? (y/n): "):
+                    qpoint = (0.0, 0.0, 0.0)
+                else:
+                    qx = get_float("Enter q-point component (a*): ")
+                    qy = get_float("Enter q-point component (b*): ")
+                    qz = get_float("Enter q-point component (c*): ")
+                    qpoint = (qx, qy, qz)
+                phonopy_irreps(opt_path, qpoint)
+                pause()
+            case "8":
+                print("Compute lattice energies")
+                parent_dir = get_valid_dir("Parent dir containing calculations")
+                if parent_dir is None:
+                    pause()
+                    continue
+                lattice_energy.report_lattice_energies(parent_dir)
+                pause()
+            case "9":
+                print("ZT plots: ")
+                # Run ZT plotting scripts
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in analysis menu.")
+                pause()
+
+
 def tools_menu():
     while True:
         clear_screen()
         print("\n--- Tools Menu ---")
-        print("1. Band plots.")
-        print("2. PDOS plots.")
-        print("3. ZT plots.")
-        print("4. Check POSCAR for errors.")
-        print("5. Check INCAR for errors.")
-        print("6. Convert between common file types.")
-        print("7. Compute lattice energies.")
+        print("1. Check POSCAR for errors.")
+        print("2. Check INCAR for errors.")
+        print("3. Convert between common file types.")
         print("0. Return to main menu")
         choice = input("\nChoose a tools menu option: ")
 
         match choice:
             case "1":
-                print("Band plots. ")
-                # functions for plotting band plots
-                # not sure what else here
-            case "2":
-                print("PDOS plots: ")
-                # plot PDOS
-                # other plots? IR etc
-            case "3":
-                print("ZT plots: ")
-                # Run ZT plotting scripts
-            case "4":
                 print("Checking POSCAR... ")
                 # check for POSCAR file path with autocompleter
                 poscar_path = get_file_path("POSCAR for error checking")
@@ -736,7 +795,7 @@ def tools_menu():
                 else:
                     print("POSCAR does not exist.")
                 pause()
-            case "5":
+            case "2":
                 print("Checking INCAR... ")
                 # check for INCAR file path with autocompleter
                 incar_path = get_file_path("INCAR for error checking")
@@ -746,17 +805,9 @@ def tools_menu():
                 else:
                     print("INCAR does not exist.")
                 pause()
-            case "6":
+            case "3":
                 print("Convert between common file types: ")
                 conversion()
-            case "7":
-                print("Compute lattice energies")
-                parent_dir = get_valid_dir("Parent dir containing calculations")
-                if parent_dir is None:
-                    pause()
-                    continue
-                lattice_energy.report_lattice_energies(parent_dir)
-                pause()
             case "0":
                 break
             case _:
@@ -972,8 +1023,9 @@ MAIN_MENU_ITEMS = {
     "3": ("Phonopy", phonopy_menu),
     "4": ("Phono3py", phono3py_menu),
     "5": ("Amset", amset_menu),
-    "6": ("Tools", tools_menu),
-    "7": ("Workflow", workflow_menu),
+    "6": ("Analysis", analysis_menu),
+    "7": ("Tools", tools_menu),
+    "8": ("Workflow", workflow_menu),
 }
 
 

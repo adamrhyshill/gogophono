@@ -611,6 +611,43 @@ def phonopy_pdos_plot(opt_folder_path, mesh=(20, 20, 20)):
     return pdos_dat
 
 
+def phonopy_band_dos_plot(opt_folder_path, mesh=(20, 20, 20), projected=False):
+    """Plot the phonon band structure and DOS/PDOS side by side.
+
+    Runs ``phonopy-load phonopy_disp.yaml --band auto --mesh <m> --dos -p -s``
+    (or ``--pdos auto`` when ``projected`` is True), which phonopy renders as a
+    single figure with the bands on the left and the DOS aligned to the shared
+    frequency axis on the right, saved to band_dos.pdf. It also writes band.yaml
+    and total_dos.dat (or projected_dos.dat). Returns the band_dos.pdf path, or
+    None on failure.
+    """
+    phon = _phon_folder(opt_folder_path)
+    if not _require_postprocess_inputs(phon):
+        return None
+
+    if projected:
+        dos_args = ["--pdos", "auto"]
+        action = "plot the band structure with projected DOS"
+    else:
+        dos_args = ["--dos"]
+        action = "plot the band structure with DOS"
+
+    if _run_phonopy_load(
+        phon,
+        ["--band", "auto", *_mesh_args(mesh), *dos_args, "-p", "-s"],
+        action,
+    ) is None:
+        return None
+
+    band_dos_pdf = Path(phon / "band_dos.pdf")
+    if not band_dos_pdf.exists():
+        print("ERROR: phonopy did not produce band_dos.pdf.")
+        return None
+
+    print(f"Combined band structure + DOS plot saved to {band_dos_pdf}.")
+    return band_dos_pdf
+
+
 def phonopy_thermal_properties(opt_folder_path, mesh=(20, 20, 20)):
     """Compute the thermal properties (free energy, entropy, heat capacity).
 
