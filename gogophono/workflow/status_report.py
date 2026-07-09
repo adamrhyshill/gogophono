@@ -29,6 +29,7 @@ from gogophono.io_menu.file_validation import validate_conv_dir, validate_opt_di
 
 CONV_DIR_NAME = "0_convergence_test"
 OPT_DIR_NAME = "1_structure_optimisation"
+PHON_DIR_NAME = "2_phonopy_calcs"
 GAS_DIR_NAME = "Gas_mols"
 CONV_CSV_NAME = "convergence_test.csv"
 
@@ -132,6 +133,106 @@ def optimisation_status(struct_dir):
     return opt_dir_status(Path(struct_dir) / OPT_DIR_NAME)
 
 
+def _count_displacements(phon_dir):
+    """Number of displaced supercells (POSCAR-XXX) written by ``phonopy -d``."""
+    return sum(
+        1
+        for p in Path(phon_dir).glob("POSCAR-*")
+        if p.name.split("-")[-1].isdigit()
+    )
+
+
+def _count_completed_forces(phon_dir):
+    """Number of displacement force runs (disp-XXX) that finished cleanly.
+
+    Mirrors the force-set collection: each displacement runs VASP in its own
+    ``disp-XXX`` folder, so a completed run leaves a finished OUTCAR there.
+    """
+    completed = 0
+    for d in Path(phon_dir).glob("disp-*"):
+        if d.is_dir() and d.name.split("-")[-1].isdigit():
+            if vp.check_complete(d / "OUTCAR") != -1:
+                completed += 1
+    return completed
+
+
+def phonopy_status(struct_dir):
+    """Return a dict describing how far the phonopy pipeline has progressed for
+    ``struct_dir`` (the folder that holds ``2_phonopy_calcs``).
+
+    Reports each stage the phonopy workflow leaves a marker for:
+
+    * displacements  -- ``POSCAR-XXX`` + ``phonopy_disp.yaml`` from ``phonopy -d``
+    * force calcs    -- completed ``disp-XXX`` single points
+    * FORCE_SETS     -- forces collected into ``FORCE_SETS``
+    * Born calc      -- the optional DFPT run in ``born_calc``
+    * BORN file      -- ``BORN`` generated from that DFPT run
+
+    ``started`` is False when there is no ``2_phonopy_calcs`` folder at all, so
+    callers can skip the phonopy block for structures that never reached it.
+    """
+    phon_dir = Path(struct_dir) / PHON_DIR_NAME
+    if not phon_dir.is_dir():
+        return {"started": False}
+
+    # 1) displaced supercells
+    n_disp = _count_displacements(phon_dir)
+    has_disp_yaml = (phon_dir / "phonopy_disp.yaml").is_file()
+    if n_disp and has_disp_yaml:
+        disp_text = f"COMPLETE ({n_disp} displacement(s))"
+    elif n_disp:
+        disp_text = f"partial ({n_disp} POSCAR-XXX, no phonopy_disp.yaml)"
+    else:
+        disp_text = "not generated"
+    displaced = bool(n_disp and has_disp_yaml)
+
+    # 2) force single points (one completed run per displacement)
+    n_forces = _count_completed_forces(phon_dir)
+    if not displaced:
+        force_text = "pending"
+    elif n_forces >= n_disp:
+        force_text = f"COMPLETE ({n_forces}/{n_disp})"
+    elif n_forces:
+        force_text = f"running ({n_forces}/{n_disp} completed)"
+    else:
+        force_text = "queued / no output yet"
+    forces_done = displaced and n_forces >= n_disp
+
+    # 3) FORCE_SETS
+    force_sets = (phon_dir / "FORCE_SETS").is_file()
+    force_sets_text = "DONE" if force_sets else "pending"
+
+    # 4) Born (DFPT) calculation -- optional; only for polar/insulating systems
+    born_calc_dir = phon_dir / "born_calc"
+    if not born_calc_dir.is_dir():
+        born_calc_text = "not started (optional)"
+        born_calc_done = False
+    elif vp.check_complete(born_calc_dir / "OUTCAR") != -1:
+        born_calc_text = "COMPLETE"
+        born_calc_done = True
+    else:
+        born_calc_text = "queued / running"
+        born_calc_done = False
+
+    # 5) BORN file generated from the DFPT run
+    born_file = (phon_dir / "BORN").is_file()
+    born_file_text = "DONE" if born_file else "pending"
+
+    return {
+        "started": True,
+        "disp_text": disp_text,
+        "displaced": displaced,
+        "force_text": force_text,
+        "forces_done": forces_done,
+        "force_sets_text": force_sets_text,
+        "force_sets": force_sets,
+        "born_calc_text": born_calc_text,
+        "born_calc_done": born_calc_done,
+        "born_file_text": born_file_text,
+        "born_file": born_file,
+    }
+
+
 def find_gas_optimisations(parent_dir):
     """Return gas-phase optimisation folders (``Gas_mols/1_<mol>_optimisation``)
     under ``parent_dir``, sorted by name. These have no convergence stage."""
@@ -160,6 +261,7 @@ def structure_status(struct_dir):
         "processed": proc_text != "pending",
         "opt_text": opt_text,
         "optimised": opt_text == "COMPLETE",
+        "phonopy": phonopy_status(struct_dir),
     }
 
 
@@ -199,6 +301,14 @@ def report_progress(parent_dir):
             print(f"    Convergence : {status['conv_text']}")
             print(f"    Processing  : {status['proc_text']}")
             print(f"    Optimisation: {status['opt_text']}")
+            phonopy = status["phonopy"]
+            if phonopy["started"]:
+                print(f"    Phonopy:")
+                print(f"      Displacements   : {phonopy['disp_text']}")
+                print(f"      Force calcs     : {phonopy['force_text']}")
+                print(f"      Force sets      : {phonopy['force_sets_text']}")
+                print(f"      Born calc       : {phonopy['born_calc_text']}")
+                print(f"      Born file       : {phonopy['born_file_text']}")
             print()
         total = len(structures)
         print(

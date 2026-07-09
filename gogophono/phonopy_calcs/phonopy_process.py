@@ -449,24 +449,13 @@ def phonopy_force_sets(opt_folder_path):
             "finished - FORCE_SETS will be incomplete or rejected."
         )
 
-    # run the force collection in the phonopy folder
-    try:
-        result = sp.run(
-            ["phonopy", "-f", *vasprun_files],
-            cwd=phon_folder_path,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except FileNotFoundError:
-        print(
-            "ERROR: 'phonopy' command not found. "
-            "Is phonopy installed / the anaconda module loaded?"
-        )
-        return None
-    except sp.CalledProcessError as e:
-        print("ERROR: phonopy failed to create FORCE_SETS.")
-        print(e.stderr)
+    # run the force collection in the phonopy folder. In phonopy v4 the '-f'
+    # operation moved from 'phonopy' to 'phonopy-init' (like '-d'/'--symmetry'),
+    # so go through the v3/v4-aware helper rather than calling 'phonopy' directly.
+    result = _run_phonopy_setup(
+        phon_folder_path, ["-f", *vasprun_files], "create FORCE_SETS"
+    )
+    if result is None:
         return None
 
     # phonopy prints the per-displacement drift forces to stdout - surface them
@@ -1142,23 +1131,14 @@ def phonopy_qha_process(opt_folder_path, mesh=(20, 20, 20)):
         if not vaspruns:
             print(f"WARNING: {vol_dir.name} has no completed force runs; skipping.")
             continue
-        try:
-            sp.run(
-                ["phonopy", "-f", *vaspruns],
-                cwd=phon_dir,
-                check=True,
-                capture_output=True,
-                text=True,
+        # '-f' (FORCE_SETS) is a phonopy-init operation in v4 - use the
+        # v3/v4-aware helper; skip this volume if collection fails.
+        if (
+            _run_phonopy_setup(
+                phon_dir, ["-f", *vaspruns], f"create FORCE_SETS for {vol_dir.name}"
             )
-        except FileNotFoundError:
-            print(
-                "ERROR: 'phonopy' command not found. "
-                "Is phonopy installed / the anaconda module loaded?"
-            )
-            return None
-        except sp.CalledProcessError as e:
-            print(f"ERROR: force-set collection failed in {vol_dir.name}.")
-            print(e.stderr)
+            is None
+        ):
             continue
 
         # 2) thermal properties on the mesh
