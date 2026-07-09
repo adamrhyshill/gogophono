@@ -147,12 +147,28 @@ def find_opt_final(parent_folder, silent=True):
 
     say(opt_dirs_list, silent=silent)
 
-    # find labels from folder names
-    labels = [extract_label(opt_dir) for opt_dir in opt_dirs_list]
+    # prefer completed optimisations (those with a valid POSCAR.Opt) so an
+    # incomplete higher-labelled folder (e.g. a still-running 1A) does not
+    # shadow a completed lower-labelled one (e.g. 1). Fall back to every
+    # candidate if none have completed yet, so the caller still gets a sensible
+    # path to report against.
+    valid_dirs = [d for d in opt_dirs_list if validate_opt_dir(d)]
+    candidates = valid_dirs or opt_dirs_list
 
-    say(labels, silent=silent)
-    # parse label to find max one
-    max_label_folder = max_label(labels)
-    max_path = Path(parent_folder / f"{max_label_folder}_structure_optimisation")
+    # pair each candidate with its parsed label, dropping any that don't match
+    # the expected "<num><letter?>_..." naming
+    labelled = [
+        (extract_label(d), d) for d in candidates if extract_label(d) is not None
+    ]
+    say([lbl for lbl, _ in labelled], silent=silent)
+    if not labelled:
+        # nothing to auto-load - return the parent so validation downstream
+        # reports "no optimisation found" rather than crashing
+        return Path(parent_folder)
 
-    return max_path
+    # pick the actual folder carrying the highest label among the candidates
+    max_label_folder = max_label([lbl for lbl, _ in labelled])
+    for lbl, d in labelled:
+        if lbl == max_label_folder:
+            return d
+    return Path(parent_folder)

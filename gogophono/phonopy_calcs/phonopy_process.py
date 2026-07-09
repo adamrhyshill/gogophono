@@ -17,6 +17,53 @@ from importlib_resources import files
 ## TODO - add to workflow menu for high throughput
 
 
+def _run_phonopy_setup(cwd, args, action):
+    """Run a phonopy setup operation, supporting both phonopy v3 and v4.
+
+    In phonopy v4 the setup operations (displacement generation '-d', symmetry
+    analysis '--symmetry', ...) moved from the 'phonopy' command to a dedicated
+    'phonopy-init' entry point
+    (https://phonopy.github.io/phonopy/migration-v4.html). We try the v4
+    'phonopy-init' command first and fall back to the v3 'phonopy' form when
+    phonopy-init is not available. ``action`` is a short phrase used in the
+    error message. Returns the CompletedProcess on success, or None on failure
+    (an error is printed).
+    """
+    for exe in ("phonopy-init", "phonopy"):
+        try:
+            return sp.run(
+                [exe, *args],
+                cwd=cwd,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError:
+            # this entry point isn't installed - try the next one
+            continue
+        except sp.CalledProcessError as e:
+            stderr = e.stderr or ""
+            # a v4 'phonopy' rejects setup operations with a message pointing at
+            # phonopy-init; fall through to that rather than reporting failure
+            if exe == "phonopy" and "phonopy-init" in stderr:
+                continue
+            print(f"ERROR: phonopy failed to {action}.")
+            print(stderr)
+            return None
+    print(
+        f"ERROR: could not {action} - neither 'phonopy-init' (v4) nor "
+        "'phonopy' (v3) was found. Is phonopy installed / the anaconda module "
+        "loaded?"
+    )
+    return None
+
+
+def _run_displacements(cwd, dim_str):
+    """Create displaced supercells (setup op; v3/v4 aware, see _run_phonopy_setup)."""
+    args = ["-d", f"--dim={dim_str}", "--pa=auto", "-c", "POSCAR"]
+    return _run_phonopy_setup(cwd, args, "create displaced supercells")
+
+
 def phonopy_setup(disp_values, opt_folder_path, exists, manual_params=None):
     # manual_params is only used on the risky no-optimisation path: a tuple
     # (encut, [ka, kb, kc]) of an un-converged ENCUT and unit-cell KPOINTS mesh
@@ -137,23 +184,8 @@ def phonopy_setup(disp_values, opt_folder_path, exists, manual_params=None):
     # POSCAR-001..N (one per symmetry-inequivalent displacement) and
     # phonopy_disp.yaml into the phonopy folder.
     dim_str = f"{disp_values[0]} {disp_values[1]} {disp_values[2]}"
-    try:
-        result = sp.run(
-            ["phonopy", "-d", f"--dim={dim_str}", "--pa=auto", "-c", "POSCAR"],
-            cwd=phon_folder_path,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except FileNotFoundError:
-        print(
-            "ERROR: 'phonopy' command not found. "
-            "Is phonopy installed / the anaconda module loaded?"
-        )
-        return
-    except sp.CalledProcessError as e:
-        print("ERROR: phonopy failed to create displaced supercells.")
-        print(e.stderr)
+    result = _run_displacements(phon_folder_path, dim_str)
+    if result is None:
         return
 
     # phonopy prints the supercell / displacement summary to stdout
@@ -207,24 +239,13 @@ def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5):
             print("POSCAR does not exist. Cannot reduce to primitive.")
             return None
 
-    # run phonopy's symmetry finder in the phonopy folder
-    try:
-        result = sp.run(
-            ["phonopy", "--symmetry", "-c", "POSCAR", "--tolerance", str(tolerance)],
-            cwd=phon_folder_path,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except FileNotFoundError:
-        print(
-            "ERROR: 'phonopy' command not found. "
-            "Is phonopy installed / the anaconda module loaded?"
-        )
-        return None
-    except sp.CalledProcessError as e:
-        print("ERROR: phonopy failed to reduce the cell to primitive.")
-        print(e.stderr)
+    # run phonopy's symmetry finder in the phonopy folder (a v4 setup op)
+    result = _run_phonopy_setup(
+        phon_folder_path,
+        ["--symmetry", "-c", "POSCAR", "--tolerance", str(tolerance)],
+        "reduce the cell to primitive",
+    )
+    if result is None:
         return None
 
     # phonopy prints the space group and cell info to stdout - surface it
@@ -1032,23 +1053,8 @@ def phonopy_qha_phonons(
         vp.write_incar(phon_incar_path, encut, "INCAR", "phon")
 
         # create displacements
-        try:
-            sp.run(
-                ["phonopy", "-d", f"--dim={dim_str}", "--pa=auto", "-c", "POSCAR"],
-                cwd=phon_dir,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-        except FileNotFoundError:
-            print(
-                "ERROR: 'phonopy' command not found. "
-                "Is phonopy installed / the anaconda module loaded?"
-            )
-            return
-        except sp.CalledProcessError as e:
-            print(f"ERROR: phonopy failed to create displacements in {vol_dir.name}.")
-            print(e.stderr)
+        if _run_displacements(phon_dir, dim_str) is None:
+            print(f"Skipping {vol_dir.name}: displacement creation failed.")
             continue
 
         disp_files = sorted(
