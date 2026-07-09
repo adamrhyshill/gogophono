@@ -4,6 +4,7 @@ Given a parent directory, this walks the structure folders produced by the
 workflow and summarises how far each has progressed through the pipeline:
 
     convergence test  ->  threshold processing  ->  structure optimisation
+                                                      ->  phonopy calculations
 
 Nothing here writes or submits anything; it only inspects the files/folders each
 stage leaves behind:
@@ -13,7 +14,14 @@ stage leaves behind:
 * ``0_convergence_test/{INCAR_CONV,KPOINTS_CONV}`` -- written once the
   convergence data have been processed and k-points/ENCUT selected.
 * ``1_structure_optimisation/POSCAR.Opt`` -- written by ``run_opt.py`` when the
-  optimisation converges; ``Opt-NNN`` folders are the per-restart run dirs.
+  optimisation converges; ``Opt-NNN`` folders are the per-restart run dirs. A
+  structure may also carry reoptimisation folders (``1A_...``, ``1B_...``); the
+  report shows which one the rest of the workflow selects as the latest.
+
+Because we only read files (never the live queue), a stage is reported as
+FAILED only when a dead run leaves a positive failure marker behind; an
+incomplete run with no such marker is reported as still running, to avoid
+false alarms on healthy jobs.
 
 Gas-phase reference molecules are reported separately: they skip convergence
 entirely (they only provide a baseline energy for lattice-energy calculations)
@@ -21,11 +29,17 @@ and just run an optimisation, living in ``Gas_mols/1_<mol>_optimisation``.
 """
 
 import math
+import os
 from pathlib import Path
 
 import gogophono.tools.vasp_parse as vp
 from gogophono.convergence.conv_process import get_conv_val
-from gogophono.io_menu.file_validation import validate_conv_dir, validate_opt_dir
+from gogophono.io_menu.file_validation import (
+    validate_conv_dir,
+    validate_opt_dir,
+    find_opt_dirs,
+    find_opt_final,
+)
 
 CONV_DIR_NAME = "0_convergence_test"
 OPT_DIR_NAME = "1_structure_optimisation"
@@ -39,6 +53,94 @@ CONV_CSV_NAME = "convergence_test.csv"
 _CUTOFF_STEP = 50.0
 _CUTOFF_MAX = 1000.0
 _KSPACING_MAX_MIN = (1.250, 0.100)
+
+
+# --- Failure detection -----------------------------------------------------
+# Substrings (matched case-insensitively) that mean a VASP run or its SLURM job
+# died, rather than merely being mid-run. Kept specific: none of these appear in
+# a normal, progressing calculation, so their presence is a reliable FAILED
+# signal even though we cannot see the queue.
+_FAILURE_SIGNATURES = (
+    "a vasp run failed to complete",  # run_opt.py driver
+    "vasp run failed in",  # run_phon_sp.py driver
+    "error: job failed",  # run_conv.py driver
+    "very bad news",  # VASP fatal internal error
+    "internal error in subroutine",  # VASP fatal internal error
+    "zbrent: fatal error",  # VASP line-minimiser blow-up
+    "due to time limit",  # SLURM walltime kill
+    "oom-kill",  # SLURM out-of-memory kill
+    "out of memory",
+    "slurmstepd: error",  # SLURM step failure
+    "segmentation fault",
+)
+
+# Files in a run folder that may carry an error message.
+_FAILURE_SCAN_GLOBS = ("slurm-*", "*.out", "OUTCAR", "vasp.out", "std*")
+
+# Only the tail of each file is read - VASP/SLURM errors surface at the end, and
+# OUTCARs can be large.
+_FAILURE_SCAN_TAIL_BYTES = 65536
+
+
+def _file_tail_lower(path, n_bytes=_FAILURE_SCAN_TAIL_BYTES):
+    """Return the lower-cased tail (last ``n_bytes``) of a text file, or ''."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as handle:
+            if size > n_bytes:
+                handle.seek(-n_bytes, os.SEEK_END)
+            data = handle.read()
+    except OSError:
+        return ""
+    return data.decode("utf-8", errors="ignore").lower()
+
+
+def has_failure_signature(run_dir):
+    """True if any output file directly in ``run_dir`` carries a failure marker.
+
+    Only the top level of ``run_dir`` is scanned (not sub-run folders), so a
+    driver's ``slurm-*.out`` / per-task ``*.out`` logs are inspected without
+    reaching into nested run directories that have their own state.
+    """
+    run_dir = Path(run_dir)
+    if not run_dir.is_dir():
+        return False
+    seen = set()
+    for pattern in _FAILURE_SCAN_GLOBS:
+        for path in run_dir.glob(pattern):
+            if path in seen or not path.is_file():
+                continue
+            seen.add(path)
+            if any(sig in _file_tail_lower(path) for sig in _FAILURE_SIGNATURES):
+                return True
+    return False
+
+
+def run_state(run_dir):
+    """Classify a single VASP run directory from the files it leaves behind.
+
+    Returns one of:
+      * ``"complete"``    - OUTCAR ends cleanly (``check_complete`` succeeded)
+      * ``"failed"``      - a failure signature is present in the run's output
+      * ``"running"``     - started but neither complete nor visibly failed
+      * ``"not_started"`` - no OUTCAR / job output yet
+    """
+    run_dir = Path(run_dir)
+    if vp.check_complete(run_dir / "OUTCAR") != -1:
+        return "complete"
+    started = (run_dir / "OUTCAR").is_file() or any(
+        any(run_dir.glob(pattern)) for pattern in ("slurm-*", "*.out")
+    )
+    if not started:
+        return "not_started"
+    if has_failure_signature(run_dir):
+        return "failed"
+    return "running"
+
+
+def _is_failed_text(text):
+    """True if a status string reports a failure."""
+    return "FAIL" in text.upper()
 
 
 def find_structures(parent_dir):
@@ -88,18 +190,25 @@ def convergence_total(conv_dir):
 
 def convergence_status(conv_dir):
     """Return ``(text, done, total)`` describing the convergence run."""
-    csv_path = Path(conv_dir) / CONV_CSV_NAME
+    conv_dir = Path(conv_dir)
+    csv_path = conv_dir / CONV_CSV_NAME
     if not csv_path.is_file():
+        # no results yet: either still queued, or died before writing any row
+        if has_failure_signature(conv_dir):
+            return ("FAILED (no convergence output written)", 0, None)
         return ("queued / no output yet", 0, None)
 
     done = _count_csv_rows(csv_path)
     total = convergence_total(conv_dir)
-    if total is None:
-        return (f"running - {done} tests done (total unknown)", done, None)
-    if done >= total:
+    if total is not None and done >= total:
         return (f"COMPLETE ({done}/{total} tests)", done, total)
+
+    # incomplete - distinguish a dead sweep from one still running
+    state = "FAILED" if has_failure_signature(conv_dir) else "running"
+    if total is None:
+        return (f"{state} - {done} tests done (total unknown)", done, None)
     pct = int(round(100 * done / total))
-    return (f"running ({done}/{total} tests, {pct}%)", done, total)
+    return (f"{state} ({done}/{total} tests, {pct}%)", done, total)
 
 
 def processing_status(conv_dir):
@@ -116,21 +225,92 @@ def processing_status(conv_dir):
 def opt_dir_status(opt_dir):
     """Return text describing the optimisation in ``opt_dir`` (the folder that
     holds ``POSCAR.Opt``/``Opt-NNN`` directly). Shared by crystal-structure and
-    gas-phase optimisations."""
+    gas-phase optimisations.
+
+    Detects failure: the driver reports a crashed VASP run to the opt folder's
+    SLURM log, and VASP's own fatal errors land in the latest cycle's OUTCAR.
+    """
     opt_dir = Path(opt_dir)
     if not opt_dir.is_dir():
         return "not started"
     if validate_opt_dir(opt_dir):  # POSCAR.Opt present and non-empty
         return "COMPLETE"
-    cycles = list(opt_dir.glob("Opt-*"))
-    if cycles:
-        return f"running (restart cycle {len(cycles)})"
-    return "queued / no output yet"
+    cycles = sorted(opt_dir.glob("Opt-*"))
+    if not cycles:
+        if has_failure_signature(opt_dir):
+            return "FAILED (no optimisation cycles produced)"
+        return "queued / no output yet"
+
+    # Opt-NNN is zero-padded, so the lexically last folder is the newest cycle
+    latest = cycles[-1]
+    n_cycles = len(cycles)
+    state = run_state(latest)
+    if state == "failed" or has_failure_signature(opt_dir):
+        return f"FAILED in restart cycle {n_cycles} ({latest.name})"
+    if state == "complete":
+        # a finished cycle with no POSCAR.Opt means more restarts were expected
+        return f"running (restart cycle {n_cycles} done, {latest.name})"
+    return f"running (restart cycle {n_cycles}, {latest.name})"
 
 
-def optimisation_status(struct_dir):
-    """Return text describing a crystal structure's optimisation."""
-    return opt_dir_status(Path(struct_dir) / OPT_DIR_NAME)
+def optimisation_report(struct_dir):
+    """Report the optimisation stage for ``struct_dir``.
+
+    A structure may have several optimisation folders: the original
+    ``1_structure_optimisation`` plus reoptimisations ``1A_...``, ``1B_...``.
+    ``find_opt_final`` is what the rest of the workflow (e.g. the phonopy menu)
+    uses to pick the one to carry forward, so the report names *that* choice as
+    the latest and lists the others so their failures stay visible.
+
+    Returns a dict with ``selected_name``, ``selected_text``, ``optimised``,
+    ``failed`` and ``others`` (a list of ``(name, text)``).
+    """
+    struct_dir = Path(struct_dir)
+    opt_dirs = find_opt_dirs(struct_dir)
+    if not opt_dirs:
+        return {
+            "selected_name": None,
+            "selected_text": "not started",
+            "optimised": False,
+            "failed": False,
+            "others": [],
+        }
+
+    per_dir = {d.name: opt_dir_status(d) for d in opt_dirs}
+    selected_name = Path(find_opt_final(struct_dir)).name
+    if selected_name not in per_dir:
+        # find_opt_final fell back to the parent (unlabelled folders); pick the
+        # lexically greatest real optimisation folder instead
+        selected_name = max(per_dir)
+
+    selected_text = per_dir[selected_name]
+    others = [
+        (name, text) for name, text in sorted(per_dir.items()) if name != selected_name
+    ]
+    # the pipeline's health follows the *selected* optimisation; a superseded
+    # earlier attempt that failed is still listed in ``others`` for visibility
+    # but does not, on its own, mark the structure as failed
+    return {
+        "selected_name": selected_name,
+        "selected_text": selected_text,
+        "optimised": selected_text == "COMPLETE",
+        "failed": _is_failed_text(selected_text),
+        "others": others,
+    }
+
+
+def _force_run_tally(phon_dir):
+    """(completed, failed, total) over the disp-XXX force run folders."""
+    completed = failed = total = 0
+    for d in Path(phon_dir).glob("disp-*"):
+        if d.is_dir() and d.name.split("-")[-1].isdigit():
+            total += 1
+            state = run_state(d)
+            if state == "complete":
+                completed += 1
+            elif state == "failed":
+                failed += 1
+    return completed, failed, total
 
 
 def _count_displacements(phon_dir):
@@ -142,28 +322,15 @@ def _count_displacements(phon_dir):
     )
 
 
-def _count_completed_forces(phon_dir):
-    """Number of displacement force runs (disp-XXX) that finished cleanly.
-
-    Mirrors the force-set collection: each displacement runs VASP in its own
-    ``disp-XXX`` folder, so a completed run leaves a finished OUTCAR there.
-    """
-    completed = 0
-    for d in Path(phon_dir).glob("disp-*"):
-        if d.is_dir() and d.name.split("-")[-1].isdigit():
-            if vp.check_complete(d / "OUTCAR") != -1:
-                completed += 1
-    return completed
-
-
 def phonopy_status(struct_dir):
     """Return a dict describing how far the phonopy pipeline has progressed for
     ``struct_dir`` (the folder that holds ``2_phonopy_calcs``).
 
-    Reports each stage the phonopy workflow leaves a marker for:
+    Reports each stage the phonopy workflow leaves a marker for, flagging any
+    that have failed:
 
     * displacements  -- ``POSCAR-XXX`` + ``phonopy_disp.yaml`` from ``phonopy -d``
-    * force calcs    -- completed ``disp-XXX`` single points
+    * force calcs    -- completed ``disp-XXX`` single points (+ any that failed)
     * FORCE_SETS     -- forces collected into ``FORCE_SETS``
     * Born calc      -- the optional DFPT run in ``born_calc``
     * BORN file      -- ``BORN`` generated from that DFPT run
@@ -186,12 +353,19 @@ def phonopy_status(struct_dir):
         disp_text = "not generated"
     displaced = bool(n_disp and has_disp_yaml)
 
-    # 2) force single points (one completed run per displacement)
-    n_forces = _count_completed_forces(phon_dir)
+    # 2) force single points (one completed run per displacement). A walltime /
+    # OOM kill of the array shows up in the phon folder's own logs (slurm / the
+    # per-displacement .out files), so fold that in as a failure signal too.
+    n_forces, n_failed, _ = _force_run_tally(phon_dir)
+    folder_failed = has_failure_signature(phon_dir)
+    forces_failed = bool(n_failed) or (folder_failed and displaced and n_forces < n_disp)
     if not displaced:
         force_text = "pending"
     elif n_forces >= n_disp:
         force_text = f"COMPLETE ({n_forces}/{n_disp})"
+    elif forces_failed:
+        detail = f"{n_failed} failed, " if n_failed else ""
+        force_text = f"FAILED ({detail}{n_forces}/{n_disp} complete)"
     elif n_forces:
         force_text = f"running ({n_forces}/{n_disp} completed)"
     else:
@@ -207,12 +381,17 @@ def phonopy_status(struct_dir):
     if not born_calc_dir.is_dir():
         born_calc_text = "not started (optional)"
         born_calc_done = False
-    elif vp.check_complete(born_calc_dir / "OUTCAR") != -1:
-        born_calc_text = "COMPLETE"
-        born_calc_done = True
+        born_calc_failed = False
     else:
-        born_calc_text = "queued / running"
-        born_calc_done = False
+        state = run_state(born_calc_dir)
+        born_calc_text = {
+            "complete": "COMPLETE",
+            "failed": "FAILED",
+            "running": "queued / running",
+            "not_started": "queued / no output yet",
+        }[state]
+        born_calc_done = state == "complete"
+        born_calc_failed = state == "failed"
 
     # 5) BORN file generated from the DFPT run
     born_file = (phon_dir / "BORN").is_file()
@@ -224,12 +403,15 @@ def phonopy_status(struct_dir):
         "displaced": displaced,
         "force_text": force_text,
         "forces_done": forces_done,
+        "forces_failed": forces_failed,
         "force_sets_text": force_sets_text,
         "force_sets": force_sets,
         "born_calc_text": born_calc_text,
         "born_calc_done": born_calc_done,
+        "born_calc_failed": born_calc_failed,
         "born_file_text": born_file_text,
         "born_file": born_file,
+        "failed": forces_failed or born_calc_failed,
     }
 
 
@@ -248,20 +430,26 @@ def find_gas_optimisations(parent_dir):
 
 
 def structure_status(struct_dir):
-    """Collect the three-stage status for a single structure folder."""
+    """Collect the full pipeline status for a single structure folder."""
     conv_dir = Path(struct_dir) / CONV_DIR_NAME
     conv_text, done, total = convergence_status(conv_dir)
     proc_text = processing_status(conv_dir)
-    opt_text = optimisation_status(struct_dir)
+    opt = optimisation_report(struct_dir)
+    phonopy = phonopy_status(struct_dir)
     return {
         "name": Path(struct_dir).name,
         "conv_text": conv_text,
         "conv_done": total is not None and done >= total,
+        "conv_failed": _is_failed_text(conv_text),
         "proc_text": proc_text,
         "processed": proc_text != "pending",
-        "opt_text": opt_text,
-        "optimised": opt_text == "COMPLETE",
-        "phonopy": phonopy_status(struct_dir),
+        "opt": opt,
+        "optimised": opt["optimised"],
+        "opt_failed": opt["failed"],
+        "phonopy": phonopy,
+        "failed": _is_failed_text(conv_text)
+        or opt["failed"]
+        or (phonopy.get("started") and phonopy.get("failed")),
     }
 
 
@@ -269,8 +457,10 @@ def report_progress(parent_dir):
     """Print a progress report for everything under ``parent_dir``.
 
     Crystal structures are reported through the full convergence -> processing
-    -> optimisation pipeline; gas-phase reference molecules are reported
-    separately with only their optimisation status.
+    -> optimisation -> phonopy pipeline; gas-phase reference molecules are
+    reported separately with only their optimisation status. Any stage that has
+    failed is flagged, and the optimisation line names which optimisation folder
+    is selected as the latest.
     """
     parent = Path(parent_dir)
     structures = find_structures(parent)
@@ -287,7 +477,7 @@ def report_progress(parent_dir):
 
     if structures:
         print(f"\nCrystal structures ({len(structures)}):\n")
-        n_conv = n_proc = n_opt = 0
+        n_conv = n_proc = n_opt = n_failed = 0
         for i, struct in enumerate(structures, 1):
             try:
                 status = structure_status(struct)
@@ -297,13 +487,27 @@ def report_progress(parent_dir):
             n_conv += status["conv_done"]
             n_proc += status["processed"]
             n_opt += status["optimised"]
-            print(f"[{i}] {status['name']}")
+            n_failed += bool(status["failed"])
+
+            flag = "  [!] has failures" if status["failed"] else ""
+            print(f"[{i}] {status['name']}{flag}")
             print(f"    Convergence : {status['conv_text']}")
             print(f"    Processing  : {status['proc_text']}")
-            print(f"    Optimisation: {status['opt_text']}")
+
+            opt = status["opt"]
+            if opt["selected_name"]:
+                print(
+                    f"    Optimisation: {opt['selected_text']}  "
+                    f"(latest selected: {opt['selected_name']})"
+                )
+            else:
+                print(f"    Optimisation: {opt['selected_text']}")
+            for name, text in opt["others"]:
+                print(f"        other: {name}: {text}")
+
             phonopy = status["phonopy"]
             if phonopy["started"]:
-                print(f"    Phonopy:")
+                print("    Phonopy:")
                 print(f"      Displacements   : {phonopy['disp_text']}")
                 print(f"      Force calcs     : {phonopy['force_text']}")
                 print(f"      Force sets      : {phonopy['force_sets_text']}")
@@ -313,15 +517,17 @@ def report_progress(parent_dir):
         total = len(structures)
         print(
             f"Crystal summary: {n_conv}/{total} convergence complete, "
-            f"{n_proc}/{total} processed, {n_opt}/{total} optimised."
+            f"{n_proc}/{total} processed, {n_opt}/{total} optimised, "
+            f"{n_failed}/{total} with failures."
         )
 
     if gas_opts:
         print(f"\nGas-phase molecules ({len(gas_opts)}, optimisation only):\n")
-        n_gas = 0
+        n_gas = n_gas_failed = 0
         for i, opt_dir in enumerate(gas_opts, 1):
             state = opt_dir_status(opt_dir)
             n_gas += state == "COMPLETE"
+            n_gas_failed += _is_failed_text(state)
             # folder is "1_<mol>_optimisation"; show the <mol> part
             name = opt_dir.name
             if name.startswith("1_") and name.endswith("_optimisation"):
@@ -329,4 +535,7 @@ def report_progress(parent_dir):
             print(f"[G{i}] {name}")
             print(f"    Optimisation: {state}")
             print()
-        print(f"Gas summary: {n_gas}/{len(gas_opts)} optimised.")
+        print(
+            f"Gas summary: {n_gas}/{len(gas_opts)} optimised, "
+            f"{n_gas_failed}/{len(gas_opts)} with failures."
+        )
