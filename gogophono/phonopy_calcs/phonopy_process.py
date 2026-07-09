@@ -342,6 +342,15 @@ def phonopy_forces_submit(
     incar_path = Path(phon_folder_path / "INCAR")
     vp.incar_change(incar_path, ["IBRION", "NSW"], [-1, 0])
 
+    # the shared INCAR's MAGMOM was seeded from the unit cell, but these runs
+    # use the larger displaced supercells - VASP rejects a MAGMOM whose entry
+    # count does not match the supercell's NIONS. Re-seed it from a displacement
+    # supercell (all displacements share the same composition/ordering).
+    if "MAGMOM" in vp.parse_incar(incar_path):
+        is_magnetic, magmom = vp.check_magnetic(disp_files[0])
+        if is_magnetic:
+            vp.incar_change(incar_path, ["MAGMOM"], [vp.format_magmom(magmom)])
+
     # size cores/nodes from a displacement supercell (all are the same size) -
     # the supercell is much larger than the unit cell, so inheriting the
     # optimisation's resources would under-provision. No-op unless auto mode.
@@ -1066,6 +1075,15 @@ def phonopy_qha_phonons(
         if not disp_files:
             print(f"ERROR: no displacements produced in {vol_dir.name}, skipping.")
             continue
+
+        # re-seed MAGMOM for the supercell (the INCAR was written against the
+        # unit cell, so its MAGMOM count would not match the supercell NIONS)
+        if "MAGMOM" in vp.parse_incar(phon_incar_path):
+            is_magnetic, magmom = vp.check_magnetic(disp_files[0])
+            if is_magnetic:
+                vp.incar_change(
+                    phon_incar_path, ["MAGMOM"], [vp.format_magmom(magmom)]
+                )
 
         res = hpc.resolve_resources_for_poscar(resources, disp_files[0])
         vp.incar_change(

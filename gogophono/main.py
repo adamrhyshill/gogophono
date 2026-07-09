@@ -53,6 +53,7 @@ from gogophono.io_menu import mode
 from gogophono.io_menu import defaults
 from gogophono.workflow import status_report
 from gogophono.tools import lattice_energy
+from gogophono.tools.mode_detect import recommend_mode
 
 # Terminal verbosity: the default lives in gogophono.io_menu.defaults; applying it here
 # propagates to every module that prints through gogophono.io_menu.output.say().
@@ -142,6 +143,42 @@ def get_confirm(prompt):
             print("Invalid input. Please enter 'y' or 'n'.")
 
 
+def check_mode_recommendation(struct_path):
+    """Analyse ``struct_path`` and, if it disagrees with the current operation
+    mode, offer to switch. Updates the global ``struct_mode`` on a switch.
+
+    The recommendation is based on bonding dimensionality (molecular 0-D units
+    => 'mol', extended network => 'mat'); the user always confirms, since the
+    mode also drives convergence/optimisation INCAR defaults.
+    """
+    global struct_mode
+    recommended, reason = recommend_mode(struct_path)
+    if recommended is None:
+        # analysis could not classify it - stay silent-but-informative
+        print(f"Mode auto-detect: {reason}. Keeping {struct_mode} mode.")
+        return
+    if recommended == struct_mode:
+        print(
+            f"Mode auto-detect: {reason}. Current '{struct_mode}' mode already "
+            "matches."
+        )
+        return
+    print(f"\nMode auto-detect: {reason}.")
+    print(
+        f"This suggests '{recommended}' ({mode.MODE_NAMES[recommended]}) mode, "
+        f"but you are in '{struct_mode}' ({mode.MODE_NAMES[struct_mode]}) mode - "
+        "they use different INCAR defaults."
+    )
+    if get_confirm(
+        f"Switch to {mode.MODE_NAMES[recommended]} ({recommended}) mode? (y/n): "
+    ):
+        struct_mode = recommended
+        mode.set_struct_mode(recommended)
+        print(f"Swapped to {mode.MODE_NAMES[struct_mode]} mode.")
+    else:
+        print(f"Keeping {mode.MODE_NAMES[struct_mode]} mode.")
+
+
 ####### convergence menu function ######
 def convergence_menu():
     # start from the central defaults; the menu can override them per run
@@ -178,6 +215,9 @@ def convergence_menu():
                         poscar_path = struct_path
 
                     if poscar_path and validate_file(poscar_path, silent=False):
+                        # flag whether this structure looks molecular or extended
+                        # and offer to align the mode before writing INCARs
+                        check_mode_recommendation(poscar_path)
                         resources = prompt_job_resources()
                         conv_setup(poscar_path, resources)
                     else:
@@ -1045,12 +1085,26 @@ def main_menu():
         if choice in MAIN_MENU_ITEMS:
             MAIN_MENU_ITEMS[choice][1]()
         elif choice in ("M", "m"):
-            struct_mode = "mat" if struct_mode == "mol" else "mol"
-            # propagate the swap to the single control point
-            mode.set_struct_mode(struct_mode)
             print(
-                f"Swapped to {mode.MODE_NAMES[struct_mode]} mode. Default INCAR values have changed."
+                f"\nCurrent mode: {mode.MODE_NAMES[struct_mode]} ({struct_mode})."
             )
+            print("  [d] Detect recommended mode from a structure file")
+            print("  [t] Toggle manually")
+            print("  [Enter] Cancel")
+            sub = input("Choose: ").strip().lower()
+            if sub == "d":
+                struct_path = get_file_path("POSCAR or CIF to analyse")
+                if validate_file(struct_path, silent=False):
+                    check_mode_recommendation(struct_path)
+                else:
+                    print("Structure file does not exist.")
+            elif sub == "t":
+                struct_mode = "mat" if struct_mode == "mol" else "mol"
+                # propagate the swap to the single control point
+                mode.set_struct_mode(struct_mode)
+                print(
+                    f"Swapped to {mode.MODE_NAMES[struct_mode]} mode. Default INCAR values have changed."
+                )
             pause()
         elif choice in ("V", "v"):
             # flip verbosity via the single control point; this also (un)mutes

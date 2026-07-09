@@ -115,6 +115,21 @@ pref_potcar = {
 }
 
 
+def format_incar_value(value):
+    """Render a parsed INCAR value back into native VASP syntax.
+
+    ``parse_incar`` turns a space-separated field (e.g. ``LDAUL = -1 -1 -1``)
+    into a Python list. Writing that list straight through an f-string would emit
+    ``LDAUL=[-1, -1, -1]`` (or ``['-1', '-1', '-1']``), which VASP cannot parse -
+    it reports ``IERR=5, Found N=0 data items``. Join list/tuple values with
+    spaces so multi-valued tags (LDAUL/LDAUU/LDAUJ, MAGMOM, ...) round-trip as
+    real INCAR arrays; scalars pass through unchanged.
+    """
+    if isinstance(value, (list, tuple)):
+        return " ".join(str(item) for item in value)
+    return str(value)
+
+
 def incar_change(incar_path, incar_tags_change, incar_values_change):
     """Set (or remove) INCAR tags in-place.
 
@@ -144,7 +159,7 @@ def incar_change(incar_path, incar_tags_change, incar_values_change):
         # rewrite the INCAR with the updated tags
         with open(incar_path, "w") as file:
             for key, value in incar_dict.items():
-                file.write(f"{key}={value}\n")
+                file.write(f"{key}={format_incar_value(value)}\n")
 
 
 def parse_incar(filepath):
@@ -891,7 +906,7 @@ def write_incar(path, cutoff, name, stage, cores=12, nodes=1):
     # write INCAR with converged encut value
     with open(incar_path, "w") as file:
         for key, value in incar_data.items():
-            file.write(f"{key}={value}\n")
+            file.write(f"{key}={format_incar_value(value)}\n")
 
     # set NCORE to a divisor of the total MPI ranks (cores * nodes) and drop any
     # NPAR (VASP honours only one of the two; leaving a stale NPAR aborts the run

@@ -440,7 +440,12 @@ source deactivate
 def submit_job(job_path):
     # absolute path to job folder
     abs_path = Path(job_path).parent.absolute()
-    # go into folder
+    # sbatch must run from the job folder so relative paths in the SLURM script
+    # and its output land there. Remember the caller's cwd and restore it
+    # afterwards - otherwise the process is left inside the job folder, which
+    # breaks any relative paths the caller still holds (e.g. the phonopy menu's
+    # auto-detected optimisation path) and drifts subsequent batch submissions.
+    prev_cwd = os.getcwd()
     os.chdir(abs_path)
     # find job script name
     job_name = Path(job_path).name
@@ -461,3 +466,5 @@ def submit_job(job_path):
     except sp.CalledProcessError as e:
         print("Error submitting job:")
         print(e.stderr)
+    finally:
+        os.chdir(prev_cwd)
