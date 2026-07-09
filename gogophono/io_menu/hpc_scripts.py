@@ -316,9 +316,23 @@ def prompt_job_resources():
     return JobResources(cores, walltime, nodes, auto=False)
 
 
-def write_job_script(job_type, job_name, cores, walltime, nodes):
+def write_job_script(
+    job_type, job_name, cores, walltime, nodes, array_size=None, array_throttle=None
+):
     config = get_config()
     system_name = get_system_name()
+
+    # optional SLURM job-array directive ('#SBATCH --array=1-N%K'): used by the
+    # phonon force step to run one displacement per array task, with K capping
+    # how many tasks run at once. Empty string when not an array job.
+    if array_size and array_size > 0:
+        if array_throttle and array_throttle > 0:
+            array_directive = f"#SBATCH --array=1-{array_size}%{array_throttle}"
+        else:
+            array_directive = f"#SBATCH --array=1-{array_size}"
+    else:
+        array_directive = ""
+
     if config["type"] == "SLURM":
         if system_name == "ARCHER":
             # Extract values from YAML
@@ -348,6 +362,7 @@ def write_job_script(job_type, job_name, cores, walltime, nodes):
 #SBATCH --account={account_name}
 #SBATCH --partition={pe_name}
 {f"#SBATCH --qos={qos}" if qos else ""}
+{array_directive}
 
 # Setup the job environment (this module needs to be loaded before any other modules).
 
@@ -403,6 +418,7 @@ conda deactivate
 #SBATCH -J {job_name}
 #SBATCH -A {account_name}
 {f"#SBATCH --qos={qos}" if qos else ""}
+{array_directive}
 
 module load {anaconda_mod}
 module load {vasp_mod}

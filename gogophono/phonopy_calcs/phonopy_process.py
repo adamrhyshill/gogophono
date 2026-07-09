@@ -10,6 +10,12 @@ import subprocess as sp
 
 from importlib_resources import files
 
+# Cap on how many phonon displacement array tasks run concurrently. The force
+# calculations are independent, so they submit as a SLURM job array; this limits
+# how many run at once so a large displacement set does not flood the queue with
+# whole-node jobs simultaneously.
+PHON_ARRAY_MAX_CONCURRENT = 20
+
 ## TODO - finish menu design
 ## TODO - check phonopy working as required install
 ## TODO - decide what functions and flags can be used for phonopy plots
@@ -353,7 +359,12 @@ def phonopy_forces_submit(
     python_template_path = Path(python_template_dir / "run_phon_sp.py")
     shutil.copy(python_template_path, phon_folder_path)
 
-    # write and submit the job script
+    # write and submit the job script. Each displacement is an independent
+    # static run, so submit them as a SLURM job array (one task per
+    # displacement) rather than looping serially in a single allocation: they
+    # run concurrently, each needing only a single-displacement walltime, with
+    # concurrency capped by PHON_ARRAY_MAX_CONCURRENT.
+    n_disp = len(disp_files)
     sub_job_path = Path(phon_folder_path / "phonopy_forces_VASP.sub")
     script_contents = hpc.write_job_script(
         "run_phon_sp.py",
@@ -361,12 +372,15 @@ def phonopy_forces_submit(
         resources.cores,
         resources.time,
         resources.nodes,
+        array_size=n_disp,
+        array_throttle=PHON_ARRAY_MAX_CONCURRENT,
     )
     with open(sub_job_path, "w") as jobscript:
         jobscript.write(script_contents)
 
     print(
-        f"Submitting {len(disp_files)} displacement single-point calculation(s)."
+        f"Submitting {n_disp} displacement single-point calculation(s) as a job "
+        f"array (max {PHON_ARRAY_MAX_CONCURRENT} running concurrently)."
     )
     _submit_or_dry(sub_job_path, dry_run)
 
