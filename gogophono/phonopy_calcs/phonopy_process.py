@@ -436,8 +436,12 @@ def phonopy_force_sets(opt_folder_path):
         for d in phon_folder_path.glob("disp-*")
         if d.is_dir() and d.name.split("-")[-1].isdigit()
     )
+    # use absolute paths: phonopy runs with cwd=phon_folder_path, so a relative
+    # path that still contains the '2_phonopy_calcs' prefix (which happens when
+    # opt_folder_path is relative) would be resolved inside that folder again and
+    # reported as "not found". Resolving decouples the args from phonopy's cwd.
     vasprun_files = [
-        str(d / "vasprun.xml")
+        str((d / "vasprun.xml").resolve())
         for d in disp_dirs
         if (d / "vasprun.xml").exists()
     ]
@@ -1150,8 +1154,13 @@ def phonopy_qha_process(opt_folder_path, mesh=(20, 20, 20)):
             for d in phon_dir.glob("disp-*")
             if d.is_dir() and d.name.split("-")[-1].isdigit()
         )
+        # absolute paths - phonopy runs with cwd=phon_dir, so a relative path
+        # containing the folder prefix would be resolved inside it again (see
+        # phonopy_force_sets).
         vaspruns = [
-            str(d / "vasprun.xml") for d in disp_dirs if (d / "vasprun.xml").exists()
+            str((d / "vasprun.xml").resolve())
+            for d in disp_dirs
+            if (d / "vasprun.xml").exists()
         ]
         if not vaspruns:
             print(f"WARNING: {vol_dir.name} has no completed force runs; skipping.")
