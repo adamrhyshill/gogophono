@@ -48,13 +48,17 @@ def _run_phonopy_setup(cwd, args, action):
             # this entry point isn't installed - try the next one
             continue
         except sp.CalledProcessError as e:
-            stderr = e.stderr or ""
+            # phonopy prints its diagnostics to stdout as well as stderr, so
+            # combine both - otherwise the real reason for the failure (e.g. a
+            # force/displacement count mismatch or an unparseable vasprun.xml)
+            # is hidden and only the generic message below is shown.
+            output = (e.stdout or "") + (e.stderr or "")
             # a v4 'phonopy' rejects setup operations with a message pointing at
             # phonopy-init; fall through to that rather than reporting failure
-            if exe == "phonopy" and "phonopy-init" in stderr:
+            if exe == "phonopy" and "phonopy-init" in output:
                 continue
             print(f"ERROR: phonopy failed to {action}.")
-            print(stderr)
+            print(output)
             return None
     print(
         f"ERROR: could not {action} - neither 'phonopy-init' (v4) nor "
