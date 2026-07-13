@@ -558,12 +558,51 @@ def _run_phonopy_load(phon_folder_path, args, action):
         )
         return None
     except sp.CalledProcessError as e:
+        # phonopy writes its diagnostics to stdout as well as stderr, so combine
+        # both - otherwise the real reason for the failure is hidden.
         print(f"ERROR: phonopy failed to {action}.")
-        print(e.stderr)
+        print((e.stdout or "") + (e.stderr or ""))
         return None
 
     print(result.stdout)
     return result.stdout
+
+
+def phonopy_force_constants(opt_folder_path):
+    """Write the force constants from FORCE_SETS as FORCE_CONSTANTS and hdf5.
+
+    Runs ``phonopy-load phonopy_disp.yaml --writefc`` (text ``FORCE_CONSTANTS``)
+    and ``phonopy-load phonopy_disp.yaml --writefc --hdf5``
+    (``force_constants.hdf5``). phonopy-load rebuilds the force constants from
+    phonopy_disp.yaml + FORCE_SETS, so both files hold the same data in the two
+    formats that phonopy and downstream tools accept (the HDF5 form is faster to
+    read for large supercells). Returns the ``(FORCE_CONSTANTS,
+    force_constants.hdf5)`` paths, or None on failure.
+    """
+    phon = _phon_folder(opt_folder_path)
+    if not _require_postprocess_inputs(phon):
+        return None
+
+    # text FORCE_CONSTANTS (default format)
+    if _run_phonopy_load(phon, ["--writefc"], "write FORCE_CONSTANTS") is None:
+        return None
+    fc_text = Path(phon / "FORCE_CONSTANTS")
+    if not fc_text.exists():
+        print("ERROR: phonopy did not produce FORCE_CONSTANTS.")
+        return None
+
+    # HDF5 force_constants.hdf5 (--hdf5 switches the force-constants I/O format)
+    if _run_phonopy_load(
+        phon, ["--writefc", "--hdf5"], "write force_constants.hdf5"
+    ) is None:
+        return None
+    fc_hdf5 = Path(phon / "force_constants.hdf5")
+    if not fc_hdf5.exists():
+        print("ERROR: phonopy did not produce force_constants.hdf5.")
+        return None
+
+    print(f"Force constants written to {fc_text} (text) and {fc_hdf5} (HDF5).")
+    return fc_text, fc_hdf5
 
 
 def _mesh_args(mesh):
@@ -757,7 +796,7 @@ def phonopy_born_submit(
     Sets up a ``born_calc`` subfolder with the phonon unit cell and a static
     DFPT INCAR (LEPSILON=.TRUE., IBRION=-1, NSW=0, LREAL=.FALSE.) that makes VASP
     compute the macroscopic dielectric tensor and Born effective charges. The
-    BORN file is generated from the result afterwards (option 7). Only needed for
+    BORN file is generated from the result afterwards (option 8). Only needed for
     polar/insulating systems where LO-TO splitting matters.
     """
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
@@ -843,7 +882,7 @@ def phonopy_born_generate(opt_folder_path):
     if not vasprun_path.exists():
         print(
             f"ERROR: {vasprun_path} not found. "
-            "Run the DFPT dielectric/Born-charge calculation first (option 6)."
+            "Run the DFPT dielectric/Born-charge calculation first (option 7)."
         )
         return None
 
@@ -871,8 +910,10 @@ def phonopy_born_generate(opt_folder_path):
         )
         return None
     except sp.CalledProcessError as e:
+        # phonopy-vasp-born writes its diagnostics to stdout as well as stderr,
+        # so combine both - otherwise the real reason for the failure is hidden.
         print("ERROR: phonopy-vasp-born failed to generate the BORN data.")
-        print(e.stderr)
+        print((e.stdout or "") + (e.stderr or ""))
         return None
 
     born_path = Path(phon_folder_path / "BORN")
@@ -1237,8 +1278,10 @@ def phonopy_qha_process(opt_folder_path, mesh=(20, 20, 20)):
         )
         return None
     except sp.CalledProcessError as e:
+        # phonopy-qha writes its diagnostics to stdout as well as stderr, so
+        # combine both - otherwise the real reason for the failure is hidden.
         print("ERROR: phonopy-qha failed.")
-        print(e.stderr)
+        print((e.stdout or "") + (e.stderr or ""))
         return None
 
     print(result.stdout)

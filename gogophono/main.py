@@ -33,6 +33,7 @@ from gogophono.phonopy_calcs.phonopy_process import (
     reduce_to_primitive,
     phonopy_forces_submit,
     phonopy_force_sets,
+    phonopy_force_constants,
     phonopy_band_plot,
     phonopy_dos_plot,
     phonopy_pdos_plot,
@@ -511,9 +512,10 @@ def phonopy_menu():
         print("3. Create displaced supercells")
         print("4. Submit force calculations")
         print("5. Create force sets")
-        print("6. Submit BORN/dielectric calc (optional - polar/insulating)")
-        print("7. Generate BORN file (optional)")
-        print("8. Quasi-harmonic approximation (QHA)")
+        print("6. Write force constants (FORCE_CONSTANTS + hdf5)")
+        print("7. Submit BORN/dielectric calc (optional - polar/insulating)")
+        print("8. Generate BORN file (optional)")
+        print("9. Quasi-harmonic approximation (QHA)")
         print(f"D. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
         print("0. Return to main menu")
 
@@ -595,18 +597,25 @@ def phonopy_menu():
                 phonopy_force_sets(opt_path)
                 pause()
             case "6":
+                print("Write force constants (FORCE_CONSTANTS + hdf5):")
+                # build the real-space force constants from FORCE_SETS and write
+                # them in both the text and HDF5 formats phonopy / downstream
+                # tools read
+                phonopy_force_constants(opt_path)
+                pause()
+            case "7":
                 print("Submit BORN/dielectric (LEPSILON) calculation:")
                 # separate static DFPT run for the dielectric tensor and Born
                 # effective charges (only needed for polar/insulating systems)
                 resources = prompt_job_resources()
                 phonopy_born_submit(opt_path, resources, dry_run)
                 pause()
-            case "7":
+            case "8":
                 print("Generating BORN file:")
-                # build the BORN file from the completed DFPT run (option 6)
+                # build the BORN file from the completed DFPT run (option 7)
                 phonopy_born_generate(opt_path)
                 pause()
-            case "8":
+            case "9":
                 phonopy_qha_menu(opt_path, opt_exists, dry_run)
             case "d" | "D":
                 dry_run = not dry_run
