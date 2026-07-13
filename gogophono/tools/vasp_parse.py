@@ -9,6 +9,7 @@ from gogophono.io_menu.file_validation import validate_file
 from gogophono.io_menu.config import get_config
 from gogophono.io_menu.config import get_template_dir
 from gogophono.io_menu.mode import get_struct_mode
+from gogophono.io_menu.magnetism import get_magnetism
 
 from importlib_resources import files
 
@@ -887,14 +888,28 @@ def write_incar(path, cutoff, name, stage, cores=12, nodes=1):
     incar_data = parse_incar(template_incar_path)
     incar_data["ENCUT"] = cutoff
 
-    # if a POSCAR sits alongside the INCAR and contains magnetic elements,
-    # enable spin polarisation and seed MAGMOM
+    # decide spin polarisation / MAGMOM. The global magnetism control lets the
+    # user override the composition heuristic (get_magnetism from the menu):
+    #   "off" -> force non-magnetic (ISPIN=1, no MAGMOM) even if flagged magnetic
+    #   "on"  -> force spin-polarised (ISPIN=2 + seeded MAGMOM) for every cell
+    #   "auto"-> heuristic: spin-polarise + seed MAGMOM only when flagged magnetic
+    magnetism = get_magnetism()
     poscar_path = path.with_name("POSCAR")
-    if validate_file(poscar_path, silent):
-        is_magnetic, magmom = check_magnetic(poscar_path)
-        if is_magnetic:
+    if magnetism == "off":
+        # note the mat templates default to ISPIN=2, so we must set it explicitly
+        incar_data["ISPIN"] = 1
+        incar_data.pop("MAGMOM", None)
+    elif magnetism == "on":
+        if validate_file(poscar_path, silent):
+            _, magmom = check_magnetic(poscar_path)
             incar_data["ISPIN"] = 2
             incar_data["MAGMOM"] = format_magmom(magmom)
+    else:  # "auto"
+        if validate_file(poscar_path, silent):
+            is_magnetic, magmom = check_magnetic(poscar_path)
+            if is_magnetic:
+                incar_data["ISPIN"] = 2
+                incar_data["MAGMOM"] = format_magmom(magmom)
 
     # make file called name
     incar_path = path.with_name(name)

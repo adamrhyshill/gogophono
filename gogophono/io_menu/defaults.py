@@ -16,6 +16,12 @@ SILENT = True
 # (decides which default INCAR values are used; see gogophono.io_menu.mode).
 STRUCT_MODE = "mol"
 
+# Magnetism treatment for generated INCARs (see gogophono.io_menu.magnetism):
+# "auto" uses the composition heuristic, "off" forces ISPIN=1 / no MAGMOM, "on"
+# forces spin-polarisation. Use "off" to override a false-positive magnetic flag
+# (e.g. d0 transition metals like Ti(IV) in SrTiO3).
+MAGNETISM = "auto"
+
 # --- Convergence acceptance thresholds ---
 
 # Pressure / k-points convergence threshold, in kbar. A parameter counts as

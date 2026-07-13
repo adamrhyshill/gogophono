@@ -50,6 +50,7 @@ from gogophono.io_menu.hpc_scripts import prompt_job_resources
 from gogophono.io_menu.config import load_workflow_config
 from gogophono.io_menu import output
 from gogophono.io_menu import mode
+from gogophono.io_menu import magnetism
 from gogophono.io_menu import defaults
 from gogophono.workflow import status_report
 from gogophono.tools import lattice_energy
@@ -65,6 +66,10 @@ output.set_silent(silent)
 # module that reads gogophono.io_menu.mode.get_struct_mode().
 struct_mode = defaults.STRUCT_MODE
 mode.set_struct_mode(struct_mode)
+
+# Magnetism treatment for generated INCARs ('auto'/'off'/'on'): applying the
+# default here (and on change) propagates to gogophono.tools.vasp_parse.write_incar.
+magnetism.set_magnetism(defaults.MAGNETISM)
 
 # ensure yaml file is present - copy if not
 load_workflow_config()
@@ -1077,6 +1082,11 @@ def main_menu():
         for key, (label, _) in MAIN_MENU_ITEMS.items():
             print(f"{key}. {label}")
         print(f"M. Swap Operation Mode. Currently {struct_mode} mode.")
+        mag_state = magnetism.get_magnetism()
+        print(
+            f"S. Set Magnetism Treatment. Currently "
+            f"{magnetism.MAGNETISM_NAMES[mag_state]} ({mag_state})."
+        )
         output_state = "silent" if output.is_silent() else "verbose"
         print(f"V. Toggle Verbose Output. Currently {output_state}.")
         print("0. Exit")
@@ -1104,6 +1114,26 @@ def main_menu():
                 mode.set_struct_mode(struct_mode)
                 print(
                     f"Swapped to {mode.MODE_NAMES[struct_mode]} mode. Default INCAR values have changed."
+                )
+            pause()
+        elif choice in ("S", "s"):
+            current = magnetism.get_magnetism()
+            print(
+                f"\nMagnetism treatment for generated INCARs. Currently "
+                f"{magnetism.MAGNETISM_NAMES[current]} ({current})."
+            )
+            print("  [a] auto  - detect from composition (default)")
+            print("  [o] off   - force non-magnetic (ISPIN=1, no MAGMOM)")
+            print("  [n] on    - force spin-polarised (ISPIN=2 + MAGMOM)")
+            print("  [Enter] Cancel")
+            sub = input("Choose: ").strip().lower()
+            new_mag = {"a": "auto", "o": "off", "n": "on"}.get(sub)
+            if new_mag:
+                magnetism.set_magnetism(new_mag)
+                print(
+                    f"Magnetism treatment set to "
+                    f"{magnetism.MAGNETISM_NAMES[new_mag]} ({new_mag}). "
+                    "Applies to INCARs generated from now on."
                 )
             pause()
         elif choice in ("V", "v"):
