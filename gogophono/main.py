@@ -61,11 +61,13 @@ from gogophono.tools.mode_detect import recommend_mode
 silent = defaults.SILENT
 output.set_silent(silent)
 
-# Operation mode ('mol' molecular crystal vs 'mat' material): the default lives
-# in gogophono.io_menu.defaults; applying it here (and on swap) propagates to every
-# module that reads gogophono.io_menu.mode.get_struct_mode().
+# Operation mode setting ('auto' / 'mol' molecular crystal / 'mat' material): the
+# default lives in gogophono.io_menu.defaults; applying it here (and on swap)
+# propagates to every module that reads gogophono.io_menu.mode.get_struct_mode().
+# On 'auto' the effective mol/mat mode is re-detected from each structure just
+# before its INCAR is written (see gogophono.tools.mode_detect.resolve_auto_mode).
 struct_mode = defaults.STRUCT_MODE
-mode.set_struct_mode(struct_mode)
+mode.set_mode_setting(struct_mode)
 
 # Magnetism treatment for generated INCARs ('auto'/'off'/'on'): applying the
 # default here (and on change) propagates to gogophono.tools.vasp_parse.write_incar.
@@ -149,39 +151,38 @@ def get_confirm(prompt):
 
 
 def check_mode_recommendation(struct_path):
-    """Analyse ``struct_path`` and, if it disagrees with the current operation
-    mode, offer to switch. Updates the global ``struct_mode`` on a switch.
+    """Report the mol/mat mode recommended for ``struct_path`` (a preview only).
 
     The recommendation is based on bonding dimensionality (molecular 0-D units
-    => 'mol', extended network => 'mat'); the user always confirms, since the
-    mode also drives convergence/optimisation INCAR defaults.
+    => 'mol', extended network => 'mat'). With the setting on 'auto' the workflow
+    already applies this automatically when each calculation is submitted, so
+    this just shows what will be chosen; when a mode is pinned manually and
+    disagrees, it flags the mismatch. It no longer changes any state itself.
     """
-    global struct_mode
     recommended, reason = recommend_mode(struct_path)
     if recommended is None:
         # analysis could not classify it - stay silent-but-informative
-        print(f"Mode auto-detect: {reason}. Keeping {struct_mode} mode.")
+        print(f"Mode auto-detect: {reason}.")
         return
-    if recommended == struct_mode:
-        print(
-            f"Mode auto-detect: {reason}. Current '{struct_mode}' mode already "
-            "matches."
-        )
-        return
+    setting = mode.get_mode_setting()
     print(f"\nMode auto-detect: {reason}.")
     print(
-        f"This suggests '{recommended}' ({mode.MODE_NAMES[recommended]}) mode, "
-        f"but you are in '{struct_mode}' ({mode.MODE_NAMES[struct_mode]}) mode - "
-        "they use different INCAR defaults."
+        f"This structure looks like '{recommended}' "
+        f"({mode.MODE_NAMES[recommended]})."
     )
-    if get_confirm(
-        f"Switch to {mode.MODE_NAMES[recommended]} ({recommended}) mode? (y/n): "
-    ):
-        struct_mode = recommended
-        mode.set_struct_mode(recommended)
-        print(f"Swapped to {mode.MODE_NAMES[struct_mode]} mode.")
+    if setting == "auto":
+        print(
+            "Mode is on 'auto', so this is applied automatically when a "
+            "calculation is submitted."
+        )
+    elif setting == recommended:
+        print(f"Your pinned '{setting}' mode already matches.")
     else:
-        print(f"Keeping {mode.MODE_NAMES[struct_mode]} mode.")
+        print(
+            f"WARNING: you have pinned '{setting}' ({mode.MODE_NAMES[setting]}) "
+            "mode, which DISAGREES with this. Switch to 'auto' (or the "
+            "recommended mode) to avoid wrong INCAR defaults."
+        )
 
 
 ####### convergence menu function ######
@@ -1081,7 +1082,10 @@ def main_menu():
         print("\n=== Main Menu ===")
         for key, (label, _) in MAIN_MENU_ITEMS.items():
             print(f"{key}. {label}")
-        print(f"M. Swap Operation Mode. Currently {struct_mode} mode.")
+        print(
+            f"M. Set Operation Mode. Currently "
+            f"{mode.SETTING_NAMES[struct_mode]} ({struct_mode})."
+        )
         mag_state = magnetism.get_magnetism()
         print(
             f"S. Set Magnetism Treatment. Currently "
@@ -1096,25 +1100,38 @@ def main_menu():
             MAIN_MENU_ITEMS[choice][1]()
         elif choice in ("M", "m"):
             print(
-                f"\nCurrent mode: {mode.MODE_NAMES[struct_mode]} ({struct_mode})."
+                f"\nCurrent mode: {mode.SETTING_NAMES[struct_mode]} ({struct_mode})."
             )
-            print("  [d] Detect recommended mode from a structure file")
-            print("  [t] Toggle manually")
+            print(
+                "  [a] auto  - detect mol/mat from each structure at submission "
+                "(default)"
+            )
+            print("  [m] mol   - force molecular-crystal INCAR defaults")
+            print("  [t] mat   - force extended-material INCAR defaults")
+            print("  [d] Detect recommended mode from a structure file (preview)")
             print("  [Enter] Cancel")
             sub = input("Choose: ").strip().lower()
-            if sub == "d":
+            new_setting = {"a": "auto", "m": "mol", "t": "mat"}.get(sub)
+            if new_setting:
+                struct_mode = new_setting
+                # propagate the choice to the single control point
+                mode.set_mode_setting(struct_mode)
+                if struct_mode == "auto":
+                    print(
+                        "Operation mode set to auto - mol/mat is detected from "
+                        "each structure when a calculation is submitted."
+                    )
+                else:
+                    print(
+                        f"Operation mode pinned to {mode.MODE_NAMES[struct_mode]} "
+                        f"({struct_mode}). Default INCAR values have changed."
+                    )
+            elif sub == "d":
                 struct_path = get_file_path("POSCAR or CIF to analyse")
                 if validate_file(struct_path, silent=False):
                     check_mode_recommendation(struct_path)
                 else:
                     print("Structure file does not exist.")
-            elif sub == "t":
-                struct_mode = "mat" if struct_mode == "mol" else "mol"
-                # propagate the swap to the single control point
-                mode.set_struct_mode(struct_mode)
-                print(
-                    f"Swapped to {mode.MODE_NAMES[struct_mode]} mode. Default INCAR values have changed."
-                )
             pause()
         elif choice in ("S", "s"):
             current = magnetism.get_magnetism()

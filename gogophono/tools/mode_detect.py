@@ -103,3 +103,49 @@ def recommend_mode(structure_path):
         f"atoms bond into an infinite {dimensionality}-D periodic network - an "
         "extended solid"
     )
+
+
+def resolve_auto_mode(structure_path):
+    """Refresh the effective operation mode from ``structure_path`` when the
+    mode setting is ``"auto"``; otherwise leave the pinned mode untouched.
+
+    This is the hook that makes auto-detection fire *whenever a calculation is
+    submitted*: call it just before an INCAR is written, passing the structure
+    that will actually be computed. When the setting is ``"auto"`` it detects the
+    mode with :func:`recommend_mode` and records it via
+    :func:`gogophono.io_menu.mode.set_struct_mode`, so the correct ``mol``/``mat``
+    template is picked no matter which menu path led here (convergence,
+    optimisation, displacements, force calcs, QHA, ...).
+
+    Returns a ``(mode, note, changed)`` tuple: ``mode`` is the effective mode now
+    in force ('mol'/'mat'); ``note`` is a short one-line message describing what
+    was done (``None`` when the mode was pinned manually and nothing happened);
+    ``changed`` is True when auto-detection moved the effective mode away from its
+    previous value (the noteworthy case worth surfacing prominently). The caller
+    decides whether/how to display ``note``.
+    """
+    # imported here to avoid a circular import (mode has no dependency on this
+    # module, and this module is only needed once auto-detection is requested)
+    from gogophono.io_menu import mode
+
+    if not mode.is_auto():
+        return mode.get_struct_mode(), None, False
+
+    previous = mode.get_struct_mode()
+    recommended, reason = recommend_mode(structure_path)
+    if recommended is None:
+        # could not classify - keep whatever effective mode we had, but say why
+        note = (
+            f"Mode auto-detect: {reason}. Using '{previous}' "
+            f"({mode.MODE_NAMES[previous]}) INCAR defaults."
+        )
+        return previous, note, False
+
+    mode.set_struct_mode(recommended)
+    changed = recommended != previous
+    switched = f" (switched from '{previous}')" if changed else ""
+    note = (
+        f"Mode auto-detect: {reason}. Using '{recommended}' "
+        f"({mode.MODE_NAMES[recommended]}) INCAR defaults{switched}."
+    )
+    return recommended, note, changed

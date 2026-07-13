@@ -8,13 +8,20 @@ import gogophono.io_menu.hpc_scripts as hpc
 from gogophono.io_menu.config import get_template_dir
 from gogophono.io_menu.output import say
 from gogophono.io_menu.mode import get_struct_mode
+from gogophono.tools.mode_detect import resolve_auto_mode
 import pandas as pd
 import subprocess as sp
 from importlib_resources import files
 
 
 def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
-    # operation mode ('mol'/'mat') comes from the central control point
+    # operation mode ('mol'/'mat') comes from the central control point. When the
+    # mode setting is "auto", refresh it from this structure first so the correct
+    # mol/mat convergence template is copied (this path selects the template
+    # directly rather than via write_incar).
+    _mode, note, changed = resolve_auto_mode(poscar_path)
+    if note:
+        (print if changed else say)(note)
     struct_mode = get_struct_mode()
     # template directory for scripts to copy
     template_dir = get_template_dir()

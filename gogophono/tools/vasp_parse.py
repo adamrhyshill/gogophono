@@ -10,6 +10,7 @@ from gogophono.io_menu.config import get_config
 from gogophono.io_menu.config import get_template_dir
 from gogophono.io_menu.mode import get_struct_mode
 from gogophono.io_menu.magnetism import get_magnetism
+from gogophono.io_menu.output import say
 
 from importlib_resources import files
 
@@ -863,8 +864,17 @@ def write_k_points(path, k_points, name):
 
 
 def write_incar(path, cutoff, name, stage, cores=12, nodes=1):
-    # operation mode ('mol'/'mat') comes from the central control point
-    mode = get_struct_mode()
+    # operation mode ('mol'/'mat') comes from the central control point. When the
+    # user left the mode on "auto", refresh it from the structure about to be
+    # computed (the POSCAR written alongside this INCAR) so the correct mol/mat
+    # template is chosen for THIS calculation, regardless of the default. A switch
+    # is worth flagging prominently; an unchanged/verbose note goes through say().
+    from gogophono.tools.mode_detect import resolve_auto_mode
+
+    poscar_path = path.with_name("POSCAR")
+    mode, note, changed = resolve_auto_mode(poscar_path)
+    if note:
+        (print if changed else say)(note)
     # template directory for scripts to copy
     template_dir = get_template_dir()
     # copy initial INCAR - WILL NEED TO UPDATE THIS FOR GENERALITY
@@ -894,7 +904,6 @@ def write_incar(path, cutoff, name, stage, cores=12, nodes=1):
     #   "on"  -> force spin-polarised (ISPIN=2 + seeded MAGMOM) for every cell
     #   "auto"-> heuristic: spin-polarise + seed MAGMOM only when flagged magnetic
     magnetism = get_magnetism()
-    poscar_path = path.with_name("POSCAR")
     if magnetism == "off":
         # note the mat templates default to ISPIN=2, so we must set it explicitly
         incar_data["ISPIN"] = 1

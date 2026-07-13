@@ -12,9 +12,10 @@ starting points.
 # gogophono.io_menu.output); interactive menus, prompts and errors are still shown.
 SILENT = True
 
-# Operation mode: "mol" for molecular crystals or "mat" for extended materials
-# (decides which default INCAR values are used; see gogophono.io_menu.mode).
-STRUCT_MODE = "mol"
+# Operation mode setting (decides which default INCAR values are used; see
+# gogophono.io_menu.mode). "auto" detects molecular ("mol") vs extended material
+# ("mat") from each structure at submission time; "mol"/"mat" pin the mode.
+STRUCT_MODE = "auto"
 
 # Magnetism treatment for generated INCARs (see gogophono.io_menu.magnetism):
 # "auto" uses the composition heuristic, "off" forces ISPIN=1 / no MAGMOM, "on"
