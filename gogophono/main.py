@@ -887,7 +887,9 @@ def workflow_menu():
         print("4. Batch optimisation of converged calcs")
         print("5. Batch reoptimisation of optimised calcs")
         print("6. Batch gas conformer calculation")
-        print("7. Check calculation progress")
+        print("7. Batch phonopy setup + force calcs")
+        print("8. Batch force sets + force constants")
+        print("9. Check calculation progress")
         print("0. Return to main menu")
         choice = input("\nChoose a workflow menu option: ")
 
@@ -1058,6 +1060,68 @@ def workflow_menu():
                     )
                 pause()
             case "7":
+                print("Batch phonopy setup + force calculations")
+                parent_dir = get_valid_dir(
+                    "Parent dir containing completed optimisations"
+                )
+                if parent_dir is None:
+                    pause()
+                    continue
+                # bail before prompting if there are no completed optimisations
+                if not workflow.find_files(parent_dir, "opt"):
+                    print(
+                        "No completed optimisations (POSCAR.Opt) found under "
+                        f"'{parent_dir}'. Run 'Batch optimisation of converged "
+                        "calcs' (option 4) first. Nothing to submit."
+                    )
+                    pause()
+                    continue
+                # each structure's supercell is auto-sized from its own optimised
+                # lattice to reach this target edge length, so short cells get a
+                # larger multiplier and long cells a smaller one
+                target_length = get_float(
+                    "Enter target minimum supercell length in Angstrom (e.g. 15): "
+                )
+                # optionally override specific structures with an explicit
+                # supercell via a CSV (structure,na,nb,nc)
+                override_map = None
+                if get_confirm(
+                    "Provide a CSV of per-structure supercell overrides? (y/n): "
+                ):
+                    csv_path = get_file_path(
+                        "CSV of supercell overrides (structure,na,nb,nc)"
+                    )
+                    if validate_file(csv_path, silent=False):
+                        override_map = workflow.load_supercell_overrides(csv_path)
+                        print(f"Loaded {len(override_map)} supercell override(s).")
+                    else:
+                        print("CSV not found - auto-sizing every structure instead.")
+                # dry run prepares displacements/inputs/scripts without queueing,
+                # so a large batch can be validated before spending HPC time
+                dry_run = get_confirm(
+                    "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                )
+                resources = prompt_job_resources()
+                workflow.batch_phonopy_setup(
+                    parent_dir,
+                    target_length,
+                    resources,
+                    dry_run,
+                    override_map,
+                )
+                pause()
+            case "8":
+                print("Batch force sets + force constants")
+                parent_dir = get_valid_dir(
+                    "Parent dir containing completed phonopy force calcs"
+                )
+                if parent_dir is None:
+                    pause()
+                    continue
+                # runs phonopy locally (no HPC submission), so no resource prompt
+                workflow.batch_force_constants(parent_dir)
+                pause()
+            case "9":
                 print("Check calculation progress")
                 parent_dir = get_valid_dir("Parent dir containing calculations")
                 if parent_dir is None:

@@ -1,3 +1,4 @@
+import math
 import os
 import shutil
 
@@ -215,6 +216,27 @@ def phonopy_setup(disp_values, opt_folder_path, exists, manual_params=None):
     )
     # next: run VASP single-point on each displacement (menu option 4),
     # then collect forces into FORCE_SETS (menu option 5)
+
+
+def supercell_for_target_length(poscar_path, target_length):
+    """Supercell multipliers so each axis reaches at least ``target_length`` (A).
+
+    Reads the unit-cell lattice lengths from ``poscar_path`` and returns
+    ``[na, nb, nc]`` where ``ni = ceil(target_length / |ai|)`` (never below 1).
+    This is the standard way to pick a phonon supercell in high-throughput work:
+    a short cell gets a larger multiplier and a long cell a smaller one, so every
+    system reaches a comparable real-space force cutoff from a single target. The
+    ``--dim`` phonopy uses multiplies the unit cell (the input POSCAR), so sizing
+    from the unit-cell lengths gives the supercell's edge lengths directly.
+
+    Returns None if the lattice cannot be read (caller decides how to handle it).
+    """
+    try:
+        lengths = vp.get_lattice_lengths_from_poscar(poscar_path)
+    except (OSError, ValueError, StopIteration) as exc:
+        print(f"ERROR: could not read lattice from {poscar_path}: {exc}")
+        return None
+    return [max(1, math.ceil(target_length / length)) for length in lengths]
 
 
 def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5):

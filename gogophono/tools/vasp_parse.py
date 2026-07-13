@@ -742,6 +742,34 @@ def get_default_cutoffs_from_potcar(file_path=r"POTCAR"):
     return (max_enmin, max_enmax)
 
 
+def get_lattice_lengths_from_poscar(file_path=r"POSCAR"):
+    """Real-space lattice vector lengths (Angstrom) from a POSCAR/CONTCAR.
+
+    Applies the POSCAR scale line: a positive value is a direct linear scale,
+    while a negative value is a target cell volume (VASP's convention), which is
+    converted to the equivalent linear factor. Returns ``[|a|, |b|, |c|]`` -
+    used to size a phonon supercell so each axis reaches a target length.
+    """
+    with open(file_path, "r") as input_reader:
+        # skip the comment line, then read the scale factor
+        next(input_reader)
+        scale = float(next(input_reader).strip())
+        vecs = [
+            np.array(
+                [float(item) for item in next(input_reader).strip().split()[:3]],
+                dtype=np.float64,
+            )
+            for _ in range(3)
+        ]
+
+    if scale < 0:
+        # negative scale == target volume; convert to a linear scale factor
+        cell_volume = abs(np.dot(vecs[0], np.cross(vecs[1], vecs[2])))
+        scale = (abs(scale) / cell_volume) ** (1.0 / 3.0)
+
+    return [float(np.linalg.norm(scale * v)) for v in vecs]
+
+
 def get_reciprocal_lattice_vectors_from_poscar(file_path=r"POSCAR"):
     # Read lattice vectors from POSCAR file.
 

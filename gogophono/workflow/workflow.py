@@ -3,10 +3,25 @@ from gogophono.tools import common_file_conversion
 from gogophono.tools.file_search import find_files
 from gogophono.convergence import conv_process
 from gogophono.optimisation import opt_process
-from gogophono.io_menu.file_validation import validate_conv_dir, validate_opt_dir
+from gogophono.phonopy_calcs import phonopy_process
+from gogophono.io_menu.file_validation import (
+    validate_conv_dir,
+    validate_opt_dir,
+    find_opt_final,
+)
 from gogophono.io_menu.output import say, progress
+import csv
 import os
 import shutil
+
+# structure folders produced for gas-phase reference molecules; these only ever
+# run an optimisation to provide a baseline energy, so the phonon batch skips
+# them (they carry a POSCAR.Opt but phonons of an isolated molecule are not the
+# high-throughput target).
+GAS_DIR_NAME = "Gas_mols"
+
+# the phonopy calculation folder that sits alongside each optimisation folder
+PHON_DIR_NAME = "2_phonopy_calcs"
 
 # find_files is re-exported here so existing ``workflow.find_files`` references
 # keep working; it lives in tools.file_search to avoid a circular import with
@@ -227,5 +242,171 @@ def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
             print(f"ERROR processing {gas_file_path}: {exc}")
     print(
         f"Gas optimisation setup complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+
+
+def _optimised_structure_dirs(parent_dir):
+    """Structure folders under ``parent_dir`` that hold a completed optimisation.
+
+    ``POSCAR.Opt`` lives at ``<struct>/<label>_structure_optimisation/POSCAR.Opt``,
+    so its grandparent is the structure folder. Deduplicated (a structure may
+    carry reoptimisation folders 1A, 1B, ... all pointing at the same structure)
+    and sorted for a stable batch order. Gas-phase reference molecules
+    (``Gas_mols``) are excluded - phonons of an isolated molecule are not the
+    high-throughput target and they are reported separately elsewhere.
+    """
+    opt_file_list = find_files(parent_dir, "opt")
+    struct_dirs = {Path(f).parent.parent for f in opt_file_list}
+    return sorted(d for d in struct_dirs if d.name != GAS_DIR_NAME)
+
+
+def load_supercell_overrides(csv_path):
+    """Load per-structure supercell overrides from a CSV.
+
+    The file maps a structure folder name to an explicit supercell, one row per
+    structure, with an optional header::
+
+        structure,na,nb,nc
+        MOF-5,1,1,1
+        quartz,3,3,2
+
+    Returns ``{name: [na, nb, nc]}``. Blank lines, a ``structure``/``name``
+    header row and any row without three integer multipliers are skipped so a
+    hand-written file with a stray line still loads. The name is matched against
+    each structure folder's name in :func:`batch_phonopy_setup`.
+    """
+    overrides = {}
+    with open(csv_path, newline="") as handle:
+        for row in csv.reader(handle):
+            if not row or len(row) < 4:
+                continue
+            name = row[0].strip()
+            # skip a blank key or a header row
+            if not name or name.lower() in ("structure", "name"):
+                continue
+            try:
+                na, nb, nc = int(row[1]), int(row[2]), int(row[3])
+            except ValueError:
+                continue
+            overrides[name] = [na, nb, nc]
+    return overrides
+
+
+def batch_phonopy_setup(
+    parent_dir, target_length, resources, dry_run=False, override_map=None
+):
+    """Batch phonopy stage 1: displaced supercells + force-calc submission.
+
+    For every optimised structure under ``parent_dir`` this builds the
+    ``2_phonopy_calcs`` folder, creates the displaced supercells and submits the
+    per-displacement force calculations (as a job array). The supercell is chosen
+    per structure: by default each axis is sized from the structure's own
+    optimised lattice so it reaches ``target_length`` (A) (see
+    :func:`gogophono.phonopy_calcs.phonopy_process.supercell_for_target_length`),
+    but a structure whose folder name appears in ``override_map`` uses that
+    explicit ``[na, nb, nc]`` instead. The forces are turned into FORCE_SETS /
+    FORCE_CONSTANTS by :func:`batch_force_constants` once the jobs finish. In
+    dry-run mode the inputs are prepared but nothing is submitted.
+    """
+    override_map = override_map or {}
+    say("Running batch phonopy setup + force submission")
+    say("Finding all completed optimisation simulations")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed, skipped = 0, 0, 0
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        # pick the latest optimisation folder exactly as the phonopy menu does,
+        # so reoptimisations (1A, 1B, ...) are carried forward correctly
+        opt_path = find_opt_final(struct_dir)
+        if not validate_opt_dir(opt_path):
+            skipped += 1
+            print(f"NO OPTIMISATION DATA FOR {struct_dir}! SKIPPING")
+            continue
+
+        # choose this structure's supercell: an explicit override wins, else
+        # auto-size from its optimised lattice to reach the target length
+        if struct_dir.name in override_map:
+            disp_values = override_map[struct_dir.name]
+            say(f"{struct_dir.name}: supercell {disp_values} (override)")
+        else:
+            disp_values = phonopy_process.supercell_for_target_length(
+                opt_path / "POSCAR.Opt", target_length
+            )
+            if disp_values is None:
+                skipped += 1
+                print(
+                    f"COULD NOT SIZE SUPERCELL FOR {struct_dir}! "
+                    "(lattice unreadable) SKIPPING"
+                )
+                continue
+            say(
+                f"{struct_dir.name}: supercell {disp_values} "
+                f"(auto, target {target_length} A)"
+            )
+
+        try:
+            # create the displaced supercells (exists=True: inherit the
+            # optimised POSCAR/POTCAR/INCAR/KPOINTS), then submit the force calcs.
+            # phonopy_forces_submit guards on the displacement files itself, so a
+            # setup that produced none is reported there rather than submitting.
+            phonopy_process.phonopy_setup(disp_values, opt_path, True)
+            phonopy_process.phonopy_forces_submit(opt_path, resources, dry_run)
+            success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {exc}")
+    print(
+        f"Phonopy setup complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+
+
+def batch_force_constants(parent_dir):
+    """Batch phonopy stage 2: FORCE_SETS + FORCE_CONSTANTS for every structure.
+
+    For every optimised structure under ``parent_dir`` that has a phonopy folder,
+    collect the completed displacement forces into FORCE_SETS and write the
+    real-space force constants (FORCE_CONSTANTS + force_constants.hdf5). This is
+    the local post-processing step run after the force-calc job array from
+    :func:`batch_phonopy_setup` has finished; structures whose force
+    calculations are not yet complete are skipped (phonopy reports why) rather
+    than treated as failures.
+    """
+    say("Running batch force sets + force constants")
+    say("Finding all optimised structures with a phonopy folder")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed, skipped = 0, 0, 0
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        if not (struct_dir / PHON_DIR_NAME).is_dir():
+            skipped += 1
+            print(
+                f"NO PHONOPY FOLDER FOR {struct_dir}! Run 'Batch phonopy setup "
+                "+ force calcs' first. SKIPPING"
+            )
+            continue
+        opt_path = find_opt_final(struct_dir)
+        try:
+            # FORCE_SETS returns None when the force runs are absent/incomplete;
+            # treat that as "not ready yet" and skip rather than fail.
+            if phonopy_process.phonopy_force_sets(opt_path) is None:
+                skipped += 1
+                continue
+            if phonopy_process.phonopy_force_constants(opt_path) is None:
+                failed += 1
+                continue
+            success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {exc}")
+    print(
+        f"Force constants complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
