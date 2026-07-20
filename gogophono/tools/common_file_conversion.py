@@ -410,21 +410,180 @@ def _openbabel_hint():
     )
 
 
+def _chmpy_cell_matrix(crystal, ref_abc):
+    """Return chmpy's unit-cell matrix (rows = a, b, c in Angstrom) or None.
+
+    chmpy's attribute name for the direct matrix varies between versions and it
+    may be stored row- or column-wise, so try the likely attributes and both
+    orientations, and accept only the one whose row lengths reproduce the CIF's
+    cell parameters (``ref_abc``). This keeps us in chmpy's own cartesian frame,
+    which is essential for turning chmpy cartesian coordinates back into
+    fractional ones.
+    """
+    import numpy as np
+
+    candidates = []
+    for obj in (getattr(crystal, "unit_cell", None), crystal):
+        if obj is None:
+            continue
+        for attr in ("direct", "direct_matrix", "lattice", "cell", "matrix"):
+            value = getattr(obj, attr, None)
+            if value is not None:
+                candidates.append(value)
+    for value in candidates:
+        try:
+            m = np.array(value, dtype=float).reshape(3, 3)
+        except (ValueError, TypeError):
+            continue
+        for oriented in (m, m.T):
+            if np.allclose(np.linalg.norm(oriented, axis=1), ref_abc, rtol=2e-2):
+                return oriented
+    return None
+
+
+def _unit_cell_molecules(crystal):
+    """Return (molecules, source_name) for every molecule in the unit cell.
+
+    Prefer a whole-cell accessor so the reconstructed crystal is complete; fall
+    back to ``molecule_dict`` (already used by ``extract_confs``) if needed.
+    """
+    for name in ("unit_cell_molecules", "symmetry_unique_molecules"):
+        fn = getattr(crystal, name, None)
+        if callable(fn):
+            try:
+                mols = list(fn())
+            except Exception:
+                continue
+            if mols:
+                return mols, name
+    md = getattr(crystal, "molecule_dict", None)
+    if callable(md):
+        flat = []
+        for group in md().values():
+            flat.extend(group)
+        return flat, "molecule_dict"
+    return [], None
+
+
+def _molecule_add_h(molecule, pybel):
+    """Add hydrogens to one isolated chmpy molecule with Open Babel.
+
+    Returns ``(element_symbols, cartesian_coords, n_added)``. Working on the
+    isolated molecule (no crystal packing) is what makes Open Babel's valence
+    filling reliable. Coordinates stay in chmpy's cartesian frame.
+    """
+    import os as _os
+    import tempfile
+    from pymatgen.core.periodic_table import Element
+
+    fd, tmp = tempfile.mkstemp(suffix=".xyz")
+    _os.close(fd)
+    try:
+        molecule.to_xyz_file(tmp)
+        ob = next(pybel.readfile("xyz", tmp))
+    finally:
+        _os.remove(tmp)
+
+    before = ob.OBMol.NumAtoms()
+    ob.OBMol.AddHydrogens()
+    symbols, coords = [], []
+    for atom in ob.atoms:
+        symbols.append(Element.from_Z(atom.atomicnum).symbol)
+        coords.append(tuple(atom.coords))
+    return symbols, coords, ob.OBMol.NumAtoms() - before
+
+
+def _h_positions_ok(structure):
+    """True if every H sits at a bonding distance (~0.6-1.3 A) from a heavy atom.
+
+    A failure means the reassembled coordinates are inconsistent (most likely a
+    cartesian-frame mismatch), so the result should be discarded rather than
+    written out as a physically wrong structure.
+    """
+    for site in structure:
+        if site.specie.symbol != "H":
+            continue
+        neighbours = structure.get_neighbors(site, 1.3)
+        if not any(
+            n.specie.symbol != "H" and 0.6 <= n.nn_distance <= 1.3 for n in neighbours
+        ):
+            return False
+    return True
+
+
+def _hydrogenate_crystal(cif_path, pybel):
+    """Build an H-complete pymatgen Structure for a molecular-crystal CIF.
+
+    Returns ``(structure, n_added)``, or None if hydrogens could not be added
+    safely (nothing missing, incomplete reconstruction, or non-physical result).
+    """
+    import numpy as np
+    import chmpy
+    from pymatgen.core import Lattice, Structure
+
+    reference = Structure.from_file(str(cif_path))
+    ref_abc = np.array(reference.lattice.abc)
+    ref_heavy = sum(1 for s in reference if s.specie.symbol != "H")
+
+    crystal = chmpy.Crystal.from_cif_file(str(cif_path))
+    cell = _chmpy_cell_matrix(crystal, ref_abc)
+    if cell is None:
+        print(f"{cif_path.name}: could not read a consistent unit cell; skipping.")
+        return None
+
+    molecules, source = _unit_cell_molecules(crystal)
+    if not molecules:
+        print(f"{cif_path.name}: chmpy found no molecules; skipping.")
+        return None
+
+    species, cart, added = [], [], 0
+    for molecule in molecules:
+        symbols, coords, n = _molecule_add_h(molecule, pybel)
+        species += symbols
+        cart += coords
+        added += n
+
+    # if we didn't rebuild every heavy atom, chmpy returned only part of the
+    # cell (e.g. symmetry-unique molecules) and writing it would drop atoms.
+    heavy = sum(1 for s in species if s != "H")
+    if heavy != ref_heavy:
+        print(
+            f"{cif_path.name}: reconstructed {heavy} heavy atoms but the CIF has "
+            f"{ref_heavy} (chmpy '{source}' did not return the whole cell); skipping."
+        )
+        return None
+    if added <= 0:
+        say(f"{cif_path.name}: no missing hydrogens")
+        return None
+
+    frac = np.array(cart) @ np.linalg.inv(cell)
+    structure = Structure(Lattice(cell), species, frac, coords_are_cartesian=False)
+    if not _h_positions_ok(structure):
+        print(
+            f"{cif_path.name}: added hydrogens are not at bonding distances "
+            "(likely a coordinate-frame mismatch); not writing. Add H manually."
+        )
+        return None
+    return structure, added
+
+
 def add_hydrogens_to_cif(cif_path, out_path=None):
-    """Add missing hydrogens to a CIF with Open Babel, writing a new CIF.
+    """Add missing hydrogens to a molecular-crystal CIF, writing a new CIF.
 
-    Open Babel fills each atom's valence, so this catches *partial* deficiency
-    (e.g. a couple of deleted O-H) as well as wholly absent hydrogens. The
-    original file is never modified; if any H are added they are written to
-    ``out_path`` (default ``<stem>_H.cif`` next to the input).
+    Open Babel cannot do this on the packed crystal directly: it perceives bonds
+    from interatomic distances across the whole cell, so neighbouring molecules
+    satisfy each atom's valence and no hydrogens are ever added. Instead, chmpy
+    extracts the whole molecules, Open Babel fills their valences in isolation
+    (catching partial deficiency such as a few deleted O-H as well as wholly
+    absent H), and the crystal is reassembled with the original lattice.
 
-    Returns the path to the new CIF when hydrogens were added, or "" when none
-    were needed, when Open Babel is unavailable, or on a read/perception failure.
+    The original file is never modified; when hydrogens are added the result is
+    written to ``out_path`` (default ``<stem>_H.cif`` beside the input). Returns
+    that path, or "" when nothing was added, Open Babel is unavailable, or the
+    reconstruction could not be validated.
 
-    NOTE: Open Babel infers H positions by filling atomic valences from the bonds
-    it perceives. For molecular crystals this is reliable for molecules lying
-    wholly inside the unit cell, but it can misplace or miss H on molecules that
-    straddle a cell boundary. Always inspect the result before using it.
+    NOTE: reconstructed structures are validated (heavy-atom count and H bond
+    distances), but always inspect the output before using it for production.
     """
     pybel = _openbabel()
     if pybel is None:
@@ -436,19 +595,15 @@ def add_hydrogens_to_cif(cif_path, out_path=None):
         out_path = cif_path.with_name(cif_path.stem + "_H.cif")
 
     try:
-        mol = next(pybel.readfile("cif", str(cif_path)))
-    except (StopIteration, OSError):
-        print(f"Could not read {cif_path} with Open Babel; skipping.")
+        result = _hydrogenate_crystal(cif_path, pybel)
+    except Exception as exc:  # chmpy/OB/pymatgen failures shouldn't abort a batch
+        print(f"Could not add hydrogens to {cif_path.name}: {exc}")
         return ""
 
-    before = mol.OBMol.NumAtoms()
-    mol.OBMol.AddHydrogens()
-    added = mol.OBMol.NumAtoms() - before
-    if added == 0:
-        say(f"{cif_path.name}: no missing hydrogens")
+    if not result:
         return ""
-
-    mol.write("cif", str(out_path), overwrite=True)
+    structure, added = result
+    structure.to(filename=str(out_path), fmt="cif")
     say(f"{cif_path.name}: added {added} hydrogens -> {Path(out_path).name}")
     return out_path
 

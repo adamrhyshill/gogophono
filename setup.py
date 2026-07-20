@@ -25,6 +25,7 @@ setup(
         "prompt_toolkit",
         "importlib_resources",
         "chmpy",
+        "openbabel-wheel",
         "art",
         "PyYAML",
         "phonopy",
