@@ -669,46 +669,73 @@ def _hydrogenate_crystal(cif_path, pybel):
     return structure, added
 
 
-def _write_symmetrised_cif(structure, out_path, original_cif, symprec=0.05):
+def _write_symmetrised_cif(
+    structure, out_path, original_cif, tolerances=(0.05, 0.1, 0.2, 0.3)
+):
     """Write ``structure`` to ``out_path`` as a CIF symmetrised to its space group.
 
     The Open Babel reassembly produces a P1 cell; this recovers the crystal
-    symmetry and writes the reduced (asymmetric-unit + symmetry-ops) CIF, which
-    should reproduce the input's space group because the heavy-atom framework is
-    unchanged and the added H are symmetric to within ``symprec``. The detected
-    space group is reported and a mismatch against the input's is flagged. Falls
-    back to a plain P1 CIF if symmetry analysis fails.
+    symmetry and writes the reduced (asymmetric-unit + symmetry-ops) CIF. The
+    target is the input's space group -- its heavy-atom framework is unchanged, so
+    that symmetry is exactly supported; only the added H sit slightly off the
+    symmetry positions. The position tolerance is therefore widened through
+    ``tolerances`` until the input's space group is recovered (stopping there so
+    the framework symmetry caps it and it can't over-symmetrise). Reports the
+    result and, if the space group still can't be recovered, writes the best match
+    with a warning. Falls back to a plain P1 CIF if symmetry analysis fails.
     """
     from pymatgen.io.cif import CifWriter
     from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
     name = Path(out_path).name
+
+    # the target: the input crystal's space group (compared by number, which is
+    # setting-independent, unlike the Hermann-Mauguin symbol).
     try:
         original = Structure.from_file(str(original_cif))
-        orig_sg = SpacegroupAnalyzer(
-            original, symprec=symprec
-        ).get_space_group_symbol()
+        target = SpacegroupAnalyzer(original, symprec=tolerances[0])
+        target_no = target.get_space_group_number()
+        target_sym = target.get_space_group_symbol()
     except Exception:
-        orig_sg = None
+        target_no = target_sym = None
 
-    try:
-        new_sg = SpacegroupAnalyzer(
-            structure, symprec=symprec
-        ).get_space_group_symbol()
-        CifWriter(structure, symprec=symprec).write_file(str(out_path))
-    except Exception as exc:
-        print(f"{name}: could not symmetrise ({exc}); writing P1 instead.")
+    chosen = None  # (symprec, symbol, number) that matches the target
+    fallback = None  # first successful analysis, used if nothing matches
+    for symprec in tolerances:
+        try:
+            sga = SpacegroupAnalyzer(structure, symprec=symprec)
+            number = sga.get_space_group_number()
+            symbol = sga.get_space_group_symbol()
+        except Exception:
+            continue
+        if fallback is None:
+            fallback = (symprec, symbol, number)
+        if target_no is None or number == target_no:
+            chosen = (symprec, symbol, number)
+            break
+
+    use = chosen or fallback
+    if use is None:
+        print(f"{name}: symmetry analysis failed; writing P1 instead.")
         structure.to(filename=str(out_path), fmt="cif")
         return
 
-    if orig_sg and new_sg != orig_sg:
+    symprec, symbol, number = use
+    try:
+        CifWriter(structure, symprec=symprec).write_file(str(out_path))
+    except Exception as exc:
+        print(f"{name}: could not write symmetrised CIF ({exc}); writing P1 instead.")
+        structure.to(filename=str(out_path), fmt="cif")
+        return
+
+    if target_no is not None and number != target_no:
         print(
-            f"{name}: symmetrised to {new_sg}, but the input was {orig_sg}. The "
-            "added hydrogens may have slightly broken the symmetry -- inspect the "
-            "result (a larger tolerance may recover the original space group)."
+            f"{name}: best match was {symbol} (tolerance {symprec} A), but the "
+            f"input was {target_sym}; the added hydrogens broke the symmetry beyond "
+            "the tolerance range. Inspect the result."
         )
     else:
-        say(f"{name}: symmetrised to space group {new_sg}")
+        say(f"{name}: symmetrised to space group {symbol} (tolerance {symprec} A)")
 
 
 def add_hydrogens_to_cif(cif_path, out_path=None):
