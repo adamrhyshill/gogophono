@@ -65,25 +65,34 @@ if callable(md):
     flat = [m for g in md().values() for m in g]
     print(f"molecule_dict flattened: {len(flat)} molecules")
 
-print("\n=== 5. Deficiency-based H addition on the FIRST isolated molecule (the fix) ===")
+print("\n=== 5. Deficiency-based H addition on EVERY isolated molecule (the fix) ===")
+print("(this mirrors what tidy_cifs does -- it processes all molecules, not just the first)")
 VALENCE = {5: 3, 6: 4, 7: 3, 8: 2, 9: 1, 14: 4, 15: 3, 16: 2, 17: 1, 35: 1, 53: 1}
-mols, _ = ((list(crystal.unit_cell_molecules()), "unit_cell_molecules")
-           if callable(getattr(crystal, "unit_cell_molecules", None))
-           else ([m for g in md().values() for m in g], "molecule_dict"))
-m0 = mols[0]
-fd, tmp = tempfile.mkstemp(suffix=".xyz")
-os.close(fd)
-m0.to_xyz_file(tmp)
-ob = next(pybel.readfile("xyz", tmp))
-os.remove(tmp)
-b = ob.OBMol.NumAtoms()
-for atom in ob.atoms:
-    oba = atom.OBAtom
-    if oba.GetAtomicNum() == 1:
-        continue
-    deficiency = VALENCE.get(oba.GetAtomicNum(), 0) - oba.GetExplicitValence()
-    oba.SetFormalCharge(0)
-    oba.SetImplicitHCount(max(int(round(deficiency)), 0))
-ob.OBMol.AddHydrogens()
-print(f"isolated molecule atoms before={b}, after={ob.OBMol.NumAtoms()} "
-      f"(added {ob.OBMol.NumAtoms() - b})  <- expect > 0 for the broken CIF")
+mols, src = ((list(crystal.unit_cell_molecules()), "unit_cell_molecules")
+             if callable(getattr(crystal, "unit_cell_molecules", None))
+             else ([m for g in md().values() for m in g], "molecule_dict"))
+total_added = 0
+per_mol = []
+for i, m in enumerate(mols):
+    fd, tmp = tempfile.mkstemp(suffix=".xyz")
+    os.close(fd)
+    m.to_xyz_file(tmp)
+    ob = next(pybel.readfile("xyz", tmp))
+    os.remove(tmp)
+    b = ob.OBMol.NumAtoms()
+    for atom in ob.atoms:
+        oba = atom.OBAtom
+        if oba.GetAtomicNum() == 1:
+            continue
+        deficiency = VALENCE.get(oba.GetAtomicNum(), 0) - oba.GetExplicitValence()
+        oba.SetFormalCharge(0)
+        oba.SetImplicitHCount(max(int(round(deficiency)), 0))
+    ob.OBMol.AddHydrogens()
+    a = ob.OBMol.NumAtoms()
+    total_added += a - b
+    per_mol.append(a - b)
+    print(f"  molecule {i}: {b} -> {a} atoms (added {a - b})")
+print(f"total added across {len(mols)} molecules ({src}): {total_added}")
+if len(set(per_mol)) > 1:
+    print("  !! identical-looking molecules got different H counts -> Open Babel "
+          "bond-order perception is INCONSISTENT here; result is unreliable.")

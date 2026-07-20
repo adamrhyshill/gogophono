@@ -612,12 +612,14 @@ def _hydrogenate_crystal(cif_path, pybel):
 
     species, cart, added = [], [], 0
     charged = False
+    per_molecule = []  # (n_added, heavy-atom formula) for a consistency check
     for molecule in molecules:
         symbols, coords, n, residual = _molecule_add_h(molecule, pybel)
         species += symbols
         cart += coords
         added += n
         charged = charged or residual != 0
+        per_molecule.append((n, tuple(sorted(s for s in symbols if s != "H"))))
 
     if charged:
         print(
@@ -626,6 +628,22 @@ def _hydrogenate_crystal(cif_path, pybel):
             "ionic centre). The neutral-valence model may give the wrong hydrogen "
             "count here -- inspect the result, or use the CSD engine if available."
         )
+
+    # chemically identical molecules (same heavy-atom formula) must gain the same
+    # number of H. If not, Open Babel perceived a bond order inconsistently
+    # between the copies (typically a double bond read as single), so the result
+    # is untrustworthy -- refuse to write rather than corrupt the structure.
+    counts_by_formula = {}
+    for n, formula in per_molecule:
+        counts_by_formula.setdefault(formula, set()).add(n)
+    if any(len(counts) > 1 for counts in counts_by_formula.values()):
+        print(
+            f"{cif_path.name}: identical molecules received different hydrogen "
+            "counts, so bond-order perception is unreliable here (often a double "
+            "bond read as single). Not writing; inspect manually or use the CSD "
+            "engine."
+        )
+        return None
 
     # if we didn't rebuild every heavy atom, chmpy returned only part of the
     # cell (e.g. symmetry-unique molecules) and writing it would drop atoms.
