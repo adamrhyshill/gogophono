@@ -419,7 +419,7 @@ class HydrogenTidyTests(unittest.TestCase):
 
         # Open Babel decides deficiency, so tidy hands every non-_H cif to
         # add_hydrogens_to_cif; the _H guard must skip the prior output.
-        def fake_add(path, out_path=None):
+        def fake_add(path, out_path=None, symmetrise=False):
             attempted.append(Path(path).name)
             # only "bad.cif" gains hydrogens
             return Path(path).with_name(Path(path).stem + "_H.cif") if Path(

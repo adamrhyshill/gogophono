@@ -808,18 +808,23 @@ def _write_symmetrised_cif(
         say(f"{name}: symmetrised to space group {symbol} (tolerance {symprec} A)")
 
 
-def add_hydrogens_to_cif(cif_path, out_path=None):
+def add_hydrogens_to_cif(cif_path, out_path=None, symmetrise=False):
     """Add missing hydrogens to a molecular-crystal CIF, writing a new CIF.
 
     Uses the CSD Python API (``ccdc``) when it is installed, since it hydrogenates
     the crystal directly and handles charged/aromatic groups robustly. Otherwise
     it falls back to Open Babel: Open Babel cannot hydrogenate the packed crystal
     (it perceives bonds across the whole cell, so neighbouring molecules satisfy
-    each atom's valence and nothing is added), so chmpy extracts the whole
-    molecules, Open Babel fills their valences in isolation (catching partial
-    deficiency such as a few deleted O-H as well as wholly absent H), the crystal
-    is reassembled with the original lattice, and the P1 reassembly is symmetrised
-    back to the input's space group.
+    each atom's valence and nothing is added), so chmpy extracts the molecules,
+    Open Babel fills their valences in isolation (catching partial deficiency such
+    as a few deleted O-H as well as wholly absent H), and the new H are added to
+    the original structure in place -- every original atom is kept exactly where
+    the CIF has it so the output overlays the input.
+
+    With ``symmetrise=True`` the Open Babel output is instead written reduced to
+    its space group (asymmetric unit + symmetry ops); note this standardises the
+    cell so it may no longer overlay the input. The default (P1) preserves the
+    exact coordinates. The CSD engine always writes in the crystal's space group.
 
     The original file is never modified; when hydrogens are added the result is
     written to ``out_path`` (default ``<stem>_H.cif`` beside the input). Returns
@@ -863,8 +868,12 @@ def add_hydrogens_to_cif(cif_path, out_path=None):
     if not result:
         return ""
     structure, added = result
-    # reassembly gives a P1 cell; symmetrise back to the input's space group.
-    _write_symmetrised_cif(structure, out_path, cif_path)
+    if symmetrise:
+        # reduce to the space group (standardises the cell; may not overlay).
+        _write_symmetrised_cif(structure, out_path, cif_path)
+    else:
+        # keep the exact original coordinates (P1) so the output overlays.
+        structure.to(filename=str(out_path), fmt="cif")
     say(f"{cif_path.name}: added {added} hydrogens -> {Path(out_path).name}")
     return out_path
 
@@ -902,7 +911,7 @@ def cif_convert(input_path, interactive=False):
     return out_path
 
 
-def tidy_cifs(root_dir):
+def tidy_cifs(root_dir, symmetrise=False):
     """Add missing hydrogens to every CIF found under ``root_dir`` (recursive).
 
     The hydrogen engine (CSD if licensed, otherwise Open Babel) does the
@@ -911,6 +920,10 @@ def tidy_cifs(root_dir):
     that gains hydrogens a ``<stem>_H.cif`` is written beside it; originals are
     left untouched, and CIFs that are already complete (or produced by a previous
     tidy run) are skipped.
+
+    By default (Open Babel path) the output keeps the input's exact coordinates
+    (P1) so it overlays the original; pass ``symmetrise=True`` to instead reduce
+    each output to its space group (which standardises the cell).
     """
     file_list = find_files(root_dir, "cif")
     if not file_list:
@@ -929,7 +942,7 @@ def tidy_cifs(root_dir):
         if cif.stem.endswith("_H"):
             continue
         checked += 1
-        if add_hydrogens_to_cif(cif):
+        if add_hydrogens_to_cif(cif, symmetrise=symmetrise):
             fixed += 1
         else:
             complete += 1

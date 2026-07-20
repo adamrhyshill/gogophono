@@ -922,7 +922,13 @@ def tools_menu():
                 print("Tidy all CIFs (add missing hydrogens): ")
                 cif_dir = get_valid_dir("folder to scan for CIFs")
                 if cif_dir:
-                    tidy_cifs(cif_dir)
+                    # default keeps exact coords (overlays the input); optionally
+                    # reduce each output to its space group instead.
+                    symmetrise = get_confirm(
+                        "Symmetrise output to its space group instead of keeping "
+                        "exact coordinates? (y/n): "
+                    )
+                    tidy_cifs(cif_dir, symmetrise=symmetrise)
                 pause()
             case "0":
                 break
