@@ -14,7 +14,12 @@ setup(
             "templates/vasp_inputs/*",
         ]
     },
-    entry_points={"console_scripts": ["gogophono=gogophono.main:main"]},
+    entry_points={
+        "console_scripts": [
+            "gogophono=gogophono.main:main",
+            "gogophono-cif=gogophono.tools.cif_cli:main",
+        ]
+    },
     install_requires=[
         "ase",
         "tqdm",

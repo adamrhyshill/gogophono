@@ -491,5 +491,40 @@ class HydrogenTidyTests(unittest.TestCase):
         self.assertFalse(called["added"])
 
 
+class CifCliTests(unittest.TestCase):
+    """The terminal entry point wires arguments through to the tidy/add/check
+    handlers (heavy imports stay lazy, so parsing needs no chemistry libs)."""
+
+    def test_tidy_dispatches_with_symmetrise_flag(self):
+        from gogophono.tools import cif_cli
+
+        captured = {}
+        with mock.patch(
+            "gogophono.tools.common_file_conversion.tidy_cifs",
+            lambda folder, symmetrise=False: captured.update(
+                folder=folder, symmetrise=symmetrise
+            ),
+        ):
+            rc = cif_cli.main(["tidy", "some/dir", "--symmetrise"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured, {"folder": "some/dir", "symmetrise": True})
+
+    def test_add_reports_failure_when_nothing_written(self):
+        from gogophono.tools import cif_cli
+
+        with mock.patch(
+            "gogophono.tools.common_file_conversion.add_hydrogens_to_cif",
+            lambda cif, out_path=None, symmetrise=False: "",
+        ):
+            self.assertEqual(cif_cli.main(["add", "x.cif"]), 1)
+
+    def test_check_subcommand_parses(self):
+        from gogophono.tools import cif_cli
+
+        args = cif_cli.build_parser().parse_args(["check", "a.cif", "b.cif"])
+        self.assertEqual((args.original, args.tidied), ("a.cif", "b.cif"))
+
+
 if __name__ == "__main__":
     unittest.main()
