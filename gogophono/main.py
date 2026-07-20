@@ -9,6 +9,7 @@ from gogophono.tools.common_file_conversion import (
     cif_convert,
     setup_gas_confs,
     batch_confs,
+    tidy_cifs,
 )
 from gogophono.io_menu.file_validation import (
     get_file_path,
@@ -40,8 +41,10 @@ from gogophono.phonopy_calcs.phonopy_process import (
     phonopy_band_dos_plot,
     phonopy_thermal_properties,
     phonopy_irreps,
+    report_band_gap,
     phonopy_born_submit,
     phonopy_born_generate,
+    phonopy_pop_frequency,
     phonopy_qha_setup,
     phonopy_qha_phonons,
     phonopy_qha_process,
@@ -217,7 +220,7 @@ def convergence_menu():
                     # a CIF is converted to a POSCAR first; a POSCAR is used as-is
                     if struct_path.suffix.lower() == ".cif":
                         print("CIF provided - converting to POSCAR.")
-                        poscar_path = cif_convert(struct_path)
+                        poscar_path = cif_convert(struct_path, interactive=True)
                     else:
                         poscar_path = struct_path
 
@@ -430,6 +433,66 @@ def _linspace_strains(smin, smax, npts):
     return [smin + step * i for i in range(npts)]
 
 
+def phonopy_born_menu(opt_path, dry_run=False):
+    # The Born effective charges / dielectric tensor and everything built on them
+    # live together in their own sub-menu: they are only needed for polar or
+    # insulating systems, and the POP frequency below is derived from them.
+    # dry_run is inherited from the phonopy menu.
+    while True:
+        clear_screen()
+        print("\n--- BORN / Dielectric Menu ---")
+        print("1. Check band gap (are Born charges defined?)")
+        print("2. Submit BORN/dielectric calculation")
+        print("3. Generate BORN file")
+        print("4. Compute POP frequency (for AMSET)")
+        print("0. Back to phonopy menu")
+        if dry_run:
+            print("\n[DRY RUN] option 2 will prepare inputs but NOT submit.")
+        print(f"\nOptimised calc path = {opt_path}")
+
+        choice = input("\nChoose BORN option: ")
+
+        match choice:
+            case "1":
+                print("Checking band gap:")
+                # the dielectric tensor and Born charges only exist for an
+                # insulator, so the gap decides whether options 2-4 are worth
+                # running at all - and which method option 2 should use
+                report_band_gap(opt_path)
+                pause()
+            case "2":
+                print("Submit BORN/dielectric calculation:")
+                # separate static run for the dielectric tensor and Born effective
+                # charges. DFPT (LEPSILON) is the cheaper default; the finite-field
+                # (LCALCEPS) route is the fallback for the cases it cannot do
+                if get_confirm(
+                    "Use DFPT (LEPSILON)? n selects finite field (LCALCEPS), "
+                    "which is slower but works where DFPT fails (y/n): "
+                ):
+                    method = "lepsilon"
+                else:
+                    method = "lcalceps"
+                resources = prompt_job_resources()
+                phonopy_born_submit(opt_path, resources, dry_run, method)
+                pause()
+            case "3":
+                print("Generating BORN file:")
+                # build the BORN file from the completed run (option 2)
+                phonopy_born_generate(opt_path)
+                pause()
+            case "4":
+                print("Computing POP frequency:")
+                # effective polar optical phonon frequency, averaged over the
+                # Gamma-point modes; needs FORCE_SETS and the BORN file
+                phonopy_pop_frequency(opt_path)
+                pause()
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in BORN menu.")
+                pause()
+
+
 def phonopy_qha_menu(opt_path, opt_exists, dry_run=False):
     # QHA is a multi-volume workflow, so it lives in its own sub-menu. The
     # relax-vs-static choice is made per system at stage 1; volume sampling is
@@ -513,9 +576,8 @@ def phonopy_menu():
         print("4. Submit force calculations")
         print("5. Create force sets")
         print("6. Write force constants (FORCE_CONSTANTS + hdf5)")
-        print("7. Submit BORN/dielectric calc (optional - polar/insulating)")
-        print("8. Generate BORN file (optional)")
-        print("9. Quasi-harmonic approximation (QHA)")
+        print("7. BORN / dielectric & POP frequency (optional - polar/insulating)")
+        print("8. Quasi-harmonic approximation (QHA)")
         print(f"D. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
         print("0. Return to main menu")
 
@@ -604,18 +666,10 @@ def phonopy_menu():
                 phonopy_force_constants(opt_path)
                 pause()
             case "7":
-                print("Submit BORN/dielectric (LEPSILON) calculation:")
-                # separate static DFPT run for the dielectric tensor and Born
-                # effective charges (only needed for polar/insulating systems)
-                resources = prompt_job_resources()
-                phonopy_born_submit(opt_path, resources, dry_run)
-                pause()
+                # DFPT dielectric/Born-charge run, the BORN file built from it and
+                # the POP frequency derived from both (polar/insulating systems)
+                phonopy_born_menu(opt_path, dry_run)
             case "8":
-                print("Generating BORN file:")
-                # build the BORN file from the completed DFPT run (option 7)
-                phonopy_born_generate(opt_path)
-                pause()
-            case "9":
                 phonopy_qha_menu(opt_path, opt_exists, dry_run)
             case "d" | "D":
                 dry_run = not dry_run
@@ -836,6 +890,7 @@ def tools_menu():
         print("1. Check POSCAR for errors.")
         print("2. Check INCAR for errors.")
         print("3. Convert between common file types.")
+        print("4. Tidy all CIFs (add missing hydrogens under a folder).")
         print("0. Return to main menu")
         choice = input("\nChoose a tools menu option: ")
 
@@ -863,6 +918,12 @@ def tools_menu():
             case "3":
                 print("Convert between common file types: ")
                 conversion()
+            case "4":
+                print("Tidy all CIFs (add missing hydrogens): ")
+                cif_dir = get_valid_dir("folder to scan for CIFs")
+                if cif_dir:
+                    tidy_cifs(cif_dir)
+                pause()
             case "0":
                 break
             case _:
@@ -870,28 +931,20 @@ def tools_menu():
                 pause()
 
 
-def workflow_menu():
+####### workflow sub-menus (high-throughput batch stages) ######
+def workflow_convergence_menu():
     # start from the central defaults; the menu can override them per run
     safe_mode = defaults.SAFE_MODE
     threshold_k = defaults.THRESHOLD_K
     threshold_cut = defaults.THRESHOLD_CUT
     while True:
         clear_screen()
-        # reset per-operation state so user overrides don't leak between runs
-        conv_values = [0, 0, 0, 0]
-        override = False
-        print("\n--- Workflow Menu ---")
+        print("\n--- Workflow: Batch Convergence ---")
         print("1. Batch convergence calc CIFs")
         print("2. Batch convergence calc POSCARs")
         print("3. Batch compute convergence thresholds")
-        print("4. Batch optimisation of converged calcs")
-        print("5. Batch reoptimisation of optimised calcs")
-        print("6. Batch gas conformer calculation")
-        print("7. Batch phonopy setup + force calcs")
-        print("8. Batch force sets + force constants")
-        print("9. Check calculation progress")
-        print("0. Return to main menu")
-        choice = input("\nChoose a workflow menu option: ")
+        print("0. Back to workflow menu")
+        choice = input("\nChoose an option: ")
 
         match choice:
             case "1":
@@ -955,7 +1008,28 @@ def workflow_menu():
                     parent_dir, safe_mode, threshold_cut, threshold_k
                 )
                 pause()
-            case "4":
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in workflow convergence menu.")
+                pause()
+
+
+def workflow_optimisation_menu():
+    while True:
+        clear_screen()
+        # reset per-operation state so user overrides don't leak between runs
+        conv_values = [0, 0, 0, 0]
+        override = False
+        print("\n--- Workflow: Batch Optimisation ---")
+        print("1. Batch optimisation of converged calcs")
+        print("2. Batch reoptimisation of optimised calcs")
+        print("3. Batch gas conformer calculation")
+        print("0. Back to workflow menu")
+        choice = input("\nChoose an option: ")
+
+        match choice:
+            case "1":
                 print("Batch calculate optimisation on converged calculations")
                 parent_dir = get_valid_dir(
                     "Parent dir containing completed convergence tests"
@@ -968,7 +1042,7 @@ def workflow_menu():
                     print(
                         "No processed convergence tests (full_convergence_data.csv) "
                         f"found under '{parent_dir}'. Run 'Batch compute convergence "
-                        "thresholds' (option 3) first. Nothing to submit."
+                        "thresholds' (convergence sub-menu) first. Nothing to submit."
                     )
                     pause()
                     continue
@@ -989,7 +1063,7 @@ def workflow_menu():
                 )
 
                 pause()
-            case "5":
+            case "2":
                 print("Batch reoptimisation on optimised calculations")
                 parent_dir = get_valid_dir(
                     "Parent dir containing completed convergence tests"
@@ -1016,7 +1090,7 @@ def workflow_menu():
                 )
 
                 pause()
-            case "6":
+            case "3":
                 print("Extract all unique molecules for gas phase calc.")
                 cif_path = get_file_path(
                     "CIF to extract molecules or directory containing batch of CIFs"
@@ -1059,7 +1133,24 @@ def workflow_menu():
                         resources,
                     )
                 pause()
-            case "7":
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in workflow optimisation menu.")
+                pause()
+
+
+def workflow_phonon_menu():
+    while True:
+        clear_screen()
+        print("\n--- Workflow: Batch Phonons ---")
+        print("1. Batch phonopy setup + force calcs")
+        print("2. Batch force sets + force constants")
+        print("0. Back to workflow menu")
+        choice = input("\nChoose an option: ")
+
+        match choice:
+            case "1":
                 print("Batch phonopy setup + force calculations")
                 parent_dir = get_valid_dir(
                     "Parent dir containing completed optimisations"
@@ -1072,7 +1163,7 @@ def workflow_menu():
                     print(
                         "No completed optimisations (POSCAR.Opt) found under "
                         f"'{parent_dir}'. Run 'Batch optimisation of converged "
-                        "calcs' (option 4) first. Nothing to submit."
+                        "calcs' (optimisation sub-menu) first. Nothing to submit."
                     )
                     pause()
                     continue
@@ -1110,7 +1201,7 @@ def workflow_menu():
                     override_map,
                 )
                 pause()
-            case "8":
+            case "2":
                 print("Batch force sets + force constants")
                 parent_dir = get_valid_dir(
                     "Parent dir containing completed phonopy force calcs"
@@ -1121,7 +1212,157 @@ def workflow_menu():
                 # runs phonopy locally (no HPC submission), so no resource prompt
                 workflow.batch_force_constants(parent_dir)
                 pause()
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in workflow phonon menu.")
+                pause()
+
+
+def _workflow_batch_analysis(tasks, need_mesh=True, ask_projected=False):
+    """Prompt for the shared batch-analysis inputs and run the chosen tasks.
+
+    Every batch analysis option needs the parent directory; the mesh-based
+    tasks (DOS/PDOS/thermal) share one sampling mesh, and the band+DOS plot can
+    pair the bands with the projected DOS. Band-only and irreps runs skip the
+    mesh prompt entirely.
+    """
+    parent_dir = get_valid_dir("Parent dir containing phonopy calculations")
+    if parent_dir is None:
+        return
+    mesh = (20, 20, 20)
+    mesh_overrides = None
+    if need_mesh:
+        # a single density length lets phonopy size the q-mesh per structure
+        # from its own reciprocal lattice (n_i ~ length * |b_i|), so one value
+        # suits a batch of differently sized cells; an explicit NxNxN applies
+        # the same mesh to every structure regardless of cell size
+        if get_confirm(
+            "Auto-size q-mesh per structure from a density length? (y/n): "
+        ):
+            mesh = get_float("Enter mesh density length (e.g. 100): ")
+        else:
+            mesh_val = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+            mesh = (mesh_val, mesh_val, mesh_val)
+        # optionally pin specific structures to an explicit mesh via a CSV,
+        # mirroring the supercell override file at the phonon setup stage
+        if get_confirm(
+            "Provide a CSV of per-structure mesh overrides? (y/n): "
+        ):
+            csv_path = get_file_path("CSV of mesh overrides (structure,qa,qb,qc)")
+            if validate_file(csv_path, silent=False):
+                mesh_overrides = workflow.load_mesh_overrides(csv_path)
+                print(f"Loaded {len(mesh_overrides)} mesh override(s).")
+            else:
+                print("CSV not found - using the shared mesh for every structure.")
+    projected = False
+    if ask_projected:
+        projected = get_confirm(
+            "Use projected DOS (PDOS) alongside the bands? (y/n): "
+        )
+    workflow.batch_phonopy_analysis(parent_dir, tasks, mesh, projected, mesh_overrides)
+
+
+def workflow_analysis_menu():
+    # batch versions of the analysis-menu outputs: each option runs the same
+    # phonopy post-processing as the interactive analysis menu, but for every
+    # structure under a parent directory that has FORCE_SETS
+    while True:
+        clear_screen()
+        print("\n--- Workflow: Batch Analysis & Plotting ---")
+        print("1. Batch band plots")
+        print("2. Batch DOS plots")
+        print("3. Batch projected DOS (PDOS) plots")
+        print("4. Batch band structure + DOS/PDOS plots")
+        print("5. Batch thermal properties")
+        print("6. Batch irreducible representations (Gamma point)")
+        print("7. Batch POP frequencies (for AMSET)")
+        print("8. Batch ALL plots + thermal properties")
+        print("9. Batch lattice energies")
+        print("0. Back to workflow menu")
+        choice = input("\nChoose an option: ")
+
+        match choice:
+            case "1":
+                print("Batch band plots")
+                _workflow_batch_analysis(["band"], need_mesh=False)
+                pause()
+            case "2":
+                print("Batch DOS plots")
+                _workflow_batch_analysis(["dos"])
+                pause()
+            case "3":
+                print("Batch projected DOS plots")
+                _workflow_batch_analysis(["pdos"])
+                pause()
+            case "4":
+                print("Batch band structure + DOS/PDOS plots")
+                _workflow_batch_analysis(["band_dos"], ask_projected=True)
+                pause()
+            case "5":
+                print("Batch thermal properties")
+                _workflow_batch_analysis(["thermal"])
+                pause()
+            case "6":
+                print("Batch irreducible representations (Gamma point)")
+                _workflow_batch_analysis(["irreps"], need_mesh=False)
+                pause()
+            case "7":
+                print("Batch POP frequencies (for AMSET)")
+                # Gamma-only average, so no mesh is needed; structures without a
+                # BORN file are skipped (the batch reports which)
+                _workflow_batch_analysis(["pop"], need_mesh=False)
+                pause()
+            case "8":
+                print("Batch ALL plots + thermal properties")
+                # one shared mesh drives every mesh-based task per structure.
+                # POP is left out: it only applies to polar systems that have been
+                # through the BORN steps, so it has its own option above.
+                _workflow_batch_analysis(
+                    ["band", "dos", "pdos", "band_dos", "thermal"],
+                    ask_projected=True,
+                )
+                pause()
             case "9":
+                print("Batch lattice energies")
+                # report_lattice_energies already walks a whole parent dir
+                parent_dir = get_valid_dir("Parent dir containing calculations")
+                if parent_dir is None:
+                    pause()
+                    continue
+                lattice_energy.report_lattice_energies(parent_dir)
+                pause()
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in workflow analysis menu.")
+                pause()
+
+
+def workflow_menu():
+    # the batch pipeline is staged (each stage waits on the HPC jobs from the
+    # one before), so the sub-menus follow the pipeline order
+    while True:
+        clear_screen()
+        print("\n--- Workflow Menu (high-throughput) ---")
+        print("1. Batch convergence (CIFs / POSCARs / thresholds)")
+        print("2. Batch optimisation (optimise / reoptimise / gas)")
+        print("3. Batch phonons (displacements + forces / force constants)")
+        print("4. Batch analysis & plotting")
+        print("5. Check calculation progress")
+        print("0. Return to main menu")
+        choice = input("\nChoose a workflow menu option: ")
+
+        match choice:
+            case "1":
+                workflow_convergence_menu()
+            case "2":
+                workflow_optimisation_menu()
+            case "3":
+                workflow_phonon_menu()
+            case "4":
+                workflow_analysis_menu()
+            case "5":
                 print("Check calculation progress")
                 parent_dir = get_valid_dir("Parent dir containing calculations")
                 if parent_dir is None:
@@ -1133,6 +1374,7 @@ def workflow_menu():
                 break
             case _:
                 print("\nERROR: Invalid choice in workflow menu.")
+                pause()
 
 
 # main menu options mapped to the submenu they launch

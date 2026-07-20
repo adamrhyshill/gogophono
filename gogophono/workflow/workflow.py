@@ -261,20 +261,13 @@ def _optimised_structure_dirs(parent_dir):
     return sorted(d for d in struct_dirs if d.name != GAS_DIR_NAME)
 
 
-def load_supercell_overrides(csv_path):
-    """Load per-structure supercell overrides from a CSV.
+def _load_triplet_overrides(csv_path):
+    """Parse a ``name,i,j,k`` override CSV into ``{name: [i, j, k]}``.
 
-    The file maps a structure folder name to an explicit supercell, one row per
-    structure, with an optional header::
-
-        structure,na,nb,nc
-        MOF-5,1,1,1
-        quartz,3,3,2
-
-    Returns ``{name: [na, nb, nc]}``. Blank lines, a ``structure``/``name``
-    header row and any row without three integer multipliers are skipped so a
-    hand-written file with a stray line still loads. The name is matched against
-    each structure folder's name in :func:`batch_phonopy_setup`.
+    Shared by the supercell and q-mesh override files, which use the same
+    layout: one row per structure with an optional header. Blank lines, a
+    ``structure``/``name`` header row and any row without three integers are
+    skipped so a hand-written file with a stray line still loads.
     """
     overrides = {}
     with open(csv_path, newline="") as handle:
@@ -286,11 +279,44 @@ def load_supercell_overrides(csv_path):
             if not name or name.lower() in ("structure", "name"):
                 continue
             try:
-                na, nb, nc = int(row[1]), int(row[2]), int(row[3])
+                i, j, k = int(row[1]), int(row[2]), int(row[3])
             except ValueError:
                 continue
-            overrides[name] = [na, nb, nc]
+            overrides[name] = [i, j, k]
     return overrides
+
+
+def load_supercell_overrides(csv_path):
+    """Load per-structure supercell overrides from a CSV.
+
+    The file maps a structure folder name to an explicit supercell, one row per
+    structure, with an optional header::
+
+        structure,na,nb,nc
+        MOF-5,1,1,1
+        quartz,3,3,2
+
+    Returns ``{name: [na, nb, nc]}``. The name is matched against each
+    structure folder's name in :func:`batch_phonopy_setup`; structures not
+    listed are auto-sized from the target length instead.
+    """
+    return _load_triplet_overrides(csv_path)
+
+
+def load_mesh_overrides(csv_path):
+    """Load per-structure q-mesh overrides from a CSV.
+
+    Same layout as the supercell override file, but the three integers are the
+    explicit sampling mesh for that structure::
+
+        structure,qa,qb,qc
+        tricky_phase,30,30,15
+
+    Returns ``{name: [qa, qb, qc]}``. The name is matched against each
+    structure folder's name in :func:`batch_phonopy_analysis`; structures not
+    listed use the shared mesh / density length instead.
+    """
+    return _load_triplet_overrides(csv_path)
 
 
 def batch_phonopy_setup(
@@ -361,6 +387,117 @@ def batch_phonopy_setup(
             print(f"ERROR processing {struct_dir}: {exc}")
     print(
         f"Phonopy setup complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+
+
+# Analysis tasks the batch plotting stage can run per structure. Each maps a
+# task name onto the phonopy post-processing function it drives; the lambdas
+# normalise the differing signatures to (opt_path, mesh, projected). All of them
+# read phonopy_disp.yaml + FORCE_SETS and return None on failure.
+ANALYSIS_TASKS = {
+    "band": lambda opt, mesh, projected: phonopy_process.phonopy_band_plot(opt),
+    "dos": lambda opt, mesh, projected: phonopy_process.phonopy_dos_plot(opt, mesh),
+    "pdos": lambda opt, mesh, projected: phonopy_process.phonopy_pdos_plot(
+        opt, mesh
+    ),
+    "band_dos": lambda opt, mesh, projected: phonopy_process.phonopy_band_dos_plot(
+        opt, mesh, projected
+    ),
+    "thermal": lambda opt, mesh, projected: (
+        phonopy_process.phonopy_thermal_properties(opt, mesh)
+    ),
+    "irreps": lambda opt, mesh, projected: phonopy_process.phonopy_irreps(opt),
+    "pop": lambda opt, mesh, projected: phonopy_process.phonopy_pop_frequency(opt),
+}
+
+# Inputs a task needs on top of FORCE_SETS, relative to the phonopy folder. The
+# POP frequency is built from the Born effective charges, which only exist for
+# structures that have been through the DFPT/BORN steps - a batch will usually
+# mix polar and non-polar systems, so a structure without BORN is skipped for that
+# task rather than counted as a failure.
+TASK_REQUIRED_FILES = {"pop": "BORN"}
+
+
+def batch_phonopy_analysis(
+    parent_dir, tasks, mesh=(20, 20, 20), projected=False, mesh_overrides=None
+):
+    """Batch phonopy post-processing: run the chosen analyses for every structure.
+
+    ``tasks`` is a list of :data:`ANALYSIS_TASKS` names (e.g. ``["band", "dos"]``).
+    Every optimised structure under ``parent_dir`` whose phonopy folder holds a
+    FORCE_SETS file gets each task run in turn (band/DOS/PDOS plots land in its
+    own ``2_phonopy_calcs`` folder, as in the interactive analysis menu).
+    ``mesh`` is either an explicit ``(n, n, n)`` mesh applied to every structure,
+    or a single density length, which phonopy expands to a per-structure mesh
+    from each structure's own reciprocal lattice - the right choice when the
+    batch mixes small and large cells. A structure whose folder name appears in
+    ``mesh_overrides`` uses that explicit ``[qa, qb, qc]`` instead of the shared
+    value (see :func:`load_mesh_overrides`). (The supercell needs no input here
+    at all: each structure's phonopy_disp.yaml records the supercell it was set
+    up with, and phonopy-load reads it from there.)
+    Structures without FORCE_SETS are skipped - run the force-constants stage
+    first, and see :data:`TASK_REQUIRED_FILES` for the tasks that need more than
+    that. A structure counts as failed if any of its tasks fails; the remaining
+    tasks for that structure still run so one bad plot doesn't block the rest.
+    """
+    unknown = [t for t in tasks if t not in ANALYSIS_TASKS]
+    if unknown:
+        print(f"ERROR: unknown analysis task(s): {unknown}")
+        return
+    mesh_overrides = mesh_overrides or {}
+    say("Running batch phonopy analysis")
+    say("Finding all optimised structures with force sets")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed, skipped = 0, 0, 0
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        if not (struct_dir / PHON_DIR_NAME / "FORCE_SETS").is_file():
+            skipped += 1
+            print(
+                f"NO FORCE_SETS FOR {struct_dir}! Run 'Batch force sets + "
+                "force constants' first. SKIPPING"
+            )
+            continue
+        # drop the tasks this structure lacks the extra inputs for (e.g. no BORN
+        # for the POP frequency); if that leaves nothing to do, it is a skip
+        struct_tasks = []
+        for task in tasks:
+            required = TASK_REQUIRED_FILES.get(task)
+            if required and not (struct_dir / PHON_DIR_NAME / required).is_file():
+                print(
+                    f"NO {required} FOR {struct_dir}! Run the BORN/dielectric "
+                    f"steps first. SKIPPING '{task}'"
+                )
+                continue
+            struct_tasks.append(task)
+        if not struct_tasks:
+            skipped += 1
+            continue
+
+        opt_path = find_opt_final(struct_dir)
+        # an explicit per-structure mesh wins over the shared mesh/density
+        struct_mesh = mesh
+        if struct_dir.name in mesh_overrides:
+            struct_mesh = tuple(mesh_overrides[struct_dir.name])
+            say(f"{struct_dir.name}: mesh {struct_mesh} (override)")
+        try:
+            results = [
+                ANALYSIS_TASKS[task](opt_path, struct_mesh, projected)
+                for task in struct_tasks
+            ]
+            if all(result is not None for result in results):
+                success += 1
+            else:
+                failed += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {exc}")
+    print(
+        f"Batch analysis complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
 

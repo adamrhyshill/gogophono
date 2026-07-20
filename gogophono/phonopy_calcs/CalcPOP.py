@@ -1,123 +1,160 @@
 # CalcPOP.py
 
+"""Effective polar optical phonon (POP) frequency from a phonopy Gamma-point calc.
 
-import json
+AMSET describes polar optical scattering with a single effective phonon frequency
+(its ``pop_frequency`` setting, in THz). It is a weighted average of the
+Gamma-point mode frequencies, the weight measuring how strongly each mode couples
+to the electric field. Both weightings below are built from the same quantity, the
+mode dipole vector
+
+    V_v = \\sum_k (Z*)_k . e_kv / \\sqrt(m_k)
+
+i.e. the Born effective charge of each atom contracted with its eigendisplacement,
+summed over the atoms of the cell:
+
+    "ir"     w_v = |V_v|^2 - the mode's IR intensity, so the average is weighted by
+             IR activity.
+
+    "amset"  w_v = < |q . V_v| >_sphere / \\sqrt(w_qv) - the weighting used by
+             AMSET's phonon_frequency.py tool. AMSET evaluates the spherical
+             average by Lebedev quadrature over a sphere of radius 0.01, reading
+             the quadrature points from a data file shipped with pymatgen. That is
+             not needed: the average of |q . V| over a sphere of radius r is
+             r|V| / 2 for any V, so w_v = |V_v| / (2 \\sqrt(w_qv)) gives the same
+             number with no quadrature and no pymatgen data (r is a common factor
+             and cancels in the normalised average).
+
+The POP frequency is then w_po = \\sum_v w_qv * w_v / \\sum_v w_v.
+
+Reading the modes (mesh.yaml) and the Born charges (BORN, whose entries are
+symmetry-expanded onto the atoms of the cell) is done with phonopy-spectroscopy,
+which is imported lazily so the rest of the package works without it.
+
+Standalone use, from a phonopy folder holding mesh.yaml and BORN::
+
+    python CalcPOP.py
+"""
 
 import numpy as np
 
-from scipy.integrate import nquad
+from types import SimpleNamespace
 
-from spectroscopy.constants import ZERO_TOLERANCE
+# phonopy reports imaginary modes as negative frequencies. Modes at or below this
+# (THz) are the three acoustic branches - and any imaginary modes, which mean the
+# structure is not at a minimum - so they are left out of the averages: they carry
+# no dipole, and the AMSET weighting divides by sqrt(w_qv).
+FREQ_TOLERANCE = 1e-8
 
-from spectroscopy.interfaces.phonopy_interface import (
-    read_mesh_yaml, read_born)
+_SPECTROSCOPY_HINT = (
+    "the phonopy-spectroscopy package ('spectroscopy') is required to read the "
+    "phonon modes and Born charges for the POP frequency. Install it from "
+    "https://github.com/JMSkelton/Phonopy-Spectroscopy."
+)
 
-from spectroscopy.ir import calculate_ir_intensity
-from spectroscopy.utilities import eigenvectors_to_eigendisplacements
+
+def _spectroscopy():
+    """The phonopy-spectroscopy routines used here, imported lazily.
+
+    Raises ImportError with an install hint if the package is not available.
+    """
+    try:
+        from spectroscopy.interfaces.phonopy_interface import (
+            read_mesh_yaml,
+            read_born,
+        )
+        from spectroscopy.ir import calculate_ir_intensity
+        from spectroscopy.utilities import eigenvectors_to_eigendisplacements
+    except ImportError as exc:
+        raise ImportError(_SPECTROSCOPY_HINT) from exc
+
+    return SimpleNamespace(
+        read_mesh_yaml=read_mesh_yaml,
+        read_born=read_born,
+        calculate_ir_intensity=calculate_ir_intensity,
+        eigenvectors_to_eigendisplacements=eigenvectors_to_eigendisplacements,
+    )
+
+
+def read_gamma_modes(mesh_yaml="mesh.yaml", born_file="BORN"):
+    """Gamma-point frequencies (THz), eigendisplacements and Born charges.
+
+    ``mesh_yaml`` must have been written with eigenvectors (``--eigvecs``), and
+    ``born_file`` is a phonopy BORN file for the same cell.
+    """
+    spec = _spectroscopy()
+
+    (freqs, evecs), structure, masses = spec.read_mesh_yaml(str(mesh_yaml))
+    born_chgs = spec.read_born(structure, str(born_file))
+    edisps = spec.eigenvectors_to_eigendisplacements(evecs, masses)
+
+    return np.asarray(freqs), edisps, born_chgs
+
+
+def mode_dipole(edisp, born_chgs):
+    """Mode dipole vector V = sum_k (Z*)_k . x_k over the atoms of the cell."""
+    return np.sum([np.dot(z, x) for z, x in zip(born_chgs, edisp)], axis=0)
+
+
+def _weighted_frequency(freqs, weights):
+    """Weighted average of the frequencies, or None if every weight is zero."""
+    total = np.sum(weights)
+    if not total > 0.0:
+        return None
+    return float(np.sum(np.multiply(freqs, weights)) / total)
+
+
+def calculate_pop_frequencies(mesh_yaml="mesh.yaml", born_file="BORN"):
+    """POP frequency (THz) from both weightings; see the module docstring.
+
+    Returns ``{"amset": w_po, "ir": w_po}`` - "amset" reproduces AMSET's own
+    procedure and is the value to feed to its ``pop_frequency`` setting. A value
+    is None if that weighting has no IR/dipole-active mode to average over.
+    Returns None if there are no optical modes at all.
+    """
+    spec = _spectroscopy()
+    freqs, edisps, born_chgs = read_gamma_modes(mesh_yaml, born_file)
+
+    n_imaginary = int(np.sum(freqs < -FREQ_TOLERANCE))
+    if n_imaginary:
+        print(
+            f"WARNING: {n_imaginary} imaginary mode(s) at Gamma - the structure "
+            "is not at a minimum. They are excluded from the POP average, but "
+            "the frequencies should not be trusted until this is resolved."
+        )
+
+    optical = [i for i, freq in enumerate(freqs) if freq > FREQ_TOLERANCE]
+    if not optical:
+        print("ERROR: no optical modes at Gamma; cannot compute a POP frequency.")
+        return None
+
+    opt_freqs = freqs[optical]
+    dipoles = [mode_dipole(edisps[i], born_chgs) for i in optical]
+
+    # IR activity: the mode's IR intensity, |V|^2
+    ir_weights = [
+        spec.calculate_ir_intensity(edisps[i], born_chgs) for i in optical
+    ]
+
+    # AMSET: the spherical average of the dipole change, |V| / 2, over sqrt(w_qv)
+    amset_weights = [
+        np.linalg.norm(dipole) / (2.0 * np.sqrt(freq))
+        for dipole, freq in zip(dipoles, opt_freqs)
+    ]
+
+    return {
+        "amset": _weighted_frequency(opt_freqs, amset_weights),
+        "ir": _weighted_frequency(opt_freqs, ir_weights),
+    }
 
 
 if __name__ == "__main__":
-    # Read input data.
-    
-    (freqs, evecs), structure, masses = read_mesh_yaml(r"mesh.yaml")
-    born_chgs = read_born(structure, r"BORN")
-    
-    edisps = eigenvectors_to_eigendisplacements(evecs, masses)
-    
-    # Method 1: Weighted by IR activity.
-    
-    i_ir = [calculate_ir_intensity(edisp, born_chgs) for edisp in edisps]
-    
-    w_po_1 = np.sum(np.multiply(freqs, i_ir) / np.sum(i_ir))
-    
-    print("  Method 1: w_po = {0:.2f} THz".format(w_po_1))
-    
-    # Method 2: Procedure used by AMSET phonon_frequency.py tool.
-    
-    # The weights are computed as:
-    #     w_v = \sum_k { [ 1 / (m_k \omega_qv ) ]^(1/2)
-    #               x q \dot (Z*)_k \dot e_kv(q)
-    
-    # The w_v are calculated for the Gamma-point modes, but are averaged over
-    # the (directions of) a sphere with r = 0.01. The "kernel" of the problem
-    # is an integration with respect to q over the full polar solid angle.
-    
-    # This is performed using Lebedev quaderature, which defines a set of 
-    # directions and associated integration weights. These are taken from a
-    # file called quad_data.json in pymatgen. The original data appears to have
-    # come from a package called quadpy that requires a license costing EUR 50
-    # *per year* to use (!?).
-    
-    quad_data = None
-    
-    with open(r"quad_data.json", 'r') as f:
-        quad_data = json.load(f)
-    
-    quad_d = 0.01 * np.array(quad_data['points']['data'])
-    quad_w = np.array(quad_data['weights']['data'])
-    
-    assert np.abs(1.0 - np.sum(quad_w)) < ZERO_TOLERANCE
-    
-    weights = []
-    
-    for edisp, freq in zip(edisps, freqs):
-        z_dot_x = [np.dot(z, x) for z, x in zip(born_chgs, edisp)]
-        
-        w_temp = 0.0
-        
-        for d, w in zip(quad_d, quad_w):
-            # Not sure why we need to take the absolute value of the dipole
-            # change, but this is what is done in the get_phonon_weight()
-            # routine in AMSET.
-            
-            w_temp += w * np.abs(np.sum([np.dot(d, v) for v in z_dot_x]))
-        
-        w_temp /= np.sqrt(freq)
-        
-        if np.isnan(w_temp):
-            weights.append(0.0)
-        else:
-            weights.append(w_temp)
-    
-    w_po_2 = np.sum(np.multiply(freqs, weights) / np.sum(weights))
+    results = calculate_pop_frequencies(r"mesh.yaml", r"BORN")
 
-    print("* Method 2: w_po = {0:.2f} THz".format(w_po_2))    
-    
-    # Method 3: Alternative numerical integration strategy to avoid the
-    # requirement for quad_data.json from pymatgen.
-    
-    # Sanity check: Intgrating over the unit sphere should return 4 \pi
-    # steradians. (An initial attempt using the dblquad routine returned
-    # something very different!)
-    
-    def _unit_sphere(theta, phi):
-        return np.sin(theta)
-    
-    res, err = nquad(_unit_sphere, [(0.0, np.pi), (0.0, 2.0 * np.pi)])
-    
-    assert np.abs(res - 4.0 * np.pi) < ZERO_TOLERANCE
-    
-    weights = []
-    
-    for edisp, freq in zip(edisps, freqs):
-        z_dot_x = [np.dot(z, x) for z, x in zip(born_chgs, edisp)]
-    
-        def _integrand(theta, phi):
-            q_x = 0.01 * np.sin(theta) * np.cos(phi)
-            q_y = 0.01 * np.sin(theta) * np.sin(phi)
-            q_z = 0.01 * np.cos(theta)
-            
-            return np.abs(np.sum(np.dot([q_x, q_y, q_z], v) for v in z_dot_x))
-        
-        res, err = nquad(_integrand, [(0.0, np.pi), (0.0, 2.0 * np.pi)])
-        
-        res /= (4.0 * np.pi * np.sqrt(freq))
-        
-        if np.isnan(res):
-            weights.append(0.0)
-        else:
-            weights.append(res)
-    
-    w_po_3 = np.sum(np.multiply(freqs, weights) / np.sum(weights))
-
-    print("  Method 3: w_po = {0:.2f} THz".format(w_po_3)) 
+    if results is not None:
+        for method, label in (("amset", "* AMSET"), ("ir", "  IR-weighted")):
+            w_po = results[method]
+            if w_po is None:
+                print(f"{label}: w_po = n/a (no dipole-active modes)")
+            else:
+                print(f"{label}: w_po = {w_po:.2f} THz")

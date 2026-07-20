@@ -528,6 +528,98 @@ def read_outcar_energy(file_path=r"OUTCAR"):
     return energy if completed else None
 
 
+def read_eigenval(file_path=r"EIGENVAL"):
+    """Eigenvalues and occupancies from an EIGENVAL file.
+
+    Returns ``(energies, occupancies)`` as flat lists covering every
+    (k-point, band, spin) state, or None if the file cannot be parsed.
+
+    The per-band lines carry the band index, then one energy per spin channel,
+    then one occupancy per spin channel - three columns for a non-spin-polarised
+    run and five for a spin-polarised one - so the split is worked out from the
+    column count rather than by reading ISPIN from the header.
+    """
+    energies, occupancies = [], []
+
+    try:
+        with open(file_path, "r") as input_reader:
+            # the header is six lines; the sixth holds NELECT, NKPTS and NBANDS
+            lines = input_reader.readlines()
+    except OSError:
+        return None
+
+    for line in lines[6:]:
+        fields = line.split()
+        # k-point lines (4 columns) and blank separators carry no eigenvalues
+        if len(fields) < 3 or (len(fields) - 1) % 2 != 0:
+            continue
+        n_spin = (len(fields) - 1) // 2
+        try:
+            values = [float(field) for field in fields[1:]]
+        except ValueError:
+            continue
+        energies.extend(values[:n_spin])
+        occupancies.extend(values[n_spin:])
+
+    if not energies:
+        return None
+    return energies, occupancies
+
+
+def get_band_gap(file_path=r"EIGENVAL", occ_tol=0.5):
+    """Band gap (eV) from the occupancies in an EIGENVAL file.
+
+    Returns ``(gap, vbm, cbm)`` - the gap, the valence band maximum and the
+    conduction band minimum - or None if the file cannot be read.
+
+    A state counts as occupied when its occupancy is above ``occ_tol`` of the
+    largest occupancy in the file, which sidesteps VASP's differing conventions
+    for spin-polarised and non-spin-polarised runs. The gap is the highest
+    occupied energy subtracted from the lowest unoccupied one, and is clamped at
+    zero: partially filled bands crossing the Fermi level put the VBM above the
+    CBM, and a zero gap is exactly what that means (the system is metallic).
+    """
+    result = read_eigenval(file_path)
+    if result is None:
+        return None
+    energies, occupancies = result
+
+    max_occ = max(occupancies)
+    if not max_occ > 0.0:
+        return None
+    threshold = occ_tol * max_occ
+
+    occupied = [e for e, occ in zip(energies, occupancies) if occ > threshold]
+    empty = [e for e, occ in zip(energies, occupancies) if occ <= threshold]
+    if not occupied or not empty:
+        # every band filled or none at all - too few bands to place a gap
+        return None
+
+    vbm, cbm = max(occupied), min(empty)
+    return max(0.0, cbm - vbm), vbm, cbm
+
+
+def get_band_gap_from_dir(calc_dir):
+    """Band gap from the completed VASP run in ``calc_dir``; see :func:`get_band_gap`.
+
+    A static run leaves EIGENVAL beside its inputs, while a relaxation runs in
+    Opt-XXX subfolders, so the last of those holds the converged bands. Returns
+    ``(gap, vbm, cbm)``, or None if no readable EIGENVAL is there.
+    """
+    calc_dir = Path(calc_dir)
+
+    result = get_band_gap(calc_dir / "EIGENVAL")
+    if result is not None:
+        return result
+
+    opt_dirs = sorted(d for d in calc_dir.glob("Opt-*") if d.is_dir())
+    for opt_dir in reversed(opt_dirs):
+        result = get_band_gap(opt_dir / "EIGENVAL")
+        if result is not None:
+            return result
+    return None
+
+
 def read_oszicar(file_path=r"OSZICAR"):
     # Read an OSZICAR file and return the total energy and number of electronic steps in each ionic step.
     e0_regex = re.compile(r"E0\s*=\s*(?P<e_0>[+-]?(\d+)?(\.\d*)?(E[+-]?\d+)?)")

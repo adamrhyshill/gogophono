@@ -54,6 +54,7 @@ _stub_missing_dependencies()
 
 from gogophono.workflow import workflow  # noqa: E402
 from gogophono.phonopy_calcs import phonopy_process  # noqa: E402
+from gogophono.phonopy_calcs import CalcPOP  # noqa: E402
 from gogophono.tools import vasp_parse  # noqa: E402
 from gogophono.io_menu import hpc_scripts as hpc  # noqa: E402
 
@@ -244,6 +245,15 @@ class LoadSupercellOverridesTests(unittest.TestCase):
             workflow.load_supercell_overrides(csv_path), {"rutile": [2, 2, 3]}
         )
 
+    def test_mesh_overrides_share_the_same_format(self):
+        # the q-mesh override file uses the same name,i,j,k layout
+        csv_path = self.tmp / "meshes.csv"
+        _write(csv_path, "structure,qa,qb,qc\ntricky_phase,30,30,15\n")
+
+        self.assertEqual(
+            workflow.load_mesh_overrides(csv_path), {"tricky_phase": [30, 30, 15]}
+        )
+
 
 class BatchForceConstantsTests(unittest.TestCase):
     def setUp(self):
@@ -310,6 +320,167 @@ class BatchForceConstantsTests(unittest.TestCase):
         self.assertEqual(self.force_const_calls, [])
 
 
+class BatchPhonopyAnalysisTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+        # record every post-processing call as (task, opt_path, extra args); the
+        # ANALYSIS_TASKS lambdas look the functions up on the module at call
+        # time, so patching the module attributes intercepts them
+        self.calls = []
+        self.fail_tasks = set()  # tasks that should report failure (return None)
+
+        def _stub(task):
+            def _record(opt_path, *args):
+                self.calls.append((task, Path(opt_path), args))
+                return None if task in self.fail_tasks else Path(opt_path)
+
+            return _record
+
+        self._patchers = [
+            mock.patch.object(
+                workflow.phonopy_process, "phonopy_band_plot", _stub("band")
+            ),
+            mock.patch.object(
+                workflow.phonopy_process, "phonopy_dos_plot", _stub("dos")
+            ),
+            mock.patch.object(
+                workflow.phonopy_process, "phonopy_pdos_plot", _stub("pdos")
+            ),
+            mock.patch.object(
+                workflow.phonopy_process,
+                "phonopy_band_dos_plot",
+                _stub("band_dos"),
+            ),
+            mock.patch.object(
+                workflow.phonopy_process,
+                "phonopy_thermal_properties",
+                _stub("thermal"),
+            ),
+            mock.patch.object(
+                workflow.phonopy_process, "phonopy_irreps", _stub("irreps")
+            ),
+            mock.patch.object(
+                workflow.phonopy_process, "phonopy_pop_frequency", _stub("pop")
+            ),
+            mock.patch.object(workflow, "progress", lambda it, **k: it),
+        ]
+        for p in self._patchers:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _make_phonon_ready(self, name):
+        """Optimised structure whose phonopy folder holds FORCE_SETS."""
+        struct = self.tmp / name
+        _make_opt(struct)
+        _write(struct / "2_phonopy_calcs" / "FORCE_SETS")
+        return struct
+
+    def test_runs_each_task_for_each_ready_structure(self):
+        self._make_phonon_ready("a")
+        self._make_phonon_ready("b")
+
+        workflow.batch_phonopy_analysis(self.tmp, ["band", "dos"], (10, 10, 10))
+
+        ran = {(task, opt.parent.name) for task, opt, _a in self.calls}
+        self.assertEqual(
+            ran,
+            {("band", "a"), ("dos", "a"), ("band", "b"), ("dos", "b")},
+        )
+        # the mesh is forwarded to the mesh-based task
+        dos_args = [a for task, _o, a in self.calls if task == "dos"]
+        self.assertTrue(all(args == ((10, 10, 10),) for args in dos_args))
+
+    def test_scalar_mesh_density_is_forwarded(self):
+        # a single density length (phonopy sizes the mesh per structure) must
+        # pass through unchanged rather than being treated as a 3-tuple
+        self._make_phonon_ready("a")
+
+        workflow.batch_phonopy_analysis(self.tmp, ["dos"], 100.0)
+
+        (task, _opt, args), = self.calls
+        self.assertEqual(task, "dos")
+        self.assertEqual(args, (100.0,))
+
+    def test_mesh_override_wins_per_structure(self):
+        # only "a" is overridden; "b" keeps the shared density length
+        self._make_phonon_ready("a")
+        self._make_phonon_ready("b")
+
+        workflow.batch_phonopy_analysis(
+            self.tmp, ["dos"], 100.0, mesh_overrides={"a": [30, 30, 15]}
+        )
+
+        by_struct = {opt.parent.name: args for _t, opt, args in self.calls}
+        self.assertEqual(by_struct["a"], ((30, 30, 15),))  # explicit override
+        self.assertEqual(by_struct["b"], (100.0,))         # shared density
+
+    def test_structure_without_force_sets_is_skipped(self):
+        # optimised + phonopy folder, but no FORCE_SETS yet
+        struct = self.tmp / "a"
+        _make_opt(struct)
+        (struct / "2_phonopy_calcs").mkdir()
+
+        workflow.batch_phonopy_analysis(self.tmp, ["band"])
+
+        self.assertEqual(self.calls, [])
+
+    def test_projected_flag_reaches_band_dos(self):
+        self._make_phonon_ready("a")
+
+        workflow.batch_phonopy_analysis(
+            self.tmp, ["band_dos"], (20, 20, 20), projected=True
+        )
+
+        (task, _opt, args), = self.calls
+        self.assertEqual(task, "band_dos")
+        self.assertEqual(args, ((20, 20, 20), True))
+
+    def test_one_failed_task_does_not_block_the_rest(self):
+        self._make_phonon_ready("a")
+        self.fail_tasks = {"band"}
+
+        workflow.batch_phonopy_analysis(self.tmp, ["band", "dos"])
+
+        # dos still ran for the structure even though band failed
+        self.assertEqual([task for task, _o, _a in self.calls], ["band", "dos"])
+
+    def test_unknown_task_is_rejected_up_front(self):
+        self._make_phonon_ready("a")
+
+        workflow.batch_phonopy_analysis(self.tmp, ["band", "nonsense"])
+
+        self.assertEqual(self.calls, [])
+
+    def test_pop_only_runs_where_born_exists(self):
+        # 'a' has been through the BORN steps, 'b' has not
+        struct_a = self._make_phonon_ready("a")
+        _write(struct_a / "2_phonopy_calcs" / "BORN")
+        self._make_phonon_ready("b")
+
+        workflow.batch_phonopy_analysis(self.tmp, ["band", "pop"])
+
+        ran = {(task, opt.parent.name) for task, opt, _a in self.calls}
+        # the missing BORN drops pop for 'b' only - its band plot still runs
+        self.assertEqual(ran, {("band", "a"), ("pop", "a"), ("band", "b")})
+
+
+class MeshArgsTests(unittest.TestCase):
+    """--mesh argument building: explicit 3-mesh vs per-structure density length."""
+
+    def test_explicit_mesh(self):
+        self.assertEqual(
+            phonopy_process._mesh_args((20, 20, 20)),
+            ["--mesh", "20", "20", "20"],
+        )
+
+    def test_scalar_density_length(self):
+        # one number -> phonopy sizes n_i ~ l*|b_i| per structure
+        self.assertEqual(phonopy_process._mesh_args(100.0), ["--mesh", "100.0"])
+        self.assertEqual(phonopy_process._mesh_args(100), ["--mesh", "100"])
+
+
 class SupercellSizingTests(unittest.TestCase):
     """The auto-sizing math: ni = ceil(target / |ai|), never below 1."""
 
@@ -357,6 +528,349 @@ class SupercellSizingTests(unittest.TestCase):
         )
         lengths = vasp_parse.get_lattice_lengths_from_poscar(poscar)
         self.assertEqual([round(x, 6) for x in lengths], [6.0, 8.0, 10.0])
+
+
+def _write_eigenval(path, kpoint_bands, spin_polarised=False):
+    """An EIGENVAL file. ``kpoint_bands`` is one list of (energy, occ) per k-point.
+
+    For a spin-polarised run each band line carries both spins' energies and then
+    both spins' occupancies; here the two channels are given the same values, so
+    the gap is unchanged and only the column layout differs.
+    """
+    lines = [
+        "   2    2    1    2" if spin_polarised else "   2    2    1    1",
+        " 0.1E+02  0.1E-09  0.1E-09  0.1E-09  0.5E-15",
+        "  1.0E-004",
+        "  CAR",
+        " test system",
+        f"    8    {len(kpoint_bands)}    {len(kpoint_bands[0])}",
+    ]
+    for bands in kpoint_bands:
+        lines.append("")
+        lines.append(" 0.0000 0.0000 0.0000  1.0000")
+        for index, (energy, occ) in enumerate(bands, start=1):
+            if spin_polarised:
+                lines.append(f"{index:5d} {energy:12.6f} {energy:12.6f}"
+                             f" {occ:9.6f} {occ:9.6f}")
+            else:
+                lines.append(f"{index:5d} {energy:12.6f} {occ:9.6f}")
+    return _write(path, "\n".join(lines) + "\n")
+
+
+class BandGapTests(unittest.TestCase):
+    """Band gap from EIGENVAL occupancies: insulator, metal, and both spin layouts."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_gap_from_occupied_and_empty_bands(self):
+        # VBM 1.0 at the second k-point, CBM 3.5 at the first -> an indirect gap
+        _write_eigenval(
+            self.tmp / "EIGENVAL",
+            [
+                [(-2.0, 1.0), (0.5, 1.0), (3.5, 0.0), (5.0, 0.0)],
+                [(-1.8, 1.0), (1.0, 1.0), (4.0, 0.0), (5.2, 0.0)],
+            ],
+        )
+
+        gap, vbm, cbm = vasp_parse.get_band_gap(self.tmp / "EIGENVAL")
+
+        self.assertAlmostEqual(vbm, 1.0)
+        self.assertAlmostEqual(cbm, 3.5)
+        self.assertAlmostEqual(gap, 2.5)
+
+    def test_spin_polarised_columns(self):
+        _write_eigenval(
+            self.tmp / "EIGENVAL",
+            [[(-2.0, 1.0), (0.0, 1.0), (2.0, 0.0)]],
+            spin_polarised=True,
+        )
+
+        gap, vbm, cbm = vasp_parse.get_band_gap(self.tmp / "EIGENVAL")
+
+        self.assertAlmostEqual(gap, 2.0)
+        self.assertAlmostEqual(vbm, 0.0)
+        self.assertAlmostEqual(cbm, 2.0)
+
+    def test_partially_occupied_bands_give_a_zero_gap(self):
+        # a smeared band straddling the Fermi level: at the first k-point it is
+        # still (mostly) filled at 0.10 eV, at the second it has emptied by
+        # 0.05 eV, so the highest occupied state sits *above* the lowest empty
+        # one. That inversion is what metallic looks like, and the gap clamps to 0
+        _write_eigenval(
+            self.tmp / "EIGENVAL",
+            [
+                [(-2.0, 1.0), (0.10, 0.60), (0.30, 0.05)],
+                [(-1.9, 1.0), (0.05, 0.45), (0.25, 0.02)],
+            ],
+        )
+
+        gap, vbm, cbm = vasp_parse.get_band_gap(self.tmp / "EIGENVAL")
+
+        self.assertEqual(gap, 0.0)
+        self.assertGreater(vbm, cbm)
+
+    def test_occupancies_normalised_to_two(self):
+        # VASP writes occupancies of 2.0 for a filled band in some runs; the
+        # threshold is relative to the largest one, so the gap is unaffected
+        _write_eigenval(
+            self.tmp / "EIGENVAL", [[(-2.0, 2.0), (0.0, 2.0), (2.0, 0.0)]]
+        )
+
+        gap, _vbm, _cbm = vasp_parse.get_band_gap(self.tmp / "EIGENVAL")
+
+        self.assertAlmostEqual(gap, 2.0)
+
+    def test_missing_file(self):
+        self.assertIsNone(vasp_parse.get_band_gap(self.tmp / "EIGENVAL"))
+
+    def test_found_in_the_last_relaxation_subfolder(self):
+        # a relaxation leaves its runs in Opt-XXX folders; the last is converged
+        _write_eigenval(
+            self.tmp / "Opt-001" / "EIGENVAL", [[(-2.0, 1.0), (5.0, 0.0)]]
+        )
+        _write_eigenval(
+            self.tmp / "Opt-002" / "EIGENVAL", [[(-2.0, 1.0), (1.0, 0.0)]]
+        )
+
+        gap, _vbm, _cbm = vasp_parse.get_band_gap_from_dir(self.tmp)
+
+        self.assertAlmostEqual(gap, 3.0)
+
+
+class BornSubmitTests(unittest.TestCase):
+    """The INCAR/KPOINTS the DFPT dielectric + Born-charge run is given.
+
+    Two things set this run apart from every other one in the workflow: VASP's
+    linear-response solver rejects band parallelisation, and it runs on the unit
+    cell rather than the displaced supercells.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+        struct = self.tmp / "a"
+        self.opt_dir = _make_opt(struct)
+        self.phon = struct / "2_phonopy_calcs"
+        self.born_dir = self.phon / "born_calc"
+
+        # the shared phonon INCAR as the templates leave it: the NCORE the
+        # force-calc submission set, and the tags the method switch replaces
+        _write(
+            self.phon / "INCAR",
+            "ENCUT=520\nNCORE=4\nNPAR=2\nLREAL=Auto\nLEPSILON=.FALSE.\n"
+            "LCALCEPS=.FALSE.\nIBRION=-1\nNSW=0\n",
+        )
+        _write(self.phon / "POSCAR")
+        _write(self.phon / "POTCAR")
+        # the phonopy folder's mesh is the optimisation's, divided down for the
+        # supercell; the optimisation keeps the undivided unit-cell mesh
+        _write(self.phon / "KPOINTS", "supercell mesh (4 4 4 / 2 2 2)\n")
+        _write(self.opt_dir / "KPOINTS", "unit-cell mesh (4 4 4)\n")
+
+        # the job-script template and the queue are out of scope here
+        templates = self.tmp / "templates" / "python_jobs"
+        _write(templates / "run_phon_born.py")
+        self._patchers = [
+            mock.patch.object(
+                phonopy_process, "files", lambda pkg: self.tmp
+            ),
+            mock.patch.object(
+                phonopy_process.hpc,
+                "resolve_resources_for_poscar",
+                lambda resources, poscar: resources,
+            ),
+            mock.patch.object(
+                phonopy_process.hpc, "write_job_script", lambda *a, **k: "#!/bin/bash\n"
+            ),
+        ]
+        for p in self._patchers:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _submit(self, method="lepsilon"):
+        phonopy_process.phonopy_born_submit(
+            self.opt_dir, hpc.JobResources(12, "1-0", 1), dry_run=True, method=method
+        )
+
+    def test_ncore_and_npar_are_stripped(self):
+        self._submit()
+
+        incar = vasp_parse.parse_incar(self.born_dir / "INCAR")
+        # VASP turns NCORE into NPAR internally, and its linear-response routines
+        # abort unless NPAR equals the node count - so neither tag may be written
+        self.assertNotIn("NCORE", incar)
+        self.assertNotIn("NPAR", incar)
+        # the DFPT settings are still applied
+        self.assertEqual(incar["LEPSILON"], ".TRUE.")
+        self.assertEqual(incar["LREAL"], ".FALSE.")
+
+    def test_kpoints_come_from_the_optimisation_not_the_supercell(self):
+        self._submit()
+
+        # the run is on the unit cell, so the supercell-divided mesh would
+        # under-sample it
+        self.assertEqual(
+            (self.born_dir / "KPOINTS").read_text(),
+            (self.opt_dir / "KPOINTS").read_text(),
+        )
+
+    def test_finite_field_method_switches_the_tags(self):
+        self._submit(method="lcalceps")
+
+        incar = vasp_parse.parse_incar(self.born_dir / "INCAR")
+        # VASP refuses both routes at once, so the unused one is forced off
+        self.assertEqual(incar["LCALCEPS"], ".TRUE.")
+        self.assertEqual(incar["LEPSILON"], ".FALSE.")
+
+    def test_unknown_method_is_refused(self):
+        self._submit(method="nonsense")
+
+        self.assertFalse(self.born_dir.exists())
+
+    def test_template_without_lepsilon_is_refused(self):
+        # incar_change only replaces tags, so a template that dropped LEPSILON
+        # would quietly run an ordinary static calc and produce an empty BORN
+        _write(self.phon / "INCAR", "ENCUT=520\nIBRION=-1\nNSW=0\nLREAL=Auto\n")
+
+        self._submit()
+
+        self.assertNotIn("LEPSILON", vasp_parse.parse_incar(self.born_dir / "INCAR"))
+        # nothing was prepared for the queue
+        self.assertFalse((self.born_dir / "phonopy_born_VASP.sub").exists())
+
+    def test_kpoints_fall_back_to_the_phonopy_folder(self):
+        # no optimisation to inherit from (the manual-POSCAR path)
+        (self.opt_dir / "KPOINTS").unlink()
+
+        self._submit()
+
+        self.assertEqual(
+            (self.born_dir / "KPOINTS").read_text(),
+            (self.phon / "KPOINTS").read_text(),
+        )
+
+
+@unittest.skipUnless(_numpy_available(), "numpy not installed")
+class PopFrequencyTests(unittest.TestCase):
+    """The POP frequency: mode filtering, both weightings, and the phonopy call.
+
+    phonopy-spectroscopy reads the modes and Born charges, and is not a hard
+    dependency, so it is stood in for here with a two-atom toy system whose modes
+    all carry the same dipole. That makes the expected averages exact: with equal
+    IR intensities the IR weighting is a plain mean of the optical frequencies,
+    and the AMSET weighting (w ~ |V| / sqrt(f)) reduces to weights of 1/sqrt(f).
+    """
+
+    # one imaginary mode, two acoustic, three optical - only the optical count
+    FREQS = [-0.4, 0.0, 0.0, 5.0, 10.0, 20.0]
+    OPTICAL = [5.0, 10.0, 20.0]
+
+    def setUp(self):
+        import numpy as np
+
+        # every mode: the two atoms move oppositely along z, so each has the same
+        # (non-zero) dipole once contracted with the Born charges below
+        evecs = np.zeros((len(self.FREQS), 2, 3))
+        evecs[:, 0] = [0.0, 0.0, 1.0 / np.sqrt(2.0)]
+        evecs[:, 1] = [0.0, 0.0, -1.0 / np.sqrt(2.0)]
+        masses = [1.0, 4.0]
+        born = np.array([np.eye(3) * 2.0, np.eye(3) * -2.0])
+
+        spectroscopy = types.ModuleType("spectroscopy")
+        interfaces = types.ModuleType("spectroscopy.interfaces")
+        phonopy_interface = types.ModuleType(
+            "spectroscopy.interfaces.phonopy_interface"
+        )
+        ir_module = types.ModuleType("spectroscopy.ir")
+        utilities = types.ModuleType("spectroscopy.utilities")
+
+        phonopy_interface.read_mesh_yaml = lambda path: (
+            (self.FREQS, evecs),
+            "structure",
+            masses,
+        )
+        phonopy_interface.read_born = lambda structure, path: born
+        utilities.eigenvectors_to_eigendisplacements = lambda evs, ms: np.array(
+            [[v / np.sqrt(m) for v, m in zip(ev, ms)] for ev in evs]
+        )
+        # IR intensity = |sum_k Z*_k . x_k|^2, as in phonopy-spectroscopy
+        ir_module.calculate_ir_intensity = lambda edisp, becs: float(
+            np.sum(
+                np.abs(np.sum([np.dot(z, x) for z, x in zip(becs, edisp)], axis=0))
+                ** 2
+            )
+        )
+
+        fakes = {
+            "spectroscopy": spectroscopy,
+            "spectroscopy.interfaces": interfaces,
+            "spectroscopy.interfaces.phonopy_interface": phonopy_interface,
+            "spectroscopy.ir": ir_module,
+            "spectroscopy.utilities": utilities,
+        }
+        patcher = mock.patch.dict(sys.modules, fakes)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _make_phonon_ready(self, born=True):
+        """A structure with FORCE_SETS (and optionally BORN); returns its opt path."""
+        struct = self.tmp / "a"
+        opt_dir = _make_opt(struct)
+        phon = struct / "2_phonopy_calcs"
+        _write(phon / "phonopy_disp.yaml")
+        _write(phon / "FORCE_SETS")
+        if born:
+            _write(phon / "BORN")
+        return opt_dir, phon
+
+    def test_weightings_skip_acoustic_and_imaginary_modes(self):
+        import numpy as np
+
+        results = CalcPOP.calculate_pop_frequencies("mesh.yaml", "BORN")
+
+        freqs = np.array(self.OPTICAL)
+        amset_weights = 1.0 / np.sqrt(freqs)
+        self.assertAlmostEqual(
+            results["amset"], np.sum(freqs * amset_weights) / np.sum(amset_weights)
+        )
+        # equal IR intensities -> the IR-weighted average is the plain mean
+        self.assertAlmostEqual(results["ir"], np.mean(freqs))
+
+    def test_missing_born_is_reported_without_running_phonopy(self):
+        opt_dir, _phon = self._make_phonon_ready(born=False)
+
+        with mock.patch.object(phonopy_process, "_run_phonopy_load") as run:
+            self.assertIsNone(phonopy_process.phonopy_pop_frequency(opt_dir))
+
+        run.assert_not_called()
+
+    def test_gamma_only_mesh_and_summary_file(self):
+        opt_dir, phon = self._make_phonon_ready()
+
+        def _fake_load(folder, args, action):
+            # phonopy would write mesh.yaml; the stub above supplies its contents
+            _write(phon / "mesh.yaml")
+            return "ok"
+
+        with mock.patch.object(
+            phonopy_process, "_run_phonopy_load", side_effect=_fake_load
+        ) as run:
+            pop_path = phonopy_process.phonopy_pop_frequency(opt_dir)
+
+        # only Gamma is needed, and the eigenvectors must be written out
+        self.assertEqual(run.call_args[0][1], ["--mesh", "1", "1", "1", "--eigvecs"])
+        self.assertEqual(pop_path, phon / "pop_frequency.yaml")
+
+        text = pop_path.read_text()
+        # AMSET's weighting is the headline value, under the key its settings use
+        self.assertIn("pop_frequency: 10.0000", text)
+        self.assertIn("pop_frequency_ir_weighted: 11.6667", text)
 
 
 if __name__ == "__main__":

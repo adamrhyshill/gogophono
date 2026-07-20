@@ -4,6 +4,7 @@ import shutil
 
 from pathlib import Path
 from gogophono.io_menu.file_validation import validate_file, get_file_path
+from gogophono.phonopy_calcs import CalcPOP as calc_pop
 import gogophono.tools.vasp_parse as vp
 import gogophono.io_menu.hpc_scripts as hpc
 import pandas as pd
@@ -628,7 +629,16 @@ def phonopy_force_constants(opt_folder_path):
 
 
 def _mesh_args(mesh):
-    """phonopy-load --mesh arguments from a 3-element mesh (nargs='+')."""
+    """phonopy-load --mesh arguments (nargs='+').
+
+    ``mesh`` is either an explicit 3-element mesh (e.g. ``(20, 20, 20)``) or a
+    single number, which phonopy interprets as a mesh-density *length* l and
+    expands per structure from its own reciprocal lattice (n_i ~ l * |b_i|).
+    The single-number form lets one density suit a batch of differently sized
+    cells; the explicit form applies the same mesh regardless of cell size.
+    """
+    if isinstance(mesh, (int, float)):
+        return ["--mesh", str(mesh)]
     return ["--mesh", str(mesh[0]), str(mesh[1]), str(mesh[2])]
 
 
@@ -810,17 +820,91 @@ def phonopy_irreps(opt_folder_path, qpoint=(0, 0, 0)):
     return irreps_yaml
 
 
-def phonopy_born_submit(
-    opt_folder_path, resources=hpc.JobResources(12, "1-0", 1), dry_run=False
-):
-    """Submit the DFPT calculation that yields the dielectric tensor and Born charges.
+# How the dielectric tensor and Born effective charges are computed. Both write
+# the same quantities to vasprun.xml, so the BORN step that follows is unchanged.
+#
+#   lepsilon  DFPT (density functional perturbation theory) - the default, and the
+#             cheaper of the two.
+#   lcalceps  finite electric field (PEAD). The fallback for the cases DFPT will
+#             not do: it works where the linear-response solver fails to converge
+#             or is unsupported for the functional/pseudopotential in use.
+#
+# VASP rejects having both switched on at once, so the chosen tag is set to .TRUE.
+# and the other forced to .FALSE.
+BORN_METHODS = ("lepsilon", "lcalceps")
 
-    Sets up a ``born_calc`` subfolder with the phonon unit cell and a static
-    DFPT INCAR (LEPSILON=.TRUE., IBRION=-1, NSW=0, LREAL=.FALSE.) that makes VASP
-    compute the macroscopic dielectric tensor and Born effective charges. The
-    BORN file is generated from the result afterwards (option 8). Only needed for
-    polar/insulating systems where LO-TO splitting matters.
+# Gaps (eV) that decide whether Born charges are meaningful at all. Both the
+# dielectric tensor and the Born charges are defined for an insulator; in a metal
+# the electrons screen the field completely and neither quantity exists. A small
+# but finite gap is computable yet delicate - the linear response is stiff, and a
+# k-mesh that was fine for the total energy usually is not.
+METALLIC_GAP = 0.05
+NEAR_METALLIC_GAP = 0.5
+
+
+def report_band_gap(opt_folder_path):
+    """Report the band gap of the optimised calculation, and what it means for BORN.
+
+    Reads the eigenvalue occupancies from the last completed run in the
+    optimisation folder (see :func:`gogophono.tools.vasp_parse.get_band_gap`) and
+    says whether the dielectric/Born-charge calculation is worth attempting: the
+    quantities it produces only exist for an insulator. Returns the gap in eV, or
+    None if no readable EIGENVAL was found.
     """
+    result = vp.get_band_gap_from_dir(opt_folder_path)
+    if result is None:
+        print(
+            f"ERROR: no readable EIGENVAL in {opt_folder_path} (or its Opt-XXX "
+            "subfolders); cannot determine the band gap."
+        )
+        return None
+
+    gap, vbm, cbm = result
+    print(f"Band gap: {gap:.3f} eV  (VBM {vbm:.3f} eV, CBM {cbm:.3f} eV)")
+
+    if gap <= METALLIC_GAP:
+        print(
+            "*** METALLIC. The dielectric tensor and Born effective charges are "
+            "not defined for a metal - the conduction electrons screen the field "
+            "completely - so there is no BORN file to compute and no LO-TO "
+            "splitting to correct for. Run the band/DOS steps without one. ***"
+        )
+    elif gap < NEAR_METALLIC_GAP:
+        print(
+            f"WARNING: small gap ({gap:.3f} eV). The Born charges are defined but "
+            "the calculation is delicate: use a denser k-mesh than the "
+            "optimisation needed, keep ISMEAR = 0 with a small SIGMA, and expect "
+            "the DFPT (LEPSILON) run to struggle - the finite-field (LCALCEPS) "
+            "method is the more robust choice here."
+        )
+    else:
+        print(
+            "Insulating: DFPT (LEPSILON) is appropriate for the dielectric "
+            "tensor and Born charges."
+        )
+    return gap
+
+
+def phonopy_born_submit(
+    opt_folder_path,
+    resources=hpc.JobResources(12, "1-0", 1),
+    dry_run=False,
+    method="lepsilon",
+):
+    """Submit the calculation that yields the dielectric tensor and Born charges.
+
+    Sets up a ``born_calc`` subfolder with the phonon unit cell and a static INCAR
+    (IBRION=-1, NSW=0, LREAL=.FALSE.) that makes VASP compute the macroscopic
+    dielectric tensor and Born effective charges, by DFPT or by finite electric
+    field depending on ``method`` (see :data:`BORN_METHODS`). The BORN file is
+    generated from the result afterwards (BORN menu, option 3). Only needed for
+    polar/insulating systems where LO-TO splitting matters - the band gap is
+    reported first, since neither quantity exists for a metal.
+    """
+    if method not in BORN_METHODS:
+        print(f"ERROR: unknown BORN method '{method}'; expected one of {BORN_METHODS}.")
+        return
+
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
 
     phon_folder_path = _phon_folder(opt_folder_path)
@@ -848,27 +932,71 @@ def phonopy_born_submit(
     os.makedirs(born_folder_path, exist_ok=True)
 
     # copy the unit-cell inputs across
-    for name in ("POSCAR", "POTCAR", "KPOINTS", "INCAR"):
+    for name in ("POSCAR", "POTCAR", "INCAR"):
         shutil.copy(phon_folder_path / name, born_folder_path / name)
 
-    # switch the INCAR to a static DFPT dielectric + Born-charge calculation.
-    # LEPSILON needs LREAL=.FALSE.; IBRION=-1/NSW=0 keep it a single static step.
+    # KPOINTS is the exception: the phonopy folder's mesh was divided down by the
+    # supercell multipliers for the (much larger) displaced supercells, but this
+    # run is on the unit cell, so that mesh would under-sample it badly - and the
+    # dielectric tensor / Born charges are sensitive to k-sampling. Take the
+    # converged unit-cell mesh straight from the optimisation instead, falling
+    # back to the phonopy folder's only when there is no optimisation to inherit.
+    opt_kpoints = Path(opt_folder_path) / "KPOINTS"
+    src_kpoints = opt_kpoints if opt_kpoints.exists() else phon_folder_path / "KPOINTS"
+    shutil.copy(src_kpoints, born_folder_path / "KPOINTS")
+
+    # warn (but carry on - the user asked for this run) when the bands say the
+    # quantities this computes do not exist
+    gap = vp.get_band_gap_from_dir(opt_folder_path)
+    if gap is not None and gap[0] <= METALLIC_GAP:
+        print(
+            f"*** WARNING: the optimisation has no band gap ({gap[0]:.3f} eV). "
+            "The dielectric tensor and Born charges are not defined for a metal, "
+            "so this run will not give a usable BORN file. ***"
+        )
+
+    # switch the INCAR to a static dielectric + Born-charge calculation, by the
+    # chosen method. Both need LREAL=.FALSE.; IBRION=-1/NSW=0 keep it a single
+    # static step. The method not chosen is forced off - VASP refuses both at once.
+    chosen, other = (
+        ("LEPSILON", "LCALCEPS")
+        if method == "lepsilon"
+        else ("LCALCEPS", "LEPSILON")
+    )
     born_incar_path = Path(born_folder_path / "INCAR")
     vp.incar_change(
         born_incar_path,
-        ["LEPSILON", "IBRION", "NSW", "LREAL"],
-        [".TRUE.", -1, 0, ".FALSE."],
+        [chosen, other, "IBRION", "NSW", "LREAL"],
+        [".TRUE.", ".FALSE.", -1, 0, ".FALSE."],
     )
 
-    # size cores/nodes from the unit cell (no-op unless auto mode), reset NCORE
+    # size cores/nodes from the unit cell (no-op unless auto mode)
     resources = hpc.resolve_resources_for_poscar(
         resources, born_folder_path / "POSCAR"
     )
-    vp.incar_change(
-        born_incar_path,
-        ["NCORE", "NPAR"],
-        [hpc.compute_ncore(resources.cores, resources.nodes), None],
-    )
+
+    # strip NCORE *and* NPAR, unlike every other run here. VASP's linear-response
+    # routines change the k-point set part-way through, which it only permits when
+    # NPAR equals the number of nodes - otherwise it aborts with "I REFUSE TO
+    # CONTINUE WITH THIS SICK JOB". NCORE is not a way out: VASP converts it to
+    # NPAR = (total ranks) / NCORE internally, so setting it trips the same check.
+    # With neither tag VASP defaults to NPAR = number of ranks, which is accepted;
+    # the band-level parallelism this gives up costs little on a unit cell.
+    vp.incar_change(born_incar_path, ["NCORE", "NPAR"], [None, None])
+
+    # incar_change only *replaces* tags, so the settings above land only if the
+    # phonon INCAR template already carries them (the shipped templates carry both
+    # LEPSILON and LCALCEPS, as .FALSE.). A user-edited template that dropped the
+    # chosen one would otherwise run an ordinary static calculation and yield a
+    # BORN file with no Born charges in it - so refuse rather than submit a
+    # silently wrong run.
+    if vp.parse_incar(born_incar_path).get(chosen) != ".TRUE.":
+        print(
+            f"ERROR: could not set {chosen} = .TRUE. in {born_incar_path}. Add a "
+            f"{chosen} line to the phonon INCAR template and try again - without "
+            "it VASP computes no dielectric tensor or Born charges."
+        )
+        return
 
     # copy the single-run driver and submit
     python_template_path = Path(python_template_dir / "run_phon_born.py")
@@ -885,17 +1013,22 @@ def phonopy_born_submit(
     with open(sub_job_path, "w") as jobscript:
         jobscript.write(script_contents)
 
-    print(f"Submitting DFPT dielectric/Born-charge calculation in {born_folder_path}.")
+    method_name = "DFPT" if method == "lepsilon" else "finite-field (PEAD)"
+    print(
+        f"Submitting {method_name} dielectric/Born-charge calculation "
+        f"({chosen} = .TRUE.) in {born_folder_path}."
+    )
     _submit_or_dry(sub_job_path, dry_run)
 
 
 def phonopy_born_generate(opt_folder_path):
-    """Generate the BORN file from a completed DFPT calculation.
+    """Generate the BORN file from a completed dielectric/Born-charge calculation.
 
     Runs ``phonopy-vasp-born`` on born_calc/vasprun.xml (with --pa=auto to match
     the primitive cell used for the displacements) and writes the result to a
     BORN file in the phonopy folder, where phonopy-load picks it up for the
-    non-analytical term correction. Returns the BORN path, or None on failure.
+    non-analytical term correction. Works for either method the run was set up
+    with (LEPSILON or LCALCEPS). Returns the BORN path, or None on failure.
     """
     phon_folder_path = _phon_folder(opt_folder_path)
     born_folder_path = Path(phon_folder_path / "born_calc")
@@ -903,15 +1036,15 @@ def phonopy_born_generate(opt_folder_path):
     vasprun_path = Path(born_folder_path / "vasprun.xml")
     if not vasprun_path.exists():
         print(
-            f"ERROR: {vasprun_path} not found. "
-            "Run the DFPT dielectric/Born-charge calculation first (option 7)."
+            f"ERROR: {vasprun_path} not found. Run the dielectric/Born-charge "
+            "calculation first (BORN menu, option 2)."
         )
         return None
 
-    # confirm the DFPT run actually finished before trusting its output
+    # confirm the run actually finished before trusting its output
     if vp.check_complete(born_folder_path / "OUTCAR") == -1:
         print(
-            "ERROR: the DFPT calculation in "
+            "ERROR: the dielectric/Born-charge calculation in "
             f"{born_folder_path} did not complete cleanly; not generating BORN."
         )
         return None
@@ -947,6 +1080,77 @@ def phonopy_born_generate(opt_folder_path):
         "LO-TO splitting in the band/DOS steps."
     )
     return born_path
+
+
+def phonopy_pop_frequency(opt_folder_path):
+    """Compute the effective polar optical phonon (POP) frequency.
+
+    Writes the Gamma-point modes (with eigenvectors) to mesh.yaml, then averages
+    their frequencies weighted by how strongly each mode couples to the electric
+    field - once with AMSET's own weighting and once by IR activity (see
+    :mod:`gogophono.phonopy_calcs.CalcPOP`). The AMSET value is what its
+    ``pop_frequency`` setting expects. Both are written to pop_frequency.yaml in
+    the phonopy folder.
+
+    Needs the Born effective charges, so the DFPT run and the BORN file must be
+    done first. Returns the pop_frequency.yaml path, or None on failure.
+    """
+    phon = _phon_folder(opt_folder_path)
+    if not _require_postprocess_inputs(phon):
+        return None
+
+    born_path = Path(phon / "BORN")
+    if not born_path.exists():
+        print(
+            f"ERROR: BORN not found in {phon}. The POP frequency needs the Born "
+            "effective charges - submit the DFPT calculation and generate the "
+            "BORN file first (BORN menu, options 2 and 3)."
+        )
+        return None
+
+    # a 1x1x1 mesh samples Gamma alone, which is all the POP average uses; a
+    # denser mesh would write every q-point's eigenvectors into mesh.yaml and the
+    # file would be enormous for no benefit
+    if _run_phonopy_load(
+        phon,
+        ["--mesh", "1", "1", "1", "--eigvecs"],
+        "write the Gamma-point modes (mesh.yaml)",
+    ) is None:
+        return None
+
+    mesh_yaml = Path(phon / "mesh.yaml")
+    if not mesh_yaml.exists():
+        print("ERROR: phonopy did not produce mesh.yaml.")
+        return None
+
+    try:
+        results = calc_pop.calculate_pop_frequencies(mesh_yaml, born_path)
+    except ImportError as exc:
+        print(f"ERROR: {exc}")
+        return None
+    if results is None:
+        return None
+
+    def _fmt(value):
+        return "null" if value is None else f"{value:.4f}"
+
+    pop_path = Path(phon / "pop_frequency.yaml")
+    with open(pop_path, "w") as pop_file:
+        pop_file.write(
+            "# Effective polar optical phonon frequency (THz), averaged over the\n"
+            "# Gamma-point modes. 'pop_frequency' uses AMSET's own weighting and is\n"
+            "# the value for AMSET's pop_frequency setting; the IR-weighted\n"
+            "# alternative is given for comparison.\n"
+            f"pop_frequency: {_fmt(results['amset'])}\n"
+            f"pop_frequency_ir_weighted: {_fmt(results['ir'])}\n"
+        )
+
+    print(
+        f"POP frequency (AMSET weighting): {_fmt(results['amset'])} THz\n"
+        f"POP frequency (IR-weighted):     {_fmt(results['ir'])} THz\n"
+        f"Written to {pop_path}."
+    )
+    return pop_path
 
 
 # --- Quasi-harmonic approximation (QHA) ------------------------------------

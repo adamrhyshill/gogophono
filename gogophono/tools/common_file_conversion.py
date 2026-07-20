@@ -9,7 +9,7 @@ from gogophono.tools.file_search import find_files
 
 
 from gogophono.io_menu.file_validation import get_file_path
-from gogophono.io_menu.output import say
+from gogophono.io_menu.output import say, progress
 
 ## script to convert between common filetypes using ASE
 ## intended to copy code into ichor for new options
@@ -362,17 +362,136 @@ def file_write(atom_data, file_format, file_format_str, input_path):
     return out_path
 
 
-def cif_convert(input_path):
+def cif_missing_hydrogens(cif_path):
+    """Return True if the CIF looks like it is missing its hydrogens.
+
+    Heuristic: a structure that contains carbon but no hydrogen at all is
+    almost certainly an organic whose H were never located/refined (very common
+    for X-ray CIFs). This deliberately only flags the clear-cut case; a molecule
+    missing only *some* of its H is not detectable from composition alone.
+    Returns False for anything that cannot be parsed.
+    """
+    try:
+        s = Structure.from_file(cif_path)
+    except (ValueError, OSError):
+        return False
+    symbols = {sp.symbol for sp in s.composition.elements}
+    return "C" in symbols and "H" not in symbols
+
+
+def warn_missing_hydrogens(cif_path):
+    """Print a clear warning that ``cif_path`` appears to be missing hydrogens."""
+    print(f"\nWARNING: {cif_path} contains carbon but no hydrogen atoms.")
+    print("This CIF is very likely missing its hydrogens. Converting it as-is")
+    print("produces a POSCAR with incomplete chemistry, so any forces and phonon")
+    print("frequencies derived from it will be physically wrong.\n")
+
+
+def add_hydrogens_to_cif(cif_path, out_path=None):
+    """Add missing hydrogens to a CIF with Open Babel, writing a new CIF.
+
+    The original file is never modified; the hydrogenated structure is written to
+    ``out_path`` (default ``<stem>_H.cif`` next to the input). Returns the path to
+    the new CIF, or "" if hydrogens could not be added (Open Babel unavailable, or
+    a read/perception failure).
+
+    NOTE: Open Babel infers H positions by filling atomic valences from the bonds
+    it perceives. For molecular crystals this is reliable for molecules lying
+    wholly inside the unit cell, but it can misplace or miss H on molecules that
+    straddle a cell boundary. Always inspect the result before using it.
+    """
+    try:
+        from openbabel import pybel
+    except ImportError:
+        print(
+            "Cannot add hydrogens: Open Babel is not installed.\n"
+            "Install it with `pip install openbabel-wheel` (or `conda install -c "
+            "conda-forge openbabel`) and try again."
+        )
+        return ""
+
+    cif_path = Path(cif_path)
+    if out_path is None:
+        out_path = cif_path.with_name(cif_path.stem + "_H.cif")
+
+    try:
+        mol = next(pybel.readfile("cif", str(cif_path)))
+    except (StopIteration, OSError):
+        print(f"Could not read {cif_path} with Open Babel; skipping.")
+        return ""
+
+    mol.OBMol.AddHydrogens()
+    mol.write("cif", str(out_path), overwrite=True)
+    say(f"Hydrogens added: {out_path}")
+    return out_path
+
+
+def _confirm(prompt):
+    """Minimal y/n prompt (kept local to avoid importing the menu layer)."""
+    while True:
+        response = input(prompt).strip().lower()
+        if response == "y":
+            return True
+        if response == "n":
+            return False
+        print("Invalid input. Please enter 'y' or 'n'.")
+
+
+def cif_convert(input_path, interactive=False):
     say("Creating POSCAR from CIF with pymatgen")
+    input_path = Path(input_path)
+    # flag CIFs that look like they are missing hydrogens; in interactive mode
+    # offer to add them programmatically and convert the fixed CIF instead.
+    if cif_missing_hydrogens(input_path):
+        warn_missing_hydrogens(input_path)
+        if interactive and _confirm("Add hydrogens programmatically now? (y/n): "):
+            fixed = add_hydrogens_to_cif(input_path)
+            if fixed:
+                input_path = Path(fixed)
     try:
         s = Structure.from_file(input_path)
     except ValueError:
         print(f"Error with CIF file {input_path}")
         print("Skipping file")
         return ""
-    out_path = Path(input_path).with_name("POSCAR")
+    out_path = input_path.with_name("POSCAR")
     s.to(fmt="poscar", filename=out_path)
     return out_path
+
+
+def tidy_cifs(root_dir):
+    """Add missing hydrogens to every CIF found under ``root_dir`` (recursive).
+
+    Scans for CIFs, and for each one that looks H-deficient (see
+    :func:`cif_missing_hydrogens`) writes a hydrogenated ``<stem>_H.cif`` beside
+    it via :func:`add_hydrogens_to_cif`. Originals are left untouched and CIFs
+    that already have hydrogens (or that were produced by a previous tidy run)
+    are skipped.
+    """
+    file_list = find_files(root_dir, "cif")
+    if not file_list:
+        print("No CIF files found under", root_dir)
+        return
+
+    checked = fixed = failed = 0
+    for cif in progress(file_list):
+        # skip outputs from a previous tidy run so reruns don't stack _H_H...
+        if cif.stem.endswith("_H"):
+            continue
+        checked += 1
+        if not cif_missing_hydrogens(cif):
+            continue
+        say(f"{cif.name}: missing hydrogens - adding")
+        if add_hydrogens_to_cif(cif):
+            fixed += 1
+        else:
+            failed += 1
+
+    print(
+        f"\nTidy complete: {checked} CIFs checked, {fixed} hydrogenated"
+        + (f", {failed} could not be fixed" if failed else "")
+        + "."
+    )
 
 
 def symmetrise_poscar(poscar_path):
@@ -397,7 +516,7 @@ def conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
         file_out = file_write(atom_data, file_out_name, file_ext, input_path)
     # function for pymatgen instead
     else:
-        file_out = cif_convert(input_path)
+        file_out = cif_convert(input_path, interactive=not batch)
     if len(str(file_out)) > 0:
         say("Output file written to ", file_out)
     else:

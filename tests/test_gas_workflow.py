@@ -391,5 +391,94 @@ class CifConvertBatchTests(unittest.TestCase):
         self.assertFalse((self.tmp / "foo" / "foo").exists())
 
 
+class HydrogenTidyTests(unittest.TestCase):
+    """Orchestration tests for the missing-hydrogen warning / tidy features.
+
+    The chemistry engines (pymatgen's Structure, Open Babel) are stubbed out, so
+    these confirm *which files are acted on* and how the counts/flow behave --
+    not the correctness of the added H positions themselves.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_add_hydrogens_returns_empty_without_openbabel(self):
+        # Open Babel is an optional, non-declared dependency: when it is absent
+        # the call must degrade gracefully to "" rather than raising.
+        if "openbabel" in sys.modules:
+            self.skipTest("Open Babel is installed; the fallback path is not exercised")
+        self.assertEqual(
+            common_file_conversion.add_hydrogens_to_cif(self.tmp / "x.cif"), ""
+        )
+
+    def test_tidy_only_fixes_h_deficient_cifs_and_skips_outputs(self):
+        _write(self.tmp / "good.cif")  # has H -> skipped
+        _write(self.tmp / "bad.cif")  # missing H -> fixed
+        _write(self.tmp / "bad_H.cif")  # a previous tidy output -> skipped
+
+        # "bad.cif" looks H-deficient; the already-processed "bad_H.cif" would
+        # too, but must be skipped by the _H guard before detection runs.
+        def fake_missing(path):
+            return Path(path).name in ("bad.cif", "bad_H.cif")
+
+        added = []
+
+        def fake_add(path, out_path=None):
+            added.append(Path(path).name)
+            return Path(path).with_name(Path(path).stem + "_H.cif")
+
+        with mock.patch.object(
+            common_file_conversion, "cif_missing_hydrogens", fake_missing
+        ), mock.patch.object(
+            common_file_conversion, "add_hydrogens_to_cif", fake_add
+        ):
+            common_file_conversion.tidy_cifs(self.tmp)
+
+        self.assertEqual(added, ["bad.cif"])
+
+    def test_cif_convert_interactive_uses_hydrogenated_file(self):
+        fixed = self.tmp / "s_H.cif"
+
+        captured = {}
+
+        def fake_structure_from_file(path):
+            captured["converted"] = Path(path)
+            return mock.MagicMock()
+
+        with mock.patch.object(
+            common_file_conversion, "cif_missing_hydrogens", lambda p: True
+        ), mock.patch.object(
+            common_file_conversion, "_confirm", lambda prompt: True
+        ), mock.patch.object(
+            common_file_conversion, "add_hydrogens_to_cif", lambda p: fixed
+        ), mock.patch.object(
+            common_file_conversion.Structure, "from_file", fake_structure_from_file
+        ):
+            common_file_conversion.cif_convert(self.tmp / "s.cif", interactive=True)
+
+        # the fixed CIF, not the original, is what gets converted
+        self.assertEqual(captured["converted"], fixed)
+
+    def test_cif_convert_batch_does_not_add_hydrogens(self):
+        # non-interactive (batch) runs must warn but never prompt/modify.
+        called = {"added": False}
+
+        def fake_add(path, out_path=None):
+            called["added"] = True
+            return path
+
+        with mock.patch.object(
+            common_file_conversion, "cif_missing_hydrogens", lambda p: True
+        ), mock.patch.object(
+            common_file_conversion, "add_hydrogens_to_cif", fake_add
+        ), mock.patch.object(
+            common_file_conversion.Structure, "from_file", lambda p: mock.MagicMock()
+        ):
+            common_file_conversion.cif_convert(self.tmp / "s.cif", interactive=False)
+
+        self.assertFalse(called["added"])
+
+
 if __name__ == "__main__":
     unittest.main()
