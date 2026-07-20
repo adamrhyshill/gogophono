@@ -669,6 +669,48 @@ def _hydrogenate_crystal(cif_path, pybel):
     return structure, added
 
 
+def _write_symmetrised_cif(structure, out_path, original_cif, symprec=0.05):
+    """Write ``structure`` to ``out_path`` as a CIF symmetrised to its space group.
+
+    The Open Babel reassembly produces a P1 cell; this recovers the crystal
+    symmetry and writes the reduced (asymmetric-unit + symmetry-ops) CIF, which
+    should reproduce the input's space group because the heavy-atom framework is
+    unchanged and the added H are symmetric to within ``symprec``. The detected
+    space group is reported and a mismatch against the input's is flagged. Falls
+    back to a plain P1 CIF if symmetry analysis fails.
+    """
+    from pymatgen.io.cif import CifWriter
+    from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+
+    name = Path(out_path).name
+    try:
+        original = Structure.from_file(str(original_cif))
+        orig_sg = SpacegroupAnalyzer(
+            original, symprec=symprec
+        ).get_space_group_symbol()
+    except Exception:
+        orig_sg = None
+
+    try:
+        new_sg = SpacegroupAnalyzer(
+            structure, symprec=symprec
+        ).get_space_group_symbol()
+        CifWriter(structure, symprec=symprec).write_file(str(out_path))
+    except Exception as exc:
+        print(f"{name}: could not symmetrise ({exc}); writing P1 instead.")
+        structure.to(filename=str(out_path), fmt="cif")
+        return
+
+    if orig_sg and new_sg != orig_sg:
+        print(
+            f"{name}: symmetrised to {new_sg}, but the input was {orig_sg}. The "
+            "added hydrogens may have slightly broken the symmetry -- inspect the "
+            "result (a larger tolerance may recover the original space group)."
+        )
+    else:
+        say(f"{name}: symmetrised to space group {new_sg}")
+
+
 def add_hydrogens_to_cif(cif_path, out_path=None):
     """Add missing hydrogens to a molecular-crystal CIF, writing a new CIF.
 
@@ -678,8 +720,9 @@ def add_hydrogens_to_cif(cif_path, out_path=None):
     (it perceives bonds across the whole cell, so neighbouring molecules satisfy
     each atom's valence and nothing is added), so chmpy extracts the whole
     molecules, Open Babel fills their valences in isolation (catching partial
-    deficiency such as a few deleted O-H as well as wholly absent H), and the
-    crystal is reassembled with the original lattice.
+    deficiency such as a few deleted O-H as well as wholly absent H), the crystal
+    is reassembled with the original lattice, and the P1 reassembly is symmetrised
+    back to the input's space group.
 
     The original file is never modified; when hydrogens are added the result is
     written to ``out_path`` (default ``<stem>_H.cif`` beside the input). Returns
@@ -723,7 +766,8 @@ def add_hydrogens_to_cif(cif_path, out_path=None):
     if not result:
         return ""
     structure, added = result
-    structure.to(filename=str(out_path), fmt="cif")
+    # reassembly gives a P1 cell; symmetrise back to the input's space group.
+    _write_symmetrised_cif(structure, out_path, cif_path)
     say(f"{cif_path.name}: added {added} hydrogens -> {Path(out_path).name}")
     return out_path
 

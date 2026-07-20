@@ -71,8 +71,10 @@ VALENCE = {5: 3, 6: 4, 7: 3, 8: 2, 9: 1, 14: 4, 15: 3, 16: 2, 17: 1, 35: 1, 53: 
 mols, src = ((list(crystal.unit_cell_molecules()), "unit_cell_molecules")
              if callable(getattr(crystal, "unit_cell_molecules", None))
              else ([m for g in md().values() for m in g], "molecule_dict"))
+SYMBOL = {5: "B", 6: "C", 7: "N", 8: "O", 9: "F", 14: "Si", 15: "P", 16: "S",
+          17: "Cl", 35: "Br", 53: "I", 1: "H"}
 total_added = 0
-per_mol = []
+counts_by_formula = {}  # heavy-formula -> set of H-added counts (mirrors tidy_cifs)
 for i, m in enumerate(mols):
     fd, tmp = tempfile.mkstemp(suffix=".xyz")
     os.close(fd)
@@ -80,6 +82,8 @@ for i, m in enumerate(mols):
     ob = next(pybel.readfile("xyz", tmp))
     os.remove(tmp)
     b = ob.OBMol.NumAtoms()
+    heavy = [SYMBOL.get(a.OBAtom.GetAtomicNum(), "?") for a in ob.atoms
+             if a.OBAtom.GetAtomicNum() != 1]
     for atom in ob.atoms:
         oba = atom.OBAtom
         if oba.GetAtomicNum() == 1:
@@ -90,9 +94,19 @@ for i, m in enumerate(mols):
     ob.OBMol.AddHydrogens()
     a = ob.OBMol.NumAtoms()
     total_added += a - b
-    per_mol.append(a - b)
-    print(f"  molecule {i}: {b} -> {a} atoms (added {a - b})")
+    formula = tuple(sorted(heavy))
+    counts_by_formula.setdefault(formula, set()).add(a - b)
+    # short human-readable formula, e.g. C13N2O2
+    from collections import Counter
+    pretty = "".join(f"{el}{n}" for el, n in sorted(Counter(heavy).items()))
+    print(f"  molecule {i}: {b} -> {a} atoms (added {a - b})  heavy={pretty}")
 print(f"total added across {len(mols)} molecules ({src}): {total_added}")
-if len(set(per_mol)) > 1:
-    print("  !! identical-looking molecules got different H counts -> Open Babel "
-          "bond-order perception is INCONSISTENT here; result is unreliable.")
+# same rule as tidy_cifs: only identical molecules (same heavy formula) that
+# disagree indicate unreliable perception; different molecules may legitimately
+# need different amounts.
+if any(len(counts) > 1 for counts in counts_by_formula.values()):
+    print("  !! identical molecules (same heavy-atom formula) got DIFFERENT H "
+          "counts -> Open Babel bond-order perception is inconsistent; tidy_cifs "
+          "will REFUSE to write this one.")
+else:
+    print("  (per-formula H counts are consistent; tidy_cifs would write the result)")
