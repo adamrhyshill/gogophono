@@ -496,6 +496,53 @@ def _unit_cell_molecules(crystal):
     return [], None
 
 
+def _symmetry_unique_molecules(crystal):
+    """Return (molecules, source_name) for the asymmetric-unit molecules, or
+    (None, None) if chmpy can't provide them.
+
+    Hydrogenating just these and regenerating the rest by symmetry keeps the
+    space group exact -- crucial for rotatable H (hydroxyls, methyls) whose
+    torsion Open Babel would otherwise pick inconsistently on each symmetry copy.
+    """
+    for name in ("symmetry_unique_molecules", "asymmetric_unit_molecules"):
+        fn = getattr(crystal, name, None)
+        if callable(fn):
+            try:
+                mols = list(fn())
+            except Exception:
+                continue
+            if mols:
+                return mols, name
+    return None, None
+
+
+def _symmetry_expand(species, frac, ops, lattice):
+    """Rebuild the full cell by applying fractional symmetry ops to the
+    asymmetric unit, de-duplicating coincident images (special positions).
+    """
+    import numpy as np
+    from pymatgen.core import Structure
+
+    matrix = lattice.matrix
+    all_species, all_frac = [], []
+    for op in ops:
+        for sp, fc in zip(species, frac):
+            nf = np.mod(op.operate(fc), 1.0)
+            # drop a symmetry image that lands on an already-placed atom (an atom
+            # on a special position maps onto itself under some operations).
+            duplicate = False
+            for existing in all_frac:
+                delta = nf - existing
+                delta -= np.round(delta)  # nearest periodic image
+                if np.linalg.norm(delta @ matrix) < 0.5:  # < 0.5 Angstrom
+                    duplicate = True
+                    break
+            if not duplicate:
+                all_species.append(sp)
+                all_frac.append(nf)
+    return Structure(lattice, all_species, all_frac, coords_are_cartesian=False)
+
+
 # Neutral valences used to work out how many H each heavy atom is missing.
 _STANDARD_VALENCE = {
     5: 3,  # B
@@ -588,36 +635,51 @@ def _h_positions_ok(structure):
 def _hydrogenate_crystal(cif_path, pybel):
     """Build an H-complete pymatgen Structure for a molecular-crystal CIF.
 
+    Hydrogens are added to the asymmetric-unit molecules only, and the full cell
+    is regenerated with the crystal's symmetry operations, so the space group is
+    preserved exactly (independently hydrogenating each symmetry copy would give
+    inconsistent rotatable-H torsions and break the symmetry). If chmpy cannot
+    provide the asymmetric unit, it falls back to hydrogenating every unit-cell
+    molecule and reassembling P1.
+
     Returns ``(structure, n_added)``, or None if hydrogens could not be added
     safely (nothing missing, incomplete reconstruction, or non-physical result).
     """
     import numpy as np
     import chmpy
     from pymatgen.core import Lattice, Structure
+    from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
     reference = Structure.from_file(str(cif_path))
     ref_abc = np.array(reference.lattice.abc)
     ref_heavy = sum(1 for s in reference if s.specie.symbol != "H")
+    ref_h = sum(1 for s in reference if s.specie.symbol == "H")
 
     crystal = chmpy.Crystal.from_cif_file(str(cif_path))
     cell = _chmpy_cell_matrix(crystal, ref_abc)
     if cell is None:
         print(f"{cif_path.name}: could not read a consistent unit cell; skipping.")
         return None
+    lattice = Lattice(cell)
+    inv_cell = np.linalg.inv(cell)
 
-    molecules, source = _unit_cell_molecules(crystal)
+    # Prefer the asymmetric unit + symmetry expansion; fall back to whole cell.
+    molecules, source = _symmetry_unique_molecules(crystal)
+    expand = molecules is not None
+    if not expand:
+        molecules, source = _unit_cell_molecules(crystal)
     if not molecules:
         print(f"{cif_path.name}: chmpy found no molecules; skipping.")
         return None
 
-    species, cart, added = [], [], 0
+    species, frac, unique_added = [], [], 0
     charged = False
     per_molecule = []  # (n_added, heavy-atom formula) for a consistency check
     for molecule in molecules:
         symbols, coords, n, residual = _molecule_add_h(molecule, pybel)
         species += symbols
-        cart += coords
-        added += n
+        frac += list(np.array(coords) @ inv_cell)
+        unique_added += n
         charged = charged or residual != 0
         per_molecule.append((n, tuple(sorted(s for s in symbols if s != "H"))))
 
@@ -645,27 +707,35 @@ def _hydrogenate_crystal(cif_path, pybel):
         )
         return None
 
-    # if we didn't rebuild every heavy atom, chmpy returned only part of the
-    # cell (e.g. symmetry-unique molecules) and writing it would drop atoms.
-    heavy = sum(1 for s in species if s != "H")
-    if heavy != ref_heavy:
-        print(
-            f"{cif_path.name}: reconstructed {heavy} heavy atoms but the CIF has "
-            f"{ref_heavy} (chmpy '{source}' did not return the whole cell); skipping."
-        )
-        return None
-    if added <= 0:
+    if unique_added <= 0:
         say(f"{cif_path.name}: no missing hydrogens")
         return None
 
-    frac = np.array(cart) @ np.linalg.inv(cell)
-    structure = Structure(Lattice(cell), species, frac, coords_are_cartesian=False)
+    if expand:
+        ops = SpacegroupAnalyzer(reference, symprec=0.01).get_symmetry_operations(
+            cartesian=False
+        )
+        structure = _symmetry_expand(species, frac, ops, lattice)
+    else:
+        structure = Structure(lattice, species, frac, coords_are_cartesian=False)
+
+    # the rebuilt cell must have exactly the CIF's heavy atoms; otherwise the
+    # asymmetric unit / symmetry expansion didn't reconstruct the whole cell.
+    heavy = sum(1 for s in structure if s.specie.symbol != "H")
+    if heavy != ref_heavy:
+        print(
+            f"{cif_path.name}: reconstructed {heavy} heavy atoms but the CIF has "
+            f"{ref_heavy} (chmpy '{source}' expansion mismatch); skipping."
+        )
+        return None
     if not _h_positions_ok(structure):
         print(
             f"{cif_path.name}: added hydrogens are not at bonding distances "
             "(likely a coordinate-frame mismatch); not writing. Add H manually."
         )
         return None
+
+    added = sum(1 for s in structure if s.specie.symbol == "H") - ref_h
     return structure, added
 
 
