@@ -410,6 +410,37 @@ def _openbabel_hint():
     )
 
 
+def _csd_available():
+    """True if the CSD Python API (``ccdc``) is importable (licensed install)."""
+    try:
+        import ccdc.io  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def _add_h_with_csd(cif_path, out_path):
+    """Add missing hydrogens with the CSD Python API, writing a new CIF.
+
+    The CSD engine (``ccdc.crystal.Crystal.add_hydrogens``) works on the crystal
+    directly and handles charged, aromatic and delocalised groups far more
+    robustly than the Open Babel valence heuristic, so it is preferred when the
+    (licensed) ``ccdc`` package is installed. ``mode="missing"`` keeps existing
+    hydrogens and only fills the gaps. Returns the number of hydrogens added
+    (0 if none were missing).
+    """
+    from ccdc.io import CrystalReader
+
+    crystal = CrystalReader(str(cif_path))[0]
+    before = len(crystal.molecule.atoms)
+    crystal.add_hydrogens(mode="missing", add_sites=True)
+    added = len(crystal.molecule.atoms) - before
+    if added > 0:
+        Path(out_path).write_text(crystal.to_string("cif"))
+    return added
+
+
 def _chmpy_cell_matrix(crystal, ref_abc):
     """Return chmpy's unit-cell matrix (rows = a, b, c in Angstrom) or None.
 
@@ -465,12 +496,39 @@ def _unit_cell_molecules(crystal):
     return [], None
 
 
+# Neutral valences used to work out how many H each heavy atom is missing.
+_STANDARD_VALENCE = {
+    5: 3,  # B
+    6: 4,  # C
+    7: 3,  # N
+    8: 2,  # O
+    9: 1,  # F
+    14: 4,  # Si
+    15: 3,  # P
+    16: 2,  # S
+    17: 1,  # Cl
+    35: 1,  # Br
+    53: 1,  # I
+}
+
+
 def _molecule_add_h(molecule, pybel):
     """Add hydrogens to one isolated chmpy molecule with Open Babel.
 
-    Returns ``(element_symbols, cartesian_coords, n_added)``. Working on the
-    isolated molecule (no crystal packing) is what makes Open Babel's valence
-    filling reliable. Coordinates stay in chmpy's cartesian frame.
+    Returns ``(element_symbols, cartesian_coords, n_added, residual_charge)``.
+    Working on the isolated molecule (no crystal packing) avoids spurious
+    intermolecular bonds, and coordinates stay in chmpy's cartesian frame.
+
+    Open Babel's plain ``AddHydrogens()`` fills each atom's *implicit* H count,
+    but perception of a coordinate-only, H-deficient molecule leaves that count
+    at 0 (it repairs the under-coordination with formal charges instead). So the
+    deficiency is computed here from the perceived bond orders
+    (``standard valence - explicit valence``) and set explicitly before adding H.
+
+    ``residual_charge`` sums the formal charges that adding H will *not* cancel
+    (a charge on a site with no deficiency, e.g. a quaternary ammonium). These
+    are genuine fixed charges rather than deficiency artefacts, so the caller can
+    warn that the neutral-valence model may give the wrong H count.
     """
     import os as _os
     import tempfile
@@ -485,12 +543,28 @@ def _molecule_add_h(molecule, pybel):
         _os.remove(tmp)
 
     before = ob.OBMol.NumAtoms()
+    residual_charge = 0
+    for atom in ob.atoms:
+        oba = atom.OBAtom
+        z = oba.GetAtomicNum()
+        if z == 1:
+            continue
+        deficiency = _STANDARD_VALENCE.get(z, 0) - oba.GetExplicitValence()
+        # a formal charge on a site that will get no H is a genuine fixed charge
+        # (e.g. quaternary N+), not a deficiency artefact that H addition cancels.
+        if oba.GetFormalCharge() != 0 and deficiency <= 0:
+            residual_charge += oba.GetFormalCharge()
+        # set every heavy atom explicitly so already-complete atoms (deficiency
+        # <= 0) don't pick up spurious H from perception-assigned implicit counts.
+        oba.SetFormalCharge(0)
+        oba.SetImplicitHCount(max(int(round(deficiency)), 0))
     ob.OBMol.AddHydrogens()
+
     symbols, coords = [], []
     for atom in ob.atoms:
         symbols.append(Element.from_Z(atom.atomicnum).symbol)
         coords.append(tuple(atom.coords))
-    return symbols, coords, ob.OBMol.NumAtoms() - before
+    return symbols, coords, ob.OBMol.NumAtoms() - before, residual_charge
 
 
 def _h_positions_ok(structure):
@@ -537,11 +611,21 @@ def _hydrogenate_crystal(cif_path, pybel):
         return None
 
     species, cart, added = [], [], 0
+    charged = False
     for molecule in molecules:
-        symbols, coords, n = _molecule_add_h(molecule, pybel)
+        symbols, coords, n, residual = _molecule_add_h(molecule, pybel)
         species += symbols
         cart += coords
         added += n
+        charged = charged or residual != 0
+
+    if charged:
+        print(
+            f"WARNING: {cif_path.name} contains a molecule with a net formal "
+            "charge that adding hydrogens cannot neutralise (e.g. a quaternary or "
+            "ionic centre). The neutral-valence model may give the wrong hydrogen "
+            "count here -- inspect the result, or use the CSD engine if available."
+        )
 
     # if we didn't rebuild every heavy atom, chmpy returned only part of the
     # cell (e.g. symmetry-unique molecules) and writing it would drop atoms.
@@ -570,29 +654,47 @@ def _hydrogenate_crystal(cif_path, pybel):
 def add_hydrogens_to_cif(cif_path, out_path=None):
     """Add missing hydrogens to a molecular-crystal CIF, writing a new CIF.
 
-    Open Babel cannot do this on the packed crystal directly: it perceives bonds
-    from interatomic distances across the whole cell, so neighbouring molecules
-    satisfy each atom's valence and no hydrogens are ever added. Instead, chmpy
-    extracts the whole molecules, Open Babel fills their valences in isolation
-    (catching partial deficiency such as a few deleted O-H as well as wholly
-    absent H), and the crystal is reassembled with the original lattice.
+    Uses the CSD Python API (``ccdc``) when it is installed, since it hydrogenates
+    the crystal directly and handles charged/aromatic groups robustly. Otherwise
+    it falls back to Open Babel: Open Babel cannot hydrogenate the packed crystal
+    (it perceives bonds across the whole cell, so neighbouring molecules satisfy
+    each atom's valence and nothing is added), so chmpy extracts the whole
+    molecules, Open Babel fills their valences in isolation (catching partial
+    deficiency such as a few deleted O-H as well as wholly absent H), and the
+    crystal is reassembled with the original lattice.
 
     The original file is never modified; when hydrogens are added the result is
     written to ``out_path`` (default ``<stem>_H.cif`` beside the input). Returns
-    that path, or "" when nothing was added, Open Babel is unavailable, or the
+    that path, or "" when nothing was added, no engine is available, or the
     reconstruction could not be validated.
 
-    NOTE: reconstructed structures are validated (heavy-atom count and H bond
-    distances), but always inspect the output before using it for production.
+    NOTE: the Open Babel fallback assumes neutral atoms and validated geometry
+    (heavy-atom count and H bond distances), but always inspect the output before
+    using it for production; charged/zwitterionic groups in particular can be
+    mis-protonated (a warning is printed when one is detected).
     """
+    cif_path = Path(cif_path)
+    if out_path is None:
+        out_path = cif_path.with_name(cif_path.stem + "_H.cif")
+
+    # Prefer the CSD engine when it is licensed/installed.
+    if _csd_available():
+        try:
+            added = _add_h_with_csd(cif_path, out_path)
+        except Exception as exc:  # a CSD failure shouldn't abort a batch
+            print(f"CSD hydrogen addition failed for {cif_path.name}: {exc}")
+        else:
+            if added <= 0:
+                say(f"{cif_path.name}: no missing hydrogens")
+                return ""
+            say(f"{cif_path.name}: added {added} hydrogens (CSD) -> {out_path.name}")
+            return out_path
+        # CSD raised -- fall through to the Open Babel path below.
+
     pybel = _openbabel()
     if pybel is None:
         _openbabel_hint()
         return ""
-
-    cif_path = Path(cif_path)
-    if out_path is None:
-        out_path = cif_path.with_name(cif_path.stem + "_H.cif")
 
     try:
         result = _hydrogenate_crystal(cif_path, pybel)
@@ -644,20 +746,21 @@ def cif_convert(input_path, interactive=False):
 def tidy_cifs(root_dir):
     """Add missing hydrogens to every CIF found under ``root_dir`` (recursive).
 
-    Open Babel does the detection here (via valence filling), so *partial*
-    deficiency -- e.g. a few deleted O-H -- is caught too, not just CIFs with no
-    hydrogens at all. For each CIF that gains hydrogens a ``<stem>_H.cif`` is
-    written beside it; originals are left untouched, and CIFs that are already
-    complete (or produced by a previous tidy run) are skipped.
+    The hydrogen engine (CSD if licensed, otherwise Open Babel) does the
+    detection via valence filling, so *partial* deficiency -- e.g. a few deleted
+    O-H -- is caught too, not just CIFs with no hydrogens at all. For each CIF
+    that gains hydrogens a ``<stem>_H.cif`` is written beside it; originals are
+    left untouched, and CIFs that are already complete (or produced by a previous
+    tidy run) are skipped.
     """
     file_list = find_files(root_dir, "cif")
     if not file_list:
         print("No CIF files found under", root_dir)
         return
 
-    # detecting missing hydrogens (partial or total) needs Open Babel, so check
-    # once up front rather than printing the hint for every single file.
-    if _openbabel() is None:
+    # adding hydrogens needs an engine (CSD or Open Babel), so check once up
+    # front rather than printing the hint for every single file.
+    if not _csd_available() and _openbabel() is None:
         _openbabel_hint()
         return
 

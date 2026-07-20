@@ -65,7 +65,8 @@ if callable(md):
     flat = [m for g in md().values() for m in g]
     print(f"molecule_dict flattened: {len(flat)} molecules")
 
-print("\n=== 5. Open Babel on the FIRST isolated molecule (the fix) ===")
+print("\n=== 5. Deficiency-based H addition on the FIRST isolated molecule (the fix) ===")
+VALENCE = {5: 3, 6: 4, 7: 3, 8: 2, 9: 1, 14: 4, 15: 3, 16: 2, 17: 1, 35: 1, 53: 1}
 mols, _ = ((list(crystal.unit_cell_molecules()), "unit_cell_molecules")
            if callable(getattr(crystal, "unit_cell_molecules", None))
            else ([m for g in md().values() for m in g], "molecule_dict"))
@@ -76,6 +77,13 @@ m0.to_xyz_file(tmp)
 ob = next(pybel.readfile("xyz", tmp))
 os.remove(tmp)
 b = ob.OBMol.NumAtoms()
+for atom in ob.atoms:
+    oba = atom.OBAtom
+    if oba.GetAtomicNum() == 1:
+        continue
+    deficiency = VALENCE.get(oba.GetAtomicNum(), 0) - oba.GetExplicitValence()
+    oba.SetFormalCharge(0)
+    oba.SetImplicitHCount(max(int(round(deficiency)), 0))
 ob.OBMol.AddHydrogens()
 print(f"isolated molecule atoms before={b}, after={ob.OBMol.NumAtoms()} "
-      f"(added {ob.OBMol.NumAtoms() - b})  <- expect > 0")
+      f"(added {ob.OBMol.NumAtoms() - b})  <- expect > 0 for the broken CIF")
