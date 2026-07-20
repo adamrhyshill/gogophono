@@ -516,31 +516,27 @@ def _symmetry_unique_molecules(crystal):
     return None, None
 
 
-def _symmetry_expand(species, frac, ops, lattice):
-    """Rebuild the full cell by applying fractional symmetry ops to the
-    asymmetric unit, de-duplicating coincident images (special positions).
+def _expand_positions(frac, ops, lattice):
+    """Apply fractional symmetry ops to ``frac`` positions, returning the full
+    orbit with coincident images (special positions) de-duplicated.
     """
     import numpy as np
-    from pymatgen.core import Structure
 
     matrix = lattice.matrix
-    all_species, all_frac = [], []
+    out = []
     for op in ops:
-        for sp, fc in zip(species, frac):
+        for fc in frac:
             nf = np.mod(op.operate(fc), 1.0)
-            # drop a symmetry image that lands on an already-placed atom (an atom
-            # on a special position maps onto itself under some operations).
             duplicate = False
-            for existing in all_frac:
+            for existing in out:
                 delta = nf - existing
                 delta -= np.round(delta)  # nearest periodic image
                 if np.linalg.norm(delta @ matrix) < 0.5:  # < 0.5 Angstrom
                     duplicate = True
                     break
             if not duplicate:
-                all_species.append(sp)
-                all_frac.append(nf)
-    return Structure(lattice, all_species, all_frac, coords_are_cartesian=False)
+                out.append(nf)
+    return out
 
 
 # Neutral valences used to work out how many H each heavy atom is missing.
@@ -635,53 +631,52 @@ def _h_positions_ok(structure):
 def _hydrogenate_crystal(cif_path, pybel):
     """Build an H-complete pymatgen Structure for a molecular-crystal CIF.
 
-    Hydrogens are added to the asymmetric-unit molecules only, and the full cell
-    is regenerated with the crystal's symmetry operations, so the space group is
-    preserved exactly (independently hydrogenating each symmetry copy would give
-    inconsistent rotatable-H torsions and break the symmetry). If chmpy cannot
-    provide the asymmetric unit, it falls back to hydrogenating every unit-cell
-    molecule and reassembling P1.
+    Every original atom is kept exactly where the CIF has it, and only the new
+    hydrogens are appended, so the result overlays the input. The H are found by
+    hydrogenating the asymmetric-unit molecules and expanding them with the
+    crystal's symmetry operations (so rotatable-H torsions stay symmetric across
+    copies), then each new H is attached next to its nearest original heavy atom.
+    Falls back to hydrogenating every unit-cell molecule if chmpy cannot provide
+    the asymmetric unit.
 
     Returns ``(structure, n_added)``, or None if hydrogens could not be added
-    safely (nothing missing, incomplete reconstruction, or non-physical result).
+    safely (nothing missing or a non-physical result).
     """
     import numpy as np
     import chmpy
-    from pymatgen.core import Lattice, Structure
+    from pymatgen.core import Structure
     from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
     reference = Structure.from_file(str(cif_path))
     ref_abc = np.array(reference.lattice.abc)
-    ref_heavy = sum(1 for s in reference if s.specie.symbol != "H")
-    ref_h = sum(1 for s in reference if s.specie.symbol == "H")
 
     crystal = chmpy.Crystal.from_cif_file(str(cif_path))
     cell = _chmpy_cell_matrix(crystal, ref_abc)
     if cell is None:
         print(f"{cif_path.name}: could not read a consistent unit cell; skipping.")
         return None
-    lattice = Lattice(cell)
     inv_cell = np.linalg.inv(cell)
 
-    # Prefer the asymmetric unit + symmetry expansion; fall back to whole cell.
-    molecules, source = _symmetry_unique_molecules(crystal)
+    # Prefer the asymmetric unit (+ symmetry expansion); fall back to whole cell.
+    molecules, _ = _symmetry_unique_molecules(crystal)
     expand = molecules is not None
     if not expand:
-        molecules, source = _unit_cell_molecules(crystal)
+        molecules, _ = _unit_cell_molecules(crystal)
     if not molecules:
         print(f"{cif_path.name}: chmpy found no molecules; skipping.")
         return None
 
-    species, frac, unique_added = [], [], 0
+    # collect only the NEWLY added H (Open Babel appends them after the original
+    # atoms, so they are the last ``n`` of each molecule), in fractional coords.
+    new_h_frac = []
     charged = False
     per_molecule = []  # (n_added, heavy-atom formula) for a consistency check
     for molecule in molecules:
         symbols, coords, n, residual = _molecule_add_h(molecule, pybel)
-        species += symbols
-        frac += list(np.array(coords) @ inv_cell)
-        unique_added += n
         charged = charged or residual != 0
         per_molecule.append((n, tuple(sorted(s for s in symbols if s != "H"))))
+        if n > 0:
+            new_h_frac.extend(list(np.array(coords[-n:]) @ inv_cell))
 
     if charged:
         print(
@@ -707,27 +702,32 @@ def _hydrogenate_crystal(cif_path, pybel):
         )
         return None
 
-    if unique_added <= 0:
+    if not new_h_frac:
         say(f"{cif_path.name}: no missing hydrogens")
         return None
 
+    # spread the asymmetric-unit H over the whole cell by symmetry so every copy
+    # gets identical (symmetry-consistent) hydrogen positions.
     if expand:
         ops = SpacegroupAnalyzer(reference, symprec=0.01).get_symmetry_operations(
             cartesian=False
         )
-        structure = _symmetry_expand(species, frac, ops, lattice)
-    else:
-        structure = Structure(lattice, species, frac, coords_are_cartesian=False)
+        new_h_frac = _expand_positions(new_h_frac, ops, reference.lattice)
 
-    # the rebuilt cell must have exactly the CIF's heavy atoms; otherwise the
-    # asymmetric unit / symmetry expansion didn't reconstruct the whole cell.
-    heavy = sum(1 for s in structure if s.specie.symbol != "H")
-    if heavy != ref_heavy:
-        print(
-            f"{cif_path.name}: reconstructed {heavy} heavy atoms but the CIF has "
-            f"{ref_heavy} (chmpy '{source}' expansion mismatch); skipping."
-        )
-        return None
+    # keep every original atom untouched; attach each H next to its nearest
+    # original heavy atom (wrapping by whole lattice vectors only, which preserves
+    # both the coordinates and the space group) so the output overlays the input.
+    structure = reference.copy()
+    heavy_idx = [i for i, s in enumerate(reference) if s.specie.symbol != "H"]
+    heavy_frac = reference.frac_coords[heavy_idx]
+    matrix = reference.lattice.matrix
+    for hf in new_h_frac:
+        delta = heavy_frac - hf
+        delta -= np.round(delta)  # nearest periodic image of each heavy atom
+        nearest = int(np.argmin(np.linalg.norm(delta @ matrix, axis=1)))
+        hf_adj = hf - np.round(hf - heavy_frac[nearest])
+        structure.append("H", hf_adj, coords_are_cartesian=False)
+
     if not _h_positions_ok(structure):
         print(
             f"{cif_path.name}: added hydrogens are not at bonding distances "
@@ -735,7 +735,7 @@ def _hydrogenate_crystal(cif_path, pybel):
         )
         return None
 
-    added = sum(1 for s in structure if s.specie.symbol == "H") - ref_h
+    added = len(structure) - len(reference)
     return structure, added
 
 
