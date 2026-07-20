@@ -412,30 +412,41 @@ class HydrogenTidyTests(unittest.TestCase):
             common_file_conversion.add_hydrogens_to_cif(self.tmp / "x.cif"), ""
         )
 
-    def test_tidy_only_fixes_h_deficient_cifs_and_skips_outputs(self):
-        _write(self.tmp / "good.cif")  # has H -> skipped
-        _write(self.tmp / "bad.cif")  # missing H -> fixed
+    def test_tidy_processes_every_cif_but_skips_previous_outputs(self):
+        _write(self.tmp / "good.cif")  # already complete
+        _write(self.tmp / "bad.cif")  # missing H
         _write(self.tmp / "bad_H.cif")  # a previous tidy output -> skipped
 
-        # "bad.cif" looks H-deficient; the already-processed "bad_H.cif" would
-        # too, but must be skipped by the _H guard before detection runs.
-        def fake_missing(path):
-            return Path(path).name in ("bad.cif", "bad_H.cif")
-
-        added = []
-
+        # Open Babel decides deficiency, so tidy hands every non-_H cif to
+        # add_hydrogens_to_cif; the _H guard must skip the prior output.
         def fake_add(path, out_path=None):
-            added.append(Path(path).name)
-            return Path(path).with_name(Path(path).stem + "_H.cif")
+            attempted.append(Path(path).name)
+            # only "bad.cif" gains hydrogens
+            return Path(path).with_name(Path(path).stem + "_H.cif") if Path(
+                path
+            ).name == "bad.cif" else ""
 
+        attempted = []
         with mock.patch.object(
-            common_file_conversion, "cif_missing_hydrogens", fake_missing
+            common_file_conversion, "_openbabel", lambda: object()
         ), mock.patch.object(
             common_file_conversion, "add_hydrogens_to_cif", fake_add
         ):
             common_file_conversion.tidy_cifs(self.tmp)
 
-        self.assertEqual(added, ["bad.cif"])
+        self.assertEqual(sorted(attempted), ["bad.cif", "good.cif"])
+
+    def test_tidy_reports_missing_openbabel_and_skips_all(self):
+        # with no Open Babel, tidy must warn and not touch any file.
+        if "openbabel" in sys.modules:
+            self.skipTest("Open Babel is installed; the fallback path is not exercised")
+        _write(self.tmp / "bad.cif")
+
+        add = mock.MagicMock()
+        with mock.patch.object(common_file_conversion, "add_hydrogens_to_cif", add):
+            common_file_conversion.tidy_cifs(self.tmp)
+
+        add.assert_not_called()
 
     def test_cif_convert_interactive_uses_hydrogenated_file(self):
         fixed = self.tmp / "s_H.cif"

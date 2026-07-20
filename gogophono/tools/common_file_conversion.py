@@ -387,27 +387,48 @@ def warn_missing_hydrogens(cif_path):
     print("frequencies derived from it will be physically wrong.\n")
 
 
+def _openbabel():
+    """Return the ``pybel`` module, or ``None`` if Open Babel is not installed.
+
+    Open Babel is an optional dependency (it does the valence-based hydrogen
+    completion). Import it lazily so the rest of the tool works without it.
+    """
+    try:
+        from openbabel import pybel
+
+        return pybel
+    except ImportError:
+        return None
+
+
+def _openbabel_hint():
+    """Tell the user how to install Open Babel (needed to add hydrogens)."""
+    print("Open Babel is not installed, so hydrogens cannot be added.")
+    print(
+        "Install it with `pip install openbabel-wheel` "
+        "(or `conda install -c conda-forge openbabel`) and try again."
+    )
+
+
 def add_hydrogens_to_cif(cif_path, out_path=None):
     """Add missing hydrogens to a CIF with Open Babel, writing a new CIF.
 
-    The original file is never modified; the hydrogenated structure is written to
-    ``out_path`` (default ``<stem>_H.cif`` next to the input). Returns the path to
-    the new CIF, or "" if hydrogens could not be added (Open Babel unavailable, or
-    a read/perception failure).
+    Open Babel fills each atom's valence, so this catches *partial* deficiency
+    (e.g. a couple of deleted O-H) as well as wholly absent hydrogens. The
+    original file is never modified; if any H are added they are written to
+    ``out_path`` (default ``<stem>_H.cif`` next to the input).
+
+    Returns the path to the new CIF when hydrogens were added, or "" when none
+    were needed, when Open Babel is unavailable, or on a read/perception failure.
 
     NOTE: Open Babel infers H positions by filling atomic valences from the bonds
     it perceives. For molecular crystals this is reliable for molecules lying
     wholly inside the unit cell, but it can misplace or miss H on molecules that
     straddle a cell boundary. Always inspect the result before using it.
     """
-    try:
-        from openbabel import pybel
-    except ImportError:
-        print(
-            "Cannot add hydrogens: Open Babel is not installed.\n"
-            "Install it with `pip install openbabel-wheel` (or `conda install -c "
-            "conda-forge openbabel`) and try again."
-        )
+    pybel = _openbabel()
+    if pybel is None:
+        _openbabel_hint()
         return ""
 
     cif_path = Path(cif_path)
@@ -420,9 +441,15 @@ def add_hydrogens_to_cif(cif_path, out_path=None):
         print(f"Could not read {cif_path} with Open Babel; skipping.")
         return ""
 
+    before = mol.OBMol.NumAtoms()
     mol.OBMol.AddHydrogens()
+    added = mol.OBMol.NumAtoms() - before
+    if added == 0:
+        say(f"{cif_path.name}: no missing hydrogens")
+        return ""
+
     mol.write("cif", str(out_path), overwrite=True)
-    say(f"Hydrogens added: {out_path}")
+    say(f"{cif_path.name}: added {added} hydrogens -> {Path(out_path).name}")
     return out_path
 
 
@@ -462,35 +489,37 @@ def cif_convert(input_path, interactive=False):
 def tidy_cifs(root_dir):
     """Add missing hydrogens to every CIF found under ``root_dir`` (recursive).
 
-    Scans for CIFs, and for each one that looks H-deficient (see
-    :func:`cif_missing_hydrogens`) writes a hydrogenated ``<stem>_H.cif`` beside
-    it via :func:`add_hydrogens_to_cif`. Originals are left untouched and CIFs
-    that already have hydrogens (or that were produced by a previous tidy run)
-    are skipped.
+    Open Babel does the detection here (via valence filling), so *partial*
+    deficiency -- e.g. a few deleted O-H -- is caught too, not just CIFs with no
+    hydrogens at all. For each CIF that gains hydrogens a ``<stem>_H.cif`` is
+    written beside it; originals are left untouched, and CIFs that are already
+    complete (or produced by a previous tidy run) are skipped.
     """
     file_list = find_files(root_dir, "cif")
     if not file_list:
         print("No CIF files found under", root_dir)
         return
 
-    checked = fixed = failed = 0
+    # detecting missing hydrogens (partial or total) needs Open Babel, so check
+    # once up front rather than printing the hint for every single file.
+    if _openbabel() is None:
+        _openbabel_hint()
+        return
+
+    checked = fixed = complete = 0
     for cif in progress(file_list):
         # skip outputs from a previous tidy run so reruns don't stack _H_H...
         if cif.stem.endswith("_H"):
             continue
         checked += 1
-        if not cif_missing_hydrogens(cif):
-            continue
-        say(f"{cif.name}: missing hydrogens - adding")
         if add_hydrogens_to_cif(cif):
             fixed += 1
         else:
-            failed += 1
+            complete += 1
 
     print(
-        f"\nTidy complete: {checked} CIFs checked, {fixed} hydrogenated"
-        + (f", {failed} could not be fixed" if failed else "")
-        + "."
+        f"\nTidy complete: {checked} CIFs checked, {fixed} hydrogenated, "
+        f"{complete} already complete or unreadable."
     )
 
 
