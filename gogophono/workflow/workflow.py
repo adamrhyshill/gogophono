@@ -189,6 +189,53 @@ def batch_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resources
     )
 
 
+def batch_gas_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resources):
+    """Batch reoptimise the gas-phase reference conformers with new INCAR tags.
+
+    The gas counterpart of :func:`batch_reopt_calc`. When an energy-critical
+    INCAR tag (e.g. IVDW, or ENCUT) is changed for the crystals, the gas
+    reference molecules must be reoptimised with the same change, otherwise the
+    solid and gas energies are no longer comparable and the lattice energies are
+    wrong. This reoptimises the latest stage of every gas conformer found under
+    ``<parent>/Gas_mols`` (``reopt_setup`` is stem-aware, so each molecule is
+    reoptimised independently and keeps its name).
+    """
+    from gogophono.workflow import status_report as sr
+
+    say("Running batch gas reoptimisation calculation")
+    say("Finding all gas-phase reference optimisations")
+    gas_opts = sr.find_gas_optimisations(parent_dir)
+    if not gas_opts:
+        print(
+            f"No gas-phase optimisations found under {parent_dir} "
+            f"(looked for '{sr.GAS_DIR_NAME}/1_*_optimisation')."
+        )
+        return
+
+    success, failed, skipped = 0, 0, 0
+    for opt_path in progress(gas_opts):
+        say(f"Running path {opt_path}")
+        if not validate_opt_dir(opt_path):
+            skipped += 1
+            print(f"NO OPTIMISATION DATA FOR {opt_path}! SKIPPING")
+            continue
+        try:
+            opt_process.reopt_setup(
+                opt_path,
+                incar_tag_change,
+                incar_value_change,
+                resources,
+            )
+            success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {opt_path}: {exc}")
+    print(
+        f"Gas reoptimisation setup complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+
+
 def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
     say("Running batch gas optimisation calculation")
     gas_file_list = find_files(parent_dir, "gas")

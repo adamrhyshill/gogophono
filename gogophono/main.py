@@ -32,6 +32,7 @@ from gogophono.optimisation.opt_process import (
     reopt_setup,
     check_opt_results,
     relaxation_sanity_check,
+    unsym_force_check,
     restart_optimisation,
     plot_ionic_trajectory,
 )
@@ -314,6 +315,53 @@ def convergence_menu():
                 pause()
 
 
+def optimisation_diagnostics_menu():
+    # folder-based quality checks on a completed optimisation. The optimised
+    # folder is chosen once on entry; every check runs against it.
+    opt_path = get_valid_dir("Optimised calculation folder to diagnose")
+    if opt_path is None:
+        pause()
+        return
+    while True:
+        clear_screen()
+        print("\n--- Optimisation: Diagnostics ---")
+        print("1. Relaxation sanity check")
+        print("2. Unsymmetrised force / drift check (ISYM=0 static)")
+        print("3. Plot ionic convergence trajectory")
+        print("0. Back to optimisation menu")
+        print(f"\nOptimised folder = {opt_path}")
+
+        choice = input("\nChoose a diagnostic: ")
+
+        match choice:
+            case "1":
+                print("Relaxation sanity check:")
+                relaxation_sanity_check(opt_path)
+                pause()
+            case "2":
+                print("Unsymmetrised force / drift check (ISYM=0 static):")
+                # this is a two-step check: submit an ISYM=0 static run, then read
+                # its raw drift once it finishes. Only prompt for job resources on
+                # the submit step - if the run folder already exists we are either
+                # reading results or waiting, and no submission is needed.
+                unsym_outcar = Path(opt_path) / "unsym_check" / "OUTCAR"
+                if unsym_outcar.is_file():
+                    unsym_force_check(opt_path)
+                else:
+                    resources = prompt_job_resources()
+                    unsym_force_check(opt_path, resources)
+                pause()
+            case "3":
+                print("Plot ionic convergence trajectory:")
+                plot_ionic_trajectory(opt_path)
+                pause()
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in diagnostics menu.")
+                pause()
+
+
 ####### optimisation menu function ######
 def optimisation_menu():
     # default path is where program is started for now
@@ -343,9 +391,8 @@ def optimisation_menu():
         print("4. Override k-points choice")
         print("5. Override planewave cutoff")
         print("6. Reoptimise with new parameters")
-        print("7. Relaxation sanity check")
-        print("8. Restart a stalled optimisation (continue from CONTCAR)")
-        print("9. Plot ionic convergence trajectory")
+        print("7. Restart a stalled optimisation (continue from CONTCAR)")
+        print("8. Diagnostics (sanity check / unsymmetrised drift / trajectory)")
         print("0. Return to main menu \n")
 
         if conv_loaded:
@@ -460,14 +507,6 @@ def optimisation_menu():
                     )
                 pause()
             case "7":
-                print("Relaxation sanity check:")
-                opt_path = get_valid_dir("Optimised calculation folder")
-                if opt_path is None:
-                    pause()
-                    continue
-                relaxation_sanity_check(opt_path)
-                pause()
-            case "8":
                 print("Restart a stalled optimisation (continue from CONTCAR):")
                 opt_path = get_valid_dir("Optimisation folder to continue")
                 if opt_path is None:
@@ -476,14 +515,8 @@ def optimisation_menu():
                 resources = prompt_job_resources()
                 restart_optimisation(opt_path, resources)
                 pause()
-            case "9":
-                print("Plot ionic convergence trajectory:")
-                opt_path = get_valid_dir("Optimised calculation folder")
-                if opt_path is None:
-                    pause()
-                    continue
-                plot_ionic_trajectory(opt_path)
-                pause()
+            case "8":
+                optimisation_diagnostics_menu()
             case "0":
                 break
             case _:
@@ -1289,6 +1322,7 @@ def workflow_optimisation_menu():
         print("1. Batch optimisation of converged calcs")
         print("2. Batch reoptimisation of optimised calcs")
         print("3. Batch gas conformer calculation")
+        print("4. Batch reoptimisation of gas conformers")
         print("0. Back to workflow menu")
         choice = input("\nChoose an option: ")
 
@@ -1396,6 +1430,36 @@ def workflow_optimisation_menu():
                         conv_values,
                         resources,
                     )
+                pause()
+            case "4":
+                print("Batch reoptimisation of gas conformers")
+                print(
+                    "Use this to re-run the gas references after changing an "
+                    "energy-critical INCAR tag (e.g. IVDW) on the crystals, so the "
+                    "lattice energies stay consistent."
+                )
+                parent_dir = get_valid_dir(
+                    "Parent dir containing Gas_mols reference optimisations"
+                )
+                if parent_dir is None:
+                    pause()
+                    continue
+                # bail before prompting if there are no gas optimisations to reopt
+                if not status_report.find_gas_optimisations(parent_dir):
+                    print(
+                        "No gas-phase optimisations (Gas_mols/1_*_optimisation) "
+                        f"found under '{parent_dir}'. Nothing to reoptimise."
+                    )
+                    pause()
+                    continue
+                incar_tag_change, incar_value_change = prompt_incar_changes()
+                resources = prompt_job_resources()
+                workflow.batch_gas_reopt_calc(
+                    parent_dir,
+                    incar_tag_change,
+                    incar_value_change,
+                    resources,
+                )
                 pause()
             case "0":
                 break

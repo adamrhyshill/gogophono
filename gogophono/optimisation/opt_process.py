@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 
 from pathlib import Path
@@ -157,28 +158,49 @@ def reopt_setup(
 
     # find parent folder
     parent_folder = Path(opt_folder_path).parent
-    opt_dirs_list = fv.find_opt_dirs(parent_folder)
 
-    say(opt_dirs_list)
+    # Optimisation folders are named "<label>_<stem>_optimisation": the stem is
+    # "structure" for a crystal, but for a gas-phase reference conformer it is the
+    # molecule name (Gas_mols/1_<mol>_optimisation), and several different
+    # molecules share the Gas_mols parent. Preserve this folder's own stem and
+    # only consider same-stem siblings when finding the latest stage, so a gas
+    # reoptimisation reoptimises the right molecule (keeping its name) instead of
+    # mixing molecules together or defaulting to "structure". This is what lets
+    # the gas references track an energy-critical INCAR change (e.g. a swapped
+    # IVDW tag) made to the crystals, keeping the lattice energies consistent.
+    stem_match = re.match(
+        r"^(\d+[A-Za-z]?)_(.+)_optimisation$", Path(opt_folder_path).name
+    )
+    stem = stem_match.group(2) if stem_match else "structure"
+    stem_pattern = re.compile(rf"^(\d+[A-Za-z]?)_{re.escape(stem)}_optimisation$")
 
-    # find labels from folder names
-    labels = [fv.extract_label(opt_dir) for opt_dir in opt_dirs_list]
+    same_stem_dirs = [
+        d for d in fv.find_opt_dirs(parent_folder) if stem_pattern.match(d.name)
+    ]
+    say(same_stem_dirs)
 
+    labels = [
+        fv.extract_label(d) for d in same_stem_dirs if fv.extract_label(d) is not None
+    ]
     say(labels)
-    # parse label to find max one
+    if not labels:
+        print(
+            f"Cannot reoptimise: no '{stem}' optimisation stages found in "
+            f"{parent_folder}."
+        )
+        return
+    # parse label to find the latest existing stage of this structure/molecule
     max_label_folder = fv.max_label(labels)
 
-    # increment label
+    # increment label for the new stage
     new_label = fv.increment_label(max_label_folder)
 
-    # make opt folder
-    opt_folder_path = Path(parent_folder / f"{new_label}_structure_optimisation")
+    # make the new opt folder, keeping the stem
+    opt_folder_path = Path(parent_folder / f"{new_label}_{stem}_optimisation")
     os.makedirs(opt_folder_path, exist_ok=True)
 
-    # prev folder
-    prev_folder_path = Path(
-        parent_folder / f"{max_label_folder}_structure_optimisation"
-    )
+    # previous stage folder (source of INCAR/KPOINTS/POTCAR/POSCAR.Opt)
+    prev_folder_path = Path(parent_folder / f"{max_label_folder}_{stem}_optimisation")
 
     # copy INCAR from previous opt stage
     incar_path = prev_folder_path / "INCAR"
@@ -282,27 +304,50 @@ def relaxation_sanity_check(opt_folder_path):
     else:
         print(f"Completed         : yes ({num_steps} ionic steps, final cycle)")
 
+    # symmetry treatment: VASP symmetrises the forces (and hence the printed
+    # drift) whenever ISYM > 0, which is its default when the tag is absent. In a
+    # high-symmetry cell this averages out FFT-grid noise, so a small drift is
+    # NOT proof of good numerics - the raw drift needs an ISYM=0 run (see
+    # unsym_force_check). Report which regime the values below come from.
+    incar_data = {}
+    incar = opt_folder_path / "INCAR"
+    if incar.is_file():
+        incar_data = vp.parse_incar(incar)
+    isym = incar_data.get("ISYM")
+    try:
+        isym = int(isym)
+    except (TypeError, ValueError):
+        isym = None
+    symmetrised = isym is None or isym > 0  # absent => VASP default (symmetry on)
+
     # residual force and drift at the final ionic step
     max_force, drift = vp.read_outcar_max_force(outcar)
     if max_force is not None:
         print(f"Max residual force: {max_force:.4f} eV/Ang")
     if drift is not None:
-        print(f"Net force drift   : {drift:.4f} eV/Ang")
+        sym_tag = "symmetrised" if symmetrised else "unsymmetrised"
+        print(f"Net force drift   : {drift:.4f} eV/Ang ({sym_tag})")
+
+    isym_str = "unset (VASP default: symmetry ON)" if isym is None else str(isym)
+    print(f"Symmetry (ISYM)   : {isym_str}")
+    if symmetrised:
+        print(
+            "  NOTE: forces/drift above are symmetrised, so the drift may be "
+            "artificially small. For the true (unsymmetrised) drift as a "
+            "numerical-quality check, run the ISYM=0 static check in the "
+            "optimisation Diagnostics submenu."
+        )
 
     # compare against the INCAR force criterion (negative EDIFFG = eV/Ang)
-    incar = opt_folder_path / "INCAR"
-    if incar.is_file():
-        ediffg = vp.parse_incar(incar).get("EDIFFG")
-        try:
-            ediffg = float(ediffg)
-        except (TypeError, ValueError):
-            ediffg = None
-        if ediffg is not None and ediffg < 0 and max_force is not None:
-            tol = abs(ediffg)
-            verdict = "OK" if max_force <= tol else "NOT CONVERGED"
-            print(
-                f"Force criterion   : |EDIFFG| = {tol:.4f} eV/Ang -> {verdict}"
-            )
+    ediffg = incar_data.get("EDIFFG")
+    try:
+        ediffg = float(ediffg)
+    except (TypeError, ValueError):
+        ediffg = None
+    if ediffg is not None and ediffg < 0 and max_force is not None:
+        tol = abs(ediffg)
+        verdict = "OK" if max_force <= tol else "NOT CONVERGED"
+        print(f"Force criterion   : |EDIFFG| = {tol:.4f} eV/Ang -> {verdict}")
 
     # cell change from input POSCAR to relaxed POSCAR.Opt
     poscar_in = opt_folder_path / "POSCAR"
@@ -339,6 +384,113 @@ def relaxation_sanity_check(opt_folder_path):
     print("")
 
 
+def unsym_force_check(opt_folder_path, resources=hpc.JobResources(12, "1-0", 1)):
+    """Run (and later read) an ISYM=0 static point to get the *raw* force drift.
+
+    VASP symmetrises the forces whenever ISYM > 0 (its default), so the drift in
+    :func:`relaxation_sanity_check` is symmetry-constrained and can look
+    artificially small in a high-symmetry cell - hiding FFT-grid / precision
+    noise. There is no unsymmetrised drift in a symmetrised run's output, so this
+    submits one static single point on the relaxed structure with symmetry turned
+    off (ISYM=0, IBRION=-1, NSW=0) in an ``unsym_check`` subfolder.
+
+    Two-step, like the convergence resume: the first call sets up and submits the
+    job; call it again once the job has finished and it reads the raw maximum
+    force and drift from that run's OUTCAR (and shows the symmetrised drift beside
+    it for comparison). A raw drift much larger than the symmetrised one points to
+    numerical noise - raise PREC/ENCUT or set ADDGRID.
+    """
+    opt_folder_path = Path(opt_folder_path)
+    check_dir = opt_folder_path / "unsym_check"
+    check_outcar = check_dir / "OUTCAR"
+
+    # --- completed run present: report the raw (unsymmetrised) values ---
+    if check_outcar.is_file() and vp.check_complete(check_outcar) != -1:
+        max_force, drift = vp.read_outcar_max_force(check_outcar)
+        print("\n--- Unsymmetrised force / drift (ISYM=0 static) ---")
+        print(f"Folder            : {check_dir}")
+        if max_force is not None:
+            print(f"Max force (raw)   : {max_force:.4f} eV/Ang")
+        if drift is not None:
+            print(f"Net drift (raw)   : {drift:.4f} eV/Ang")
+        # symmetrised drift from the optimisation itself, for comparison
+        sym_outcar = _final_cycle_outcar(opt_folder_path)
+        if sym_outcar is None and (opt_folder_path / "OUTCAR").is_file():
+            sym_outcar = opt_folder_path / "OUTCAR"
+        if sym_outcar is not None:
+            _, sym_drift = vp.read_outcar_max_force(sym_outcar)
+            if sym_drift is not None:
+                print(f"Symmetrised drift : {sym_drift:.4f} eV/Ang (optimisation)")
+        print(
+            "A raw drift much larger than the symmetrised one indicates FFT-grid "
+            "/ precision noise - raise PREC/ENCUT or set ADDGRID = .TRUE."
+        )
+        print("")
+        return
+
+    # --- run in progress but not finished: don't resubmit ---
+    if check_outcar.is_file():
+        print(
+            f"An unsymmetrised check is already set up in {check_dir} but has not "
+            "finished. Re-run this option once the job completes to read the raw "
+            "force and drift."
+        )
+        return
+
+    # --- otherwise set up + submit the ISYM=0 static single point ---
+    poscar_opt = opt_folder_path / "POSCAR.Opt"
+    if not (poscar_opt.is_file() and poscar_opt.stat().st_size > 0):
+        print(
+            "Need a completed optimisation (POSCAR.Opt) to run the unsymmetrised "
+            f"check; none found in {opt_folder_path}."
+        )
+        return
+    for name in ("INCAR", "KPOINTS", "POTCAR"):
+        if not (opt_folder_path / name).is_file():
+            print(f"Cannot set up check: {name} missing from {opt_folder_path}.")
+            return
+
+    os.makedirs(check_dir, exist_ok=True)
+    shutil.copy(poscar_opt, check_dir / "POSCAR")
+    shutil.copy(opt_folder_path / "KPOINTS", check_dir / "KPOINTS")
+    shutil.copy(opt_folder_path / "POTCAR", check_dir / "POTCAR")
+
+    # static single point with symmetry OFF. incar_change only replaces existing
+    # tags, and ISYM is usually absent (commented out), so write the INCAR from
+    # the parsed dict to guarantee ISYM=0 is added.
+    resources = hpc.resolve_resources_for_poscar(resources, check_dir / "POSCAR")
+    incar = vp.parse_incar(opt_folder_path / "INCAR")
+    incar["ISYM"] = 0  # no symmetrisation -> raw forces / drift
+    incar["IBRION"] = -1  # static: do not move the ions
+    incar["NSW"] = 0
+    incar["NCORE"] = hpc.compute_ncore(resources.cores, resources.nodes)
+    incar.pop("NPAR", None)  # VASP honours only one of NCORE/NPAR
+    with open(check_dir / "INCAR", "w") as handle:
+        for key, value in incar.items():
+            handle.write(f"{key}={vp.format_incar_value(value)}\n")
+
+    # driver + job script (a single static run in place; leaves OUTCAR here)
+    python_template_dir = files("gogophono") / "templates" / "python_jobs"
+    shutil.copy(python_template_dir / "run_single.py", check_dir)
+    sub_job_path = check_dir / "unsym_check_VASP.sub"
+    script_contents = hpc.write_job_script(
+        "run_single.py",
+        "VASP_unsym",
+        resources.cores,
+        resources.time,
+        resources.nodes,
+    )
+    with open(sub_job_path, "w") as jobscript:
+        jobscript.write(script_contents)
+
+    print(
+        "Set up an ISYM=0 static single point on the relaxed structure. "
+        "Re-run this option after the job finishes to read the raw (unsymmetrised) "
+        "max force and drift."
+    )
+    hpc.submit_job(sub_job_path)
+
+
 def restart_optimisation(opt_folder_path, resources=hpc.JobResources(12, "1-0", 1)):
     """Continue a stalled/killed optimisation from its latest geometry.
 
@@ -347,6 +499,11 @@ def restart_optimisation(opt_folder_path, resources=hpc.JobResources(12, "1-0", 
     stopped without finishing - a walltime or out-of-memory kill. It seeds a new
     optimisation folder (next label, e.g. ``1A_...``) with the most recent
     ``CONTCAR`` as its POSCAR and the same INCAR/KPOINTS/POTCAR, then resubmits.
+
+    Works for both crystal optimisations (``<label>_structure_optimisation``) and
+    gas-phase conformers (``Gas_mols/1_<mol>_optimisation``): the new folder keeps
+    this folder's stem, so a gas restart preserves the molecule name and is
+    labelled independently of the other molecules under ``Gas_mols``.
     """
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
     opt_folder_path = Path(opt_folder_path)
@@ -376,15 +533,26 @@ def restart_optimisation(opt_folder_path, resources=hpc.JobResources(12, "1-0", 
             print(f"Cannot restart: {name} missing from {opt_folder_path}.")
             return
 
-    # build a new, higher-labelled optimisation folder alongside this one
+    # build a new, higher-labelled optimisation folder alongside this one.
+    # Optimisation folders are named "<label>_<stem>_optimisation": the stem is
+    # "structure" for a crystal, but for a gas-phase conformer it is the molecule
+    # name (Gas_mols/1_<mol>_optimisation), and several different molecules share
+    # the Gas_mols parent. Preserve this folder's own stem and only look at
+    # siblings with the SAME stem when picking the next label, so a gas restart
+    # keeps the molecule name and does not collide with other molecules.
     parent_folder = opt_folder_path.parent
+    stem_match = re.match(
+        r"^(\d+[A-Za-z]?)_(.+)_optimisation$", opt_folder_path.name
+    )
+    stem = stem_match.group(2) if stem_match else "structure"
+    stem_pattern = re.compile(rf"^(\d+[A-Za-z]?)_{re.escape(stem)}_optimisation$")
     labels = [
         fv.extract_label(d)
         for d in fv.find_opt_dirs(parent_folder)
-        if fv.extract_label(d) is not None
+        if stem_pattern.match(d.name) and fv.extract_label(d) is not None
     ]
     new_label = fv.increment_label(fv.max_label(labels)) if labels else "1A"
-    new_folder = parent_folder / f"{new_label}_structure_optimisation"
+    new_folder = parent_folder / f"{new_label}_{stem}_optimisation"
     os.makedirs(new_folder, exist_ok=True)
 
     # seed the continuation: latest geometry as POSCAR, same INCAR/KPOINTS/POTCAR
