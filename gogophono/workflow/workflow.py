@@ -10,6 +10,8 @@ from gogophono.io_menu.file_validation import (
     find_opt_final,
 )
 from gogophono.io_menu.output import say, progress
+from gogophono.tools import housekeeping
+import gogophono.tools.vasp_parse as vp
 import csv
 import os
 import shutil
@@ -547,3 +549,246 @@ def batch_force_constants(parent_dir):
         f"Force constants complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+
+
+def batch_born_submit(parent_dir, resources, dry_run=False, method="lepsilon"):
+    """Batch BORN/dielectric submission for every optimised structure.
+
+    Submits the static dielectric/Born-effective-charge calculation (the input
+    the BORN file and POP frequency are built from) for each optimised structure
+    under ``parent_dir`` that has a phonopy folder. Only meaningful for
+    polar/insulating systems; a structure's band gap is reported first so metals
+    are easy to spot and skip afterwards. The BORN file itself is generated, and
+    POP frequencies computed, by the batch analysis stage once these jobs finish.
+    In dry-run mode the inputs are prepared but nothing is submitted.
+    """
+    say("Running batch BORN/dielectric submission")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed, skipped = 0, 0, 0
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        opt_path = find_opt_final(struct_dir)
+        if not validate_opt_dir(opt_path):
+            skipped += 1
+            print(f"NO OPTIMISATION DATA FOR {struct_dir}! SKIPPING")
+            continue
+        if not (struct_dir / PHON_DIR_NAME).is_dir():
+            skipped += 1
+            print(
+                f"NO PHONOPY FOLDER FOR {struct_dir}! Run 'Batch phonopy setup "
+                "+ force calcs' first. SKIPPING"
+            )
+            continue
+        try:
+            # report the gap so metals (no Born charges) are visible in the log
+            phonopy_process.report_band_gap(opt_path)
+            phonopy_process.phonopy_born_submit(opt_path, resources, dry_run, method)
+            success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {exc}")
+    print(
+        f"Batch BORN submission complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+
+
+def batch_qha_setup(parent_dir, strains, relax, resources, dry_run=False):
+    """Batch QHA stage 1: volume-scaled energy calcs for every structure.
+
+    Runs :func:`phonopy_process.phonopy_qha_setup` for each optimised structure
+    under ``parent_dir`` with the shared strain grid and relax/static choice.
+    """
+    say("Running batch QHA setup (volume energy calcs)")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed, skipped = 0, 0, 0
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        opt_path = find_opt_final(struct_dir)
+        if not validate_opt_dir(opt_path):
+            skipped += 1
+            print(f"NO OPTIMISATION DATA FOR {struct_dir}! SKIPPING")
+            continue
+        try:
+            phonopy_process.phonopy_qha_setup(
+                opt_path, strains, relax, resources, dry_run
+            )
+            success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {exc}")
+    print(
+        f"Batch QHA setup complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+
+
+def batch_qha_phonons(parent_dir, target_length, resources, dry_run=False):
+    """Batch QHA stage 2: phonons at each volume for every structure.
+
+    The supercell is auto-sized per structure from its optimised lattice to reach
+    ``target_length`` (A), mirroring :func:`batch_phonopy_setup`, then
+    :func:`phonopy_process.phonopy_qha_phonons` is run for each structure.
+    """
+    say("Running batch QHA phonons")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed, skipped = 0, 0, 0
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        opt_path = find_opt_final(struct_dir)
+        if not validate_opt_dir(opt_path):
+            skipped += 1
+            print(f"NO OPTIMISATION DATA FOR {struct_dir}! SKIPPING")
+            continue
+        disp_values = phonopy_process.supercell_for_target_length(
+            opt_path / "POSCAR.Opt", target_length
+        )
+        if disp_values is None:
+            skipped += 1
+            print(f"COULD NOT SIZE SUPERCELL FOR {struct_dir}! SKIPPING")
+            continue
+        try:
+            phonopy_process.phonopy_qha_phonons(
+                opt_path, disp_values, resources, dry_run
+            )
+            success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {exc}")
+    print(
+        f"Batch QHA phonons complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+
+
+def batch_qha_process(parent_dir, mesh=(20, 20, 20)):
+    """Batch QHA stage 3: process results and run phonopy-qha for every structure."""
+    say("Running batch QHA processing")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed = 0, 0
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        opt_path = find_opt_final(struct_dir)
+        try:
+            if phonopy_process.phonopy_qha_process(opt_path, mesh) is None:
+                failed += 1
+            else:
+                success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {exc}")
+    print(f"Batch QHA processing complete: {success} succeeded, {failed} failed.")
+
+
+def batch_results_summary(parent_dir, check_stability=False):
+    """Collate a one-row-per-structure results CSV across a whole batch.
+
+    Walks every crystal structure under ``parent_dir`` and records, where
+    available: the chosen convergence parameters (k-mesh, ENCUT), the relaxed
+    cell volume and final energy, whether phonons are ready (FORCE_SETS) and -
+    optionally - the minimum phonon frequency (a dynamic-stability flag), and the
+    molecular-crystal lattice energy. Writes ``batch_results_summary.csv`` in
+    ``parent_dir``. The stability check recomputes a phonon mesh per structure, so
+    it is off by default. Returns the csv path, or None if nothing was found.
+    """
+    from gogophono.workflow import status_report as sr
+    from gogophono.convergence.conv_process import get_conv_val
+    from gogophono.tools import lattice_energy
+
+    parent = Path(parent_dir)
+    structures = sr.find_structures(parent)
+    if not structures:
+        print(f"No crystal structures found under {parent}.")
+        return None
+
+    rows = []
+    for struct_dir in progress(structures):
+        row = {"structure": struct_dir.name}
+
+        # chosen convergence parameters
+        conv_dir = struct_dir / sr.CONV_DIR_NAME
+        try:
+            kx, ky, kz, encut = get_conv_val(conv_dir)
+            row.update({"kx": kx, "ky": ky, "kz": kz, "ENCUT_eV": encut})
+        except Exception:
+            row.update({"kx": "", "ky": "", "kz": "", "ENCUT_eV": ""})
+
+        # relaxed geometry + energy
+        opt_path = find_opt_final(struct_dir)
+        if validate_opt_dir(opt_path):
+            try:
+                cell = vp.read_poscar_cell(opt_path / "POSCAR.Opt")
+                row["volume_Ang3"] = round(cell["volume"], 3)
+            except Exception:
+                row["volume_Ang3"] = ""
+            outcar = lattice_energy._final_opt_outcar(opt_path)
+            energy = vp.read_outcar_energy(outcar) if outcar else None
+            row["final_energy_eV"] = energy if energy is not None else ""
+        else:
+            row["volume_Ang3"] = ""
+            row["final_energy_eV"] = ""
+
+        # phonon readiness / stability
+        phon_dir = struct_dir / PHON_DIR_NAME
+        has_fc = (phon_dir / "FORCE_SETS").is_file()
+        row["phonons_ready"] = "yes" if has_fc else "no"
+        if check_stability and has_fc:
+            try:
+                min_freq = phonopy_process.phonopy_stability_check(opt_path)
+                row["min_freq_THz"] = round(min_freq, 4) if min_freq is not None else ""
+                row["stable"] = (
+                    "yes" if (min_freq is not None and min_freq > -0.05) else "no"
+                )
+            except Exception:
+                row["min_freq_THz"] = ""
+                row["stable"] = ""
+
+        # lattice energy (only for molecular crystals with gas references)
+        try:
+            latt = lattice_energy.lattice_energy_for_structure(struct_dir)
+            row["E_lattice_kJ_per_mol"] = (
+                round(latt["e_latt_kjmol"], 2) if not latt.get("error") else ""
+            )
+        except Exception:
+            row["E_lattice_kJ_per_mol"] = ""
+
+        rows.append(row)
+
+    # union of keys across rows so partial data still writes cleanly
+    fieldnames = []
+    for row in rows:
+        for key in row:
+            if key not in fieldnames:
+                fieldnames.append(key)
+
+    csv_path = parent / "batch_results_summary.csv"
+    with open(csv_path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+    print(f"Wrote batch results summary for {len(rows)} structure(s) to {csv_path}.")
+    return csv_path
+
+
+def batch_cleanup(parent_dir, confirmed=False):
+    """Delete removable VASP scratch files across a whole batch tree.
+
+    Thin wrapper over :func:`gogophono.tools.housekeeping.clean_calc_directory`
+    so a finished high-throughput run can reclaim disk in one step. Previews
+    first and only deletes when ``confirmed`` is True (the menu obtains that
+    confirmation, since the deletion is irreversible). Returns bytes reclaimed.
+    """
+    return housekeeping.clean_calc_directory(parent_dir, confirmed=confirmed)

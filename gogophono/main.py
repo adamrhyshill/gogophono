@@ -3,7 +3,7 @@ from pathlib import Path
 from art import tprint
 
 ## internal functions
-from gogophono.tools.vasp_parse import check_incar, check_poscar
+from gogophono.tools.vasp_parse import check_incar, check_poscar, check_k_points
 from gogophono.tools.common_file_conversion import (
     conversion,
     cif_convert,
@@ -23,11 +23,17 @@ from gogophono.convergence.conv_process import (
     conv_setup,
     process_conv,
     get_conv_val,
+    plot_convergence,
+    resume_convergence,
+    export_convergence_summary,
 )
 from gogophono.optimisation.opt_process import (
     opt_setup,
     reopt_setup,
     check_opt_results,
+    relaxation_sanity_check,
+    restart_optimisation,
+    plot_ionic_trajectory,
 )
 from gogophono.phonopy_calcs.phonopy_process import (
     phonopy_setup,
@@ -48,6 +54,9 @@ from gogophono.phonopy_calcs.phonopy_process import (
     phonopy_qha_setup,
     phonopy_qha_phonons,
     phonopy_qha_process,
+    phonopy_stability_check,
+    report_qha_results,
+    phonopy_gruneisen,
 )
 import gogophono.workflow.workflow as workflow
 from gogophono.io_menu.hpc_scripts import prompt_job_resources
@@ -58,6 +67,8 @@ from gogophono.io_menu import magnetism
 from gogophono.io_menu import defaults
 from gogophono.workflow import status_report
 from gogophono.tools import lattice_energy
+from gogophono.tools import housekeeping
+from gogophono.tools import struct_inspect
 from gogophono.tools.mode_detect import recommend_mode
 
 # Terminal verbosity: the default lives in gogophono.io_menu.defaults; applying it here
@@ -204,6 +215,9 @@ def convergence_menu():
         print(f"3. Activate / deactivate safe mode (currently {safe_mode})")
         print("4. Change k-points threshold")
         print("5. Change planewave cutoff threshold")
+        print("6. Plot convergence curves")
+        print("7. Resume / resubmit an incomplete convergence test")
+        print("8. Export chosen convergence parameters (CSV)")
         print("0. Return to main menu \n")
         # print values for cutoffs for reference
         print(f"k-points threshold = {threshold_k} kbar")
@@ -269,6 +283,30 @@ def convergence_menu():
                 threshold_cut = get_float(
                     "Enter a new value for planewaves cutoff (meV/atom): "
                 )
+            case "6":
+                print("Plot convergence curves:")
+                conv_dir = get_valid_dir("Convergence test folder")
+                if conv_dir is None:
+                    pause()
+                    continue
+                plot_convergence(conv_dir, threshold_k, threshold_cut)
+                pause()
+            case "7":
+                print("Resume / resubmit an incomplete convergence test:")
+                conv_dir = get_valid_dir("Convergence test folder")
+                if conv_dir is None:
+                    pause()
+                    continue
+                resume_convergence(conv_dir)
+                pause()
+            case "8":
+                print("Export chosen convergence parameters (CSV):")
+                conv_dir = get_valid_dir("Convergence test folder")
+                if conv_dir is None:
+                    pause()
+                    continue
+                export_convergence_summary(conv_dir)
+                pause()
             case "0":
                 break
             case _:
@@ -305,6 +343,9 @@ def optimisation_menu():
         print("4. Override k-points choice")
         print("5. Override planewave cutoff")
         print("6. Reoptimise with new parameters")
+        print("7. Relaxation sanity check")
+        print("8. Restart a stalled optimisation (continue from CONTCAR)")
+        print("9. Plot ionic convergence trajectory")
         print("0. Return to main menu \n")
 
         if conv_loaded:
@@ -417,6 +458,31 @@ def optimisation_menu():
                     print(
                         "Error with optimised calculation folder. Please check your results."
                     )
+                pause()
+            case "7":
+                print("Relaxation sanity check:")
+                opt_path = get_valid_dir("Optimised calculation folder")
+                if opt_path is None:
+                    pause()
+                    continue
+                relaxation_sanity_check(opt_path)
+                pause()
+            case "8":
+                print("Restart a stalled optimisation (continue from CONTCAR):")
+                opt_path = get_valid_dir("Optimisation folder to continue")
+                if opt_path is None:
+                    pause()
+                    continue
+                resources = prompt_job_resources()
+                restart_optimisation(opt_path, resources)
+                pause()
+            case "9":
+                print("Plot ionic convergence trajectory:")
+                opt_path = get_valid_dir("Optimised calculation folder")
+                if opt_path is None:
+                    pause()
+                    continue
+                plot_ionic_trajectory(opt_path)
                 pause()
             case "0":
                 break
@@ -550,66 +616,27 @@ def phonopy_qha_menu(opt_path, opt_exists, dry_run=False):
                 pause()
 
 
-def phonopy_menu():
+def phonopy_force_menu(opt_path, opt_exists, dry_run=False):
+    # The force-set pipeline (displacements -> force calcs -> force sets ->
+    # force constants) is grouped into its own sub-menu so the top-level phonopy
+    # menu stays short. Each step feeds the next. dry_run is inherited.
     disp_values = [0, 0, 0]
-    # dry-run mode prepares job inputs/scripts without submitting to the queue,
-    # so a setup can be validated before committing HPC time
-    dry_run = False
-    # default path is where program is started for now
-    parent_folder = Path("./")
-    last_opt_path = find_opt_final(parent_folder)
-    opt_exists = False
-    ### function to find last optimised calc
     while True:
         clear_screen()
-        # check if auto loaded path is correct
-        if validate_opt_dir(last_opt_path):
-            opt_path = last_opt_path
-            opt_exists = True
-        else:
-            opt_path = parent_folder
-            opt_exists = False
-        print("\n--- Phonopy Menu ---")
-        print("1. Update path to optimised calculation folder")
-        print("2. Analyse symmetry / standardise cell")
-        print("3. Create displaced supercells")
-        print("4. Submit force calculations")
-        print("5. Create force sets")
-        print("6. Write force constants (FORCE_CONSTANTS + hdf5)")
-        print("7. BORN / dielectric & POP frequency (optional - polar/insulating)")
-        print("8. Quasi-harmonic approximation (QHA)")
-        print(f"D. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
-        print("0. Return to main menu")
-
+        print("\n--- Phonopy: Force generation ---")
+        print("1. Create displaced supercells")
+        print("2. Submit force calculations")
+        print("3. Create force sets")
+        print("4. Write force constants (FORCE_CONSTANTS + hdf5)")
+        print("0. Back to phonopy menu")
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
+        print(f"\nOptimised calc path = {opt_path}")
 
-        if opt_exists:
-            # print values for cutoffs for reference
-            print(f"Default optimised calc path = {opt_path}")
-        else:
-            print(f"\nNO OPTIMISED STRUCTURE FOUND IN SELECTED PATH {opt_path}")
-            print("PLEASE SELECT A FOLDER CONTAINING A COMPLETED OPTIMISATION TEST.")
-
-        choice = input("\nChoose phonopy option: ")
+        choice = input("\nChoose force-generation option: ")
 
         match choice:
             case "1":
-                print("Update path to optimised calculation folder:")
-                new_path = get_file_path("Optimised calculation folder")
-                if validate_opt_dir(new_path, silent=False):
-                    last_opt_path = new_path
-                    print("New optimisation calculation folder selected.")
-                else:
-                    print(
-                        "Error with optimised calculation folder. Please check your results."
-                    )
-                pause()
-            case "2":
-                print("Analysing symmetry / standardising cell:")
-                reduce_to_primitive(opt_path, opt_exists)
-                pause()
-            case "3":
                 print("Create displaced supercells:")
                 na = get_int("Enter value for supercell (a-axis): ")
                 nb = get_int("Enter value for supercell (b-axis): ")
@@ -645,31 +672,127 @@ def phonopy_menu():
                 if proceed:
                     phonopy_setup(disp_values, opt_path, opt_exists, manual_params)
                 pause()
-            case "4":
+            case "2":
                 print("Submit force calculations:")
                 # one static VASP run per displacement (POSCAR-001..N), driven
                 # by a single job script
                 resources = prompt_job_resources()
                 phonopy_forces_submit(opt_path, resources, dry_run)
                 pause()
-            case "5":
+            case "3":
                 print("Extract 1st derivative force sets data:")
                 # collect disp-XXX/vasprun.xml forces into FORCE_SETS (the
                 # printed per-displacement drift forces are a symmetry check)
                 phonopy_force_sets(opt_path)
                 pause()
-            case "6":
+            case "4":
                 print("Write force constants (FORCE_CONSTANTS + hdf5):")
                 # build the real-space force constants from FORCE_SETS and write
                 # them in both the text and HDF5 formats phonopy / downstream
                 # tools read
                 phonopy_force_constants(opt_path)
                 pause()
-            case "7":
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in force-generation menu.")
+                pause()
+
+
+def phonopy_checks_menu(opt_path):
+    # Sanity checks on completed phonon data. Kept in its own sub-menu so more
+    # checks can be added without crowding the main phonopy menu.
+    while True:
+        clear_screen()
+        print("\n--- Phonopy: Checks ---")
+        print("1. Phonon stability check (imaginary modes)")
+        print("0. Back to phonopy menu")
+        print(f"\nOptimised calc path = {opt_path}")
+
+        choice = input("\nChoose a check: ")
+
+        match choice:
+            case "1":
+                print("Phonon stability check:")
+                # sample the frequencies on a mesh and flag any imaginary modes;
+                # needs FORCE_SETS from the force-generation steps
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                phonopy_stability_check(opt_path, (mesh, mesh, mesh))
+                pause()
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in checks menu.")
+                pause()
+
+
+def phonopy_menu():
+    # dry-run mode prepares job inputs/scripts without submitting to the queue,
+    # so a setup can be validated before committing HPC time
+    dry_run = False
+    # default path is where program is started for now
+    parent_folder = Path("./")
+    last_opt_path = find_opt_final(parent_folder)
+    opt_exists = False
+    ### function to find last optimised calc
+    while True:
+        clear_screen()
+        # check if auto loaded path is correct
+        if validate_opt_dir(last_opt_path):
+            opt_path = last_opt_path
+            opt_exists = True
+        else:
+            opt_path = parent_folder
+            opt_exists = False
+        print("\n--- Phonopy Menu ---")
+        print("1. Update path to optimised calculation folder")
+        print("2. Analyse symmetry / standardise cell")
+        print("3. Force generation (displacements -> force constants)")
+        print("4. Checks (phonon stability / imaginary modes)")
+        print("5. BORN / dielectric & POP frequency (optional - polar/insulating)")
+        print("6. Quasi-harmonic approximation (QHA)")
+        print(f"D. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
+        print("0. Return to main menu")
+
+        if dry_run:
+            print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
+
+        if opt_exists:
+            # print values for cutoffs for reference
+            print(f"Default optimised calc path = {opt_path}")
+        else:
+            print(f"\nNO OPTIMISED STRUCTURE FOUND IN SELECTED PATH {opt_path}")
+            print("PLEASE SELECT A FOLDER CONTAINING A COMPLETED OPTIMISATION TEST.")
+
+        choice = input("\nChoose phonopy option: ")
+
+        match choice:
+            case "1":
+                print("Update path to optimised calculation folder:")
+                new_path = get_file_path("Optimised calculation folder")
+                if validate_opt_dir(new_path, silent=False):
+                    last_opt_path = new_path
+                    print("New optimisation calculation folder selected.")
+                else:
+                    print(
+                        "Error with optimised calculation folder. Please check your results."
+                    )
+                pause()
+            case "2":
+                print("Analysing symmetry / standardising cell:")
+                reduce_to_primitive(opt_path, opt_exists)
+                pause()
+            case "3":
+                # displacements -> force calcs -> force sets -> force constants
+                phonopy_force_menu(opt_path, opt_exists, dry_run)
+            case "4":
+                # sanity checks on the completed phonon data (stability, ...)
+                phonopy_checks_menu(opt_path)
+            case "5":
                 # DFPT dielectric/Born-charge run, the BORN file built from it and
                 # the POP frequency derived from both (polar/insulating systems)
                 phonopy_born_menu(opt_path, dry_run)
-            case "8":
+            case "6":
                 phonopy_qha_menu(opt_path, opt_exists, dry_run)
             case "d" | "D":
                 dry_run = not dry_run
@@ -773,6 +896,97 @@ def amset_menu():
                 pause()
 
 
+def analysis_plots_menu(opt_path):
+    # Phonon plots read the same FORCE_SETS and each write both a figure and a
+    # CSV of the underlying data (for downstream high-throughput analysis), so
+    # they are grouped together here.
+    while True:
+        clear_screen()
+        print("\n--- Analysis: Phonon plots ---")
+        print("1. Band structure")
+        print("2. Phonon DOS")
+        print("3. Projected DOS (PDOS)")
+        print("4. Band structure + DOS/PDOS")
+        print("5. All plots (band + DOS + PDOS + band/DOS)")
+        print("0. Back to analysis menu")
+        print("\n(each plot also writes a CSV of its data)")
+        print(f"\nOptimised calc path = {opt_path}")
+
+        choice = input("\nChoose a plot: ")
+
+        match choice:
+            case "1":
+                print("Generating band plot:")
+                phonopy_band_plot(opt_path)
+                pause()
+            case "2":
+                print("Plotting phonon DOS:")
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                phonopy_dos_plot(opt_path, (mesh, mesh, mesh))
+                pause()
+            case "3":
+                print("Plotting projected DOS (PDOS):")
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                phonopy_pdos_plot(opt_path, (mesh, mesh, mesh))
+                pause()
+            case "4":
+                print("Plotting band structure + DOS/PDOS together:")
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                # pair the bands with either the total DOS or the atom-projected DOS
+                projected = get_confirm(
+                    "Use projected DOS (PDOS) alongside the bands? (y/n): "
+                )
+                phonopy_band_dos_plot(opt_path, (mesh, mesh, mesh), projected)
+                pause()
+            case "5":
+                print("Generating all phonon plots:")
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                projected = get_confirm(
+                    "Use projected DOS (PDOS) alongside the bands? (y/n): "
+                )
+                phonopy_band_plot(opt_path)
+                phonopy_dos_plot(opt_path, (mesh, mesh, mesh))
+                phonopy_pdos_plot(opt_path, (mesh, mesh, mesh))
+                phonopy_band_dos_plot(opt_path, (mesh, mesh, mesh), projected)
+                pause()
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in plots menu.")
+                pause()
+
+
+def analysis_thermo_menu(opt_path):
+    # Thermodynamic outputs: the harmonic thermal properties and the collated
+    # quasi-harmonic (QHA) results. Both write CSVs.
+    while True:
+        clear_screen()
+        print("\n--- Analysis: Thermodynamics ---")
+        print("1. Thermal properties (F, S, Cv vs T)")
+        print("2. QHA results summary (collate outputs + locate plots)")
+        print("0. Back to analysis menu")
+        print(f"\nOptimised calc path = {opt_path}")
+
+        choice = input("\nChoose an option: ")
+
+        match choice:
+            case "1":
+                print("Computing thermal properties:")
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                phonopy_thermal_properties(opt_path, (mesh, mesh, mesh))
+                pause()
+            case "2":
+                print("Collating QHA results:")
+                # reads the phonopy-qha outputs produced by the QHA stage
+                report_qha_results(opt_path)
+                pause()
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in thermodynamics menu.")
+                pause()
+
+
 def analysis_menu():
     # Post-processing / output menu: everything that reads completed
     # calculations to produce plots, thermodynamic data or energetics. The
@@ -793,14 +1007,12 @@ def analysis_menu():
             opt_exists = False
         print("\n--- Analysis Menu ---")
         print("1. Update path to optimised calculation folder")
-        print("2. Generate band plot")
-        print("3. Plot phonon DOS")
-        print("4. Plot projected DOS (PDOS)")
-        print("5. Plot band structure + DOS/PDOS together")
-        print("6. Thermal properties")
-        print("7. Irreducible representations")
-        print("8. Compute lattice energies")
-        print("9. ZT plots (WIP)")
+        print("2. Phonon plots (band / DOS / PDOS / band+DOS)")
+        print("3. Thermodynamics (thermal properties / QHA results)")
+        print("4. Irreducible representations")
+        print("5. Mode Grueneisen parameters")
+        print("6. Compute lattice energies")
+        print("7. ZT plots (WIP)")
         print("0. Return to main menu")
 
         if opt_exists:
@@ -825,35 +1037,12 @@ def analysis_menu():
                     )
                 pause()
             case "2":
-                print("Generating band plot:")
-                # phonon bands along an automatic high-symmetry path
-                phonopy_band_plot(opt_path)
-                pause()
+                # band / DOS / PDOS / band+DOS plots (each also writes a CSV)
+                analysis_plots_menu(opt_path)
             case "3":
-                print("Plotting phonon DOS:")
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                phonopy_dos_plot(opt_path, (mesh, mesh, mesh))
-                pause()
+                # harmonic thermal properties + collated QHA results
+                analysis_thermo_menu(opt_path)
             case "4":
-                print("Plotting projected DOS (PDOS):")
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                phonopy_pdos_plot(opt_path, (mesh, mesh, mesh))
-                pause()
-            case "5":
-                print("Plotting band structure + DOS/PDOS together:")
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                # pair the bands with either the total DOS or the atom-projected DOS
-                projected = get_confirm(
-                    "Use projected DOS (PDOS) alongside the bands? (y/n): "
-                )
-                phonopy_band_dos_plot(opt_path, (mesh, mesh, mesh), projected)
-                pause()
-            case "6":
-                print("Computing thermal properties:")
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                phonopy_thermal_properties(opt_path, (mesh, mesh, mesh))
-                pause()
-            case "7":
                 print("Determining irreducible representations:")
                 # default to the Gamma point, but allow any q-point
                 if get_confirm("Use the Gamma point (0 0 0)? (y/n): "):
@@ -865,7 +1054,13 @@ def analysis_menu():
                     qpoint = (qx, qy, qz)
                 phonopy_irreps(opt_path, qpoint)
                 pause()
-            case "8":
+            case "5":
+                print("Computing mode Grueneisen parameters:")
+                # needs the three-volume phonons from the QHA stage
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                phonopy_gruneisen(opt_path, (mesh, mesh, mesh))
+                pause()
+            case "6":
                 print("Compute lattice energies")
                 parent_dir = get_valid_dir("Parent dir containing calculations")
                 if parent_dir is None:
@@ -873,7 +1068,7 @@ def analysis_menu():
                     continue
                 lattice_energy.report_lattice_energies(parent_dir)
                 pause()
-            case "9":
+            case "7":
                 print("ZT plots: ")
                 # Run ZT plotting scripts
             case "0":
@@ -883,23 +1078,22 @@ def analysis_menu():
                 pause()
 
 
-def tools_menu():
+def vasp_checks_menu():
+    # the individual VASP input-file checkers, grouped so the tools menu can
+    # offer higher-level structure tools alongside them
     while True:
         clear_screen()
-        print("\n--- Tools Menu ---")
-        print("1. Check POSCAR for errors.")
-        print("2. Check INCAR for errors.")
-        print("3. Convert between common file types.")
-        print("4. Tidy all CIFs (add missing hydrogens under a folder).")
-        print("0. Return to main menu")
-        choice = input("\nChoose a tools menu option: ")
+        print("\n--- Tools: Check VASP input files ---")
+        print("1. Check POSCAR for errors")
+        print("2. Check INCAR for errors")
+        print("3. Check KPOINTS")
+        print("0. Back to tools menu")
+        choice = input("\nChoose a file to check: ")
 
         match choice:
             case "1":
                 print("Checking POSCAR... ")
-                # check for POSCAR file path with autocompleter
                 poscar_path = get_file_path("POSCAR for error checking")
-                # if file exists, try reading POSCAR
                 if validate_file(poscar_path, silent=False):
                     check_poscar(poscar_path)
                 else:
@@ -907,18 +1101,47 @@ def tools_menu():
                 pause()
             case "2":
                 print("Checking INCAR... ")
-                # check for INCAR file path with autocompleter
                 incar_path = get_file_path("INCAR for error checking")
-                # if file exists, try reading INCAR
                 if validate_file(incar_path, silent=False):
                     check_incar(incar_path)
                 else:
                     print("INCAR does not exist.")
                 pause()
             case "3":
+                print("Checking KPOINTS... ")
+                kpoints_path = get_file_path("KPOINTS for error checking")
+                if validate_file(kpoints_path, silent=False):
+                    check_k_points(kpoints_path)
+                else:
+                    print("KPOINTS does not exist.")
+                pause()
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in VASP checks menu.")
+                pause()
+
+
+def tools_menu():
+    while True:
+        clear_screen()
+        print("\n--- Tools Menu ---")
+        print("1. Check VASP input files (POSCAR / INCAR / KPOINTS)")
+        print("2. Convert between common file types")
+        print("3. Tidy all CIFs (add missing hydrogens under a folder)")
+        print("4. Inspect a structure (formula, cell, symmetry, supercell)")
+        print("5. Compare two structures")
+        print("6. Clean calculation directory (reclaim disk)")
+        print("0. Return to main menu")
+        choice = input("\nChoose a tools menu option: ")
+
+        match choice:
+            case "1":
+                vasp_checks_menu()
+            case "2":
                 print("Convert between common file types: ")
                 conversion()
-            case "4":
+            case "3":
                 print("Tidy all CIFs (add missing hydrogens): ")
                 cif_dir = get_valid_dir("folder to scan for CIFs")
                 if cif_dir:
@@ -929,6 +1152,41 @@ def tools_menu():
                         "exact coordinates? (y/n): "
                     )
                     tidy_cifs(cif_dir, symmetrise=symmetrise)
+                pause()
+            case "4":
+                print("Inspect a structure: ")
+                struct_path = get_file_path("POSCAR/CONTCAR/CIF to inspect")
+                if validate_file(struct_path, silent=False):
+                    struct_inspect.inspect_structure(struct_path)
+                else:
+                    print("Structure file does not exist.")
+                pause()
+            case "5":
+                print("Compare two structures: ")
+                path_a = get_file_path("first structure (A)")
+                path_b = get_file_path("second structure (B)")
+                if validate_file(path_a, silent=False) and validate_file(
+                    path_b, silent=False
+                ):
+                    struct_inspect.compare_structures(path_a, path_b)
+                else:
+                    print("One or both structure files do not exist.")
+                pause()
+            case "6":
+                print("Clean calculation directory (reclaim disk): ")
+                clean_dir = get_valid_dir("folder to clean")
+                if clean_dir is None:
+                    pause()
+                    continue
+                # preview what would be removed, then require explicit confirmation
+                # before the (irreversible) deletion
+                paths, _ = housekeeping.preview_cleanup(clean_dir)
+                if paths and get_confirm(
+                    "Delete these scratch files? This cannot be undone. (y/n): "
+                ):
+                    housekeeping.clean_calc_directory(clean_dir, confirmed=True)
+                else:
+                    print("Nothing deleted.")
                 pause()
             case "0":
                 break
@@ -1345,6 +1603,120 @@ def workflow_analysis_menu():
                 pause()
 
 
+def workflow_born_menu():
+    # batch counterpart of the interactive phonopy BORN sub-menu: submit the
+    # dielectric/Born-charge calculation for every optimised structure at once
+    while True:
+        clear_screen()
+        print("\n--- Workflow: Batch BORN / dielectric ---")
+        print("1. Batch submit BORN/dielectric calculations")
+        print("0. Back to workflow menu")
+        choice = input("\nChoose an option: ")
+
+        match choice:
+            case "1":
+                print("Batch BORN/dielectric submission")
+                parent_dir = get_valid_dir(
+                    "Parent dir containing completed phonopy setups"
+                )
+                if parent_dir is None:
+                    pause()
+                    continue
+                # DFPT (LEPSILON) is the cheaper default; finite field (LCALCEPS)
+                # is the fallback where DFPT fails
+                if get_confirm(
+                    "Use DFPT (LEPSILON)? n selects finite field (LCALCEPS), "
+                    "slower but more robust (y/n): "
+                ):
+                    method = "lepsilon"
+                else:
+                    method = "lcalceps"
+                dry_run = get_confirm(
+                    "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                )
+                resources = prompt_job_resources()
+                workflow.batch_born_submit(parent_dir, resources, dry_run, method)
+                pause()
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in workflow BORN menu.")
+                pause()
+
+
+def workflow_qha_menu():
+    # batch counterpart of the interactive QHA sub-menu; the three stages run
+    # across every optimised structure under the chosen parent directory
+    while True:
+        clear_screen()
+        print("\n--- Workflow: Batch Quasi-Harmonic Approximation (QHA) ---")
+        print("1. Set up volumes & submit energy calcs")
+        print("2. Set up & submit phonons for each volume")
+        print("3. Process results & run QHA analysis")
+        print("0. Back to workflow menu")
+        choice = input("\nChoose an option: ")
+
+        match choice:
+            case "1":
+                print("Batch QHA volumes & energy calcs")
+                parent_dir = get_valid_dir(
+                    "Parent dir containing completed optimisations"
+                )
+                if parent_dir is None:
+                    pause()
+                    continue
+                relax = get_confirm(
+                    "Relax ions at each fixed volume (ISIF=4)? "
+                    "y for low-symmetry/molecular, n for high-symmetry/static (y/n): "
+                )
+                smin = get_float("Enter minimum volume strain (%, e.g. -5): ")
+                smax = get_float("Enter maximum volume strain (%, e.g. 5): ")
+                npts = get_int("Enter number of volumes (e.g. 11): ")
+                strains = _linspace_strains(smin, smax, npts)
+                dry_run = get_confirm(
+                    "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                )
+                resources = prompt_job_resources()
+                workflow.batch_qha_setup(parent_dir, strains, relax, resources, dry_run)
+                pause()
+            case "2":
+                print("Batch QHA phonons for each volume")
+                parent_dir = get_valid_dir(
+                    "Parent dir containing QHA volume calcs"
+                )
+                if parent_dir is None:
+                    pause()
+                    continue
+                # supercell auto-sized per structure from its optimised lattice
+                target_length = get_float(
+                    "Enter target minimum supercell length in Angstrom (e.g. 15): "
+                )
+                dry_run = get_confirm(
+                    "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                )
+                resources = prompt_job_resources()
+                workflow.batch_qha_phonons(
+                    parent_dir, target_length, resources, dry_run
+                )
+                pause()
+            case "3":
+                print("Batch QHA processing")
+                parent_dir = get_valid_dir(
+                    "Parent dir containing QHA phonon calcs"
+                )
+                if parent_dir is None:
+                    pause()
+                    continue
+                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                workflow.batch_qha_process(parent_dir, (mesh, mesh, mesh))
+                pause()
+            case "0":
+                break
+            case _:
+                print("\nERROR: Invalid choice in workflow QHA menu.")
+                pause()
+
+
 def workflow_menu():
     # the batch pipeline is staged (each stage waits on the HPC jobs from the
     # one before), so the sub-menus follow the pipeline order
@@ -1354,8 +1726,12 @@ def workflow_menu():
         print("1. Batch convergence (CIFs / POSCARs / thresholds)")
         print("2. Batch optimisation (optimise / reoptimise / gas)")
         print("3. Batch phonons (displacements + forces / force constants)")
-        print("4. Batch analysis & plotting")
-        print("5. Check calculation progress")
+        print("4. Batch BORN / dielectric submission")
+        print("5. Batch quasi-harmonic approximation (QHA)")
+        print("6. Batch analysis & plotting")
+        print("7. Batch results summary (CSV)")
+        print("8. Batch cleanup (reclaim disk)")
+        print("9. Check calculation progress")
         print("0. Return to main menu")
         choice = input("\nChoose a workflow menu option: ")
 
@@ -1367,8 +1743,51 @@ def workflow_menu():
             case "3":
                 workflow_phonon_menu()
             case "4":
-                workflow_analysis_menu()
+                workflow_born_menu()
             case "5":
+                workflow_qha_menu()
+            case "6":
+                workflow_analysis_menu()
+            case "7":
+                print("Batch results summary (CSV)")
+                parent_dir = get_valid_dir("Parent dir containing calculations")
+                if parent_dir is None:
+                    pause()
+                    continue
+                # the stability check recomputes a phonon mesh per structure, so
+                # it is opt-in
+                check_stability = get_confirm(
+                    "Include a phonon stability check per structure? "
+                    "(slower) (y/n): "
+                )
+                workflow.batch_results_summary(parent_dir, check_stability)
+                pause()
+            case "8":
+                print("Batch cleanup (reclaim disk)")
+                print(
+                    "\n*** WARNING: this permanently deletes VASP scratch files "
+                    "(WAVECAR, CHGCAR, ...) throughout the folder tree. ***"
+                )
+                print(
+                    "vasprun.xml, OUTCAR, CONTCAR/POSCAR.Opt and FORCE_SETS are "
+                    "kept, but the deletion CANNOT be undone. Only run this once a "
+                    "batch is finished and you no longer need to restart any run."
+                )
+                parent_dir = get_valid_dir("Parent dir to clean")
+                if parent_dir is None:
+                    pause()
+                    continue
+                # preview first, then require explicit confirmation
+                paths, _ = housekeeping.preview_cleanup(parent_dir)
+                if paths and get_confirm(
+                    "Delete these scratch files across the whole tree? "
+                    "This cannot be undone. (y/n): "
+                ):
+                    workflow.batch_cleanup(parent_dir, confirmed=True)
+                else:
+                    print("Nothing deleted.")
+                pause()
+            case "9":
                 print("Check calculation progress")
                 parent_dir = get_valid_dir("Parent dir containing calculations")
                 if parent_dir is None:

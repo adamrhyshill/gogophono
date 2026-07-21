@@ -1063,6 +1063,163 @@ def write_incar(path, cutoff, name, stage, cores=12, nodes=1):
     )
 
 
+def read_outcar_max_force(file_path=r"OUTCAR"):
+    """Maximum residual force on any atom (eV/Angstrom) from an OUTCAR.
+
+    Reads the last ``TOTAL-FORCE (eV/Angst)`` block - the forces at the final
+    ionic step - and returns ``(max_force, drift)`` where ``max_force`` is the
+    largest force magnitude over all atoms and ``drift`` is the magnitude of the
+    net force on the cell (the ``total drift`` line VASP prints just below the
+    block). A well-relaxed structure has a small max force (below EDIFFG) and a
+    negligible drift. Returns ``(None, None)`` if no force block is found.
+    """
+    max_force = None
+    drift = None
+
+    with open(file_path, "r") as input_reader:
+        lines = input_reader.readlines()
+
+    # locate the last 'TOTAL-FORCE' block (one per ionic step)
+    block_start = None
+    for i, line in enumerate(lines):
+        if "TOTAL-FORCE" in line:
+            block_start = i
+
+    if block_start is None:
+        return None, None
+
+    # the block is: header, a '----' rule, then one 'x y z fx fy fz' row per
+    # atom, closed by another '----' rule
+    forces = []
+    row = block_start + 2
+    while row < len(lines):
+        stripped = lines[row].strip()
+        if stripped.startswith("-") or not stripped:
+            break
+        fields = stripped.split()
+        if len(fields) < 6:
+            break
+        try:
+            fx, fy, fz = (float(fields[3]), float(fields[4]), float(fields[5]))
+        except ValueError:
+            break
+        forces.append(math.sqrt(fx * fx + fy * fy + fz * fz))
+        row += 1
+
+    if forces:
+        max_force = max(forces)
+
+    # the 'total drift' line follows the closing rule
+    for line in lines[row:]:
+        if "total drift" in line.lower():
+            nums = [float(tok) for tok in re.findall(r"[+-]?\d+\.\d+", line)]
+            if len(nums) >= 3:
+                dx, dy, dz = nums[:3]
+                drift = math.sqrt(dx * dx + dy * dy + dz * dz)
+            break
+
+    return max_force, drift
+
+
+def read_poscar_cell(file_path=r"POSCAR"):
+    """Cell geometry of a POSCAR/CONTCAR.
+
+    Returns a dict with the scaled lattice vectors (``cell``), the vector
+    lengths ``a``/``b``/``c`` (Angstrom), the cell angles ``alpha``/``beta``/
+    ``gamma`` (degrees) and the cell ``volume`` (Angstrom^3). The POSCAR scale
+    line is applied the same way as :func:`get_lattice_lengths_from_poscar`
+    (a negative value is a target volume rather than a linear factor).
+    """
+    with open(file_path, "r") as input_reader:
+        next(input_reader)  # comment line
+        scale = float(next(input_reader).strip())
+        vecs = np.array(
+            [
+                [float(item) for item in next(input_reader).strip().split()[:3]]
+                for _ in range(3)
+            ],
+            dtype=np.float64,
+        )
+
+    if scale < 0:
+        cell_volume = abs(np.dot(vecs[0], np.cross(vecs[1], vecs[2])))
+        scale = (abs(scale) / cell_volume) ** (1.0 / 3.0)
+
+    cell = scale * vecs
+    a, b, c = (float(np.linalg.norm(v)) for v in cell)
+
+    def _angle(v1, v2):
+        cosang = np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2))
+        return float(math.degrees(math.acos(max(-1.0, min(1.0, cosang)))))
+
+    alpha = _angle(cell[1], cell[2])
+    beta = _angle(cell[0], cell[2])
+    gamma = _angle(cell[0], cell[1])
+    volume = float(abs(np.dot(cell[0], np.cross(cell[1], cell[2]))))
+
+    return {
+        "cell": cell,
+        "a": a,
+        "b": b,
+        "c": c,
+        "alpha": alpha,
+        "beta": beta,
+        "gamma": gamma,
+        "volume": volume,
+    }
+
+
+def check_k_points(kpoints_path):
+    """Print and sanity-check a KPOINTS file.
+
+    Reports the sampling scheme and the mesh subdivisions, and flags the common
+    problems: an unreadable file, a non-positive subdivision, or an explicit
+    k-list (which this workflow's automatic-mesh helpers do not write). Returns
+    the mesh as a list of ints, or None if it could not be read.
+    """
+    try:
+        with open(kpoints_path, "r") as handle:
+            lines = handle.readlines()
+    except OSError as exc:
+        print(f"Could not read KPOINTS: {exc}")
+        return None
+
+    if len(lines) < 4:
+        print("KPOINTS file is too short to be valid (expected at least 4 lines).")
+        return None
+
+    comment = lines[0].strip()
+    try:
+        n_kpts = int(lines[1].split()[0])
+    except (ValueError, IndexError):
+        print("KPOINTS line 2 (number of k-points) is not an integer.")
+        return None
+    scheme = lines[2].strip()
+
+    print(f"Comment      : {comment}")
+    if n_kpts != 0:
+        print(
+            f"Mode         : explicit k-point list ({n_kpts} points). This "
+            "workflow writes automatic Monkhorst-Pack meshes (line 2 = 0); an "
+            "explicit list will not be updated by the convergence tools."
+        )
+        return None
+
+    print(f"Scheme       : {scheme} (automatic mesh)")
+    try:
+        mesh = [int(x) for x in lines[3].split()[:3]]
+    except (ValueError, IndexError):
+        print("KPOINTS line 4 (mesh subdivisions) could not be parsed.")
+        return None
+
+    print(f"Subdivisions : {mesh[0]} x {mesh[1]} x {mesh[2]}")
+    if any(n <= 0 for n in mesh):
+        print("WARNING: a mesh subdivision is <= 0; VASP will reject this KPOINTS.")
+    else:
+        print("KPOINTS looks valid.")
+    return mesh
+
+
 def check_complete(file_path=r"OUTCAR"):
     """
     Inspects an OUTCAR file and (crudely!) determines whether a VASP job has finished cleanly.

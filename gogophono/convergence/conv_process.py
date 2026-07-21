@@ -283,6 +283,171 @@ def process_conv(
         print("Please check your POSCAR file is valid.")
 
 
+def _split_convergence_sweeps(conv_df):
+    """Split the combined convergence data into its two 1-D sweeps.
+
+    ``process_conv`` writes ``full_convergence_data.csv`` as the concatenation of
+    an ENCUT sweep (cutoff varied at the coarsest k-mesh) and a k-point sweep
+    (k-mesh varied at the lowest cutoff). Recover each by selecting the rows at
+    the minimum k-mesh and the minimum cutoff respectively. Returns
+    ``(encut_sweep, kpoint_sweep)`` DataFrames sorted by the swept quantity.
+    """
+    min_cut = conv_df["Cutoff [eV]"].min()
+    min_kx = conv_df["nk_1"].min()
+    min_ky = conv_df["nk_2"].min()
+    min_kz = conv_df["nk_3"].min()
+
+    encut_sweep = conv_df[
+        (conv_df["nk_1"] == min_kx)
+        & (conv_df["nk_2"] == min_ky)
+        & (conv_df["nk_3"] == min_kz)
+    ].sort_values("Cutoff [eV]")
+    kpoint_sweep = conv_df[conv_df["Cutoff [eV]"] == min_cut].sort_values("n_k")
+    return encut_sweep, kpoint_sweep
+
+
+def plot_convergence(conv_path, threshold_k=None, threshold_cut=None):
+    """Plot the convergence curves from a processed convergence test.
+
+    Reads ``full_convergence_data.csv`` (written by :func:`process_conv`) in
+    ``conv_path`` and draws the relative energy (meV/atom) and relative external
+    pressure (kbar) against the planewave cutoff and against the k-point count,
+    with the convergence thresholds marked as horizontal guides. The figure is
+    saved to ``convergence_curves.pdf`` in the same folder. Returns the pdf path,
+    or None if the data are not available.
+    """
+    conv_path = Path(conv_path)
+    data_csv = conv_path / "full_convergence_data.csv"
+    if not validate_file(data_csv, silent=False):
+        print(
+            "No full_convergence_data.csv found. Run 'Check convergence reached' "
+            "for this folder first to process the raw data."
+        )
+        return None
+
+    # headless backend so the plot works over SSH without a display
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    conv_df = pd.read_csv(data_csv)
+    encut_sweep, kpoint_sweep = _split_convergence_sweeps(conv_df)
+
+    fig, axes = plt.subplots(2, 2, figsize=(10, 8))
+    e_col = "relative E_0 [meV / atom]"
+    p_col = "relative_p_ext [kbar]"
+
+    # energy / pressure vs planewave cutoff
+    axes[0, 0].plot(encut_sweep["Cutoff [eV]"], encut_sweep[e_col], "o-")
+    axes[0, 0].set_xlabel("Planewave cutoff (eV)")
+    axes[0, 0].set_ylabel("Relative energy (meV/atom)")
+    axes[1, 0].plot(encut_sweep["Cutoff [eV]"], encut_sweep[p_col], "o-")
+    axes[1, 0].set_xlabel("Planewave cutoff (eV)")
+    axes[1, 0].set_ylabel("Relative pressure (kbar)")
+
+    # energy / pressure vs number of k-points
+    axes[0, 1].plot(kpoint_sweep["n_k"], kpoint_sweep[e_col], "s-")
+    axes[0, 1].set_xlabel("Number of k-points")
+    axes[0, 1].set_ylabel("Relative energy (meV/atom)")
+    axes[1, 1].plot(kpoint_sweep["n_k"], kpoint_sweep[p_col], "s-")
+    axes[1, 1].set_xlabel("Number of k-points")
+    axes[1, 1].set_ylabel("Relative pressure (kbar)")
+
+    # threshold guides (+/-) so the eye can see where each curve settles
+    if threshold_cut is not None:
+        for ax in (axes[0, 0], axes[0, 1]):
+            ax.axhline(threshold_cut, color="grey", ls="--", lw=0.8)
+            ax.axhline(-threshold_cut, color="grey", ls="--", lw=0.8)
+    if threshold_k is not None:
+        for ax in (axes[1, 0], axes[1, 1]):
+            ax.axhline(threshold_k, color="grey", ls="--", lw=0.8)
+            ax.axhline(-threshold_k, color="grey", ls="--", lw=0.8)
+
+    for ax in axes.flat:
+        ax.grid(True, alpha=0.3)
+    fig.suptitle(f"Convergence: {conv_path.parent.name}")
+    fig.tight_layout()
+
+    pdf_path = conv_path / "convergence_curves.pdf"
+    fig.savefig(pdf_path)
+    plt.close(fig)
+    print(f"Convergence curves saved to {pdf_path}.")
+    return pdf_path
+
+
+def resume_convergence(conv_path):
+    """Resubmit an incomplete convergence test so it picks up where it stopped.
+
+    ``run_conv.py`` reuses any per-test subfolder whose VASP run already
+    finished, so resubmitting the existing job script resumes the sweep rather
+    than repeating completed points. Uses the progress reporter to decide whether
+    there is anything left to do. Returns True if a job was resubmitted.
+    """
+    from gogophono.workflow import status_report as sr
+
+    conv_path = Path(conv_path)
+    text, done, total = sr.convergence_status(conv_path)
+    print(f"Convergence status: {text}")
+
+    if total is not None and done >= total:
+        print("Convergence test already complete - nothing to resubmit.")
+        return False
+
+    sub_path = conv_path / "convergence_python_VASP.sub"
+    if not validate_file(sub_path, silent=False):
+        print(
+            "No convergence job script (convergence_python_VASP.sub) found in "
+            f"{conv_path}. Set up the convergence calculation first."
+        )
+        return False
+
+    print(
+        "Resubmitting - completed test folders are reused, so only the "
+        "outstanding (cutoff, k-mesh) points will run."
+    )
+    hpc.submit_job(sub_path)
+    return True
+
+
+def export_convergence_summary(conv_path):
+    """Write the chosen converged parameters for a structure to a CSV row.
+
+    Reads the selected k-mesh and ENCUT from the processed convergence folder
+    (``INCAR_CONV``/``KPOINTS_CONV``) and writes them to
+    ``convergence_summary.csv`` in that folder, ready to collate across a batch.
+    Returns the csv path, or None if the folder has not been processed yet.
+    """
+    from gogophono.io_menu.file_validation import validate_conv_dir
+
+    conv_path = Path(conv_path)
+    if not validate_conv_dir(conv_path, silent=False):
+        print(
+            "This folder has no processed convergence result "
+            "(INCAR_CONV/KPOINTS_CONV missing). Run 'Check convergence reached' "
+            "first."
+        )
+        return None
+
+    kx, ky, kz, encut = get_conv_val(conv_path)
+    summary = pd.DataFrame(
+        [
+            {
+                "structure": conv_path.parent.name,
+                "kx": kx,
+                "ky": ky,
+                "kz": kz,
+                "ENCUT_eV": encut,
+            }
+        ]
+    )
+    csv_path = conv_path / "convergence_summary.csv"
+    summary.to_csv(csv_path, index=False)
+    print(f"Chosen convergence parameters written to {csv_path}:")
+    print(f"  k-points {kx}x{ky}x{kz}, ENCUT {encut} eV")
+    return csv_path
+
+
 # pull out data from convergence tests to populate menu
 def get_conv_val(conv_path):
     param_list = []

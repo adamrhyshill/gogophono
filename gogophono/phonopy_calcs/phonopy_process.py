@@ -642,6 +642,159 @@ def _mesh_args(mesh):
     return ["--mesh", str(mesh[0]), str(mesh[1]), str(mesh[2])]
 
 
+def _dat_to_csv(dat_path):
+    """Convert a phonopy whitespace ``.dat`` file (DOS/PDOS) to a sibling CSV.
+
+    phonopy writes total_dos.dat / projected_dos.dat as space-separated columns
+    with an optional ``#`` header. The first column is the frequency; the rest
+    are DOS values (one column for the total DOS, one per atom group for the
+    PDOS). Returns the csv path, or None on failure. Best-effort: a failure here
+    never blocks the plot that produced the .dat file.
+    """
+    dat_path = Path(dat_path)
+    try:
+        rows = []
+        with open(dat_path, "r") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                rows.append([float(tok) for tok in stripped.split()])
+        if not rows:
+            return None
+        n_cols = len(rows[0])
+        columns = ["frequency_THz"] + (
+            ["dos"]
+            if n_cols == 2
+            else [f"pdos_{i}" for i in range(1, n_cols)]
+        )
+        df = pd.DataFrame(rows, columns=columns)
+        csv_path = dat_path.with_suffix(".csv")
+        df.to_csv(csv_path, index=False)
+        return csv_path
+    except Exception as exc:
+        print(f"(could not write CSV for {dat_path.name}: {exc})")
+        return None
+
+
+def _thermal_yaml_to_csv(yaml_path):
+    """Convert thermal_properties.yaml to a CSV of the T-dependent quantities.
+
+    Columns: temperature (K), Helmholtz free energy (kJ/mol), entropy (J/K/mol)
+    and constant-volume heat capacity (J/K/mol). Returns the csv path, or None.
+    """
+    yaml_path = Path(yaml_path)
+    try:
+        import yaml
+
+        with open(yaml_path, "r") as handle:
+            data = yaml.safe_load(handle)
+        entries = data.get("thermal_properties", [])
+        if not entries:
+            return None
+        df = pd.DataFrame(
+            {
+                "temperature_K": [e["temperature"] for e in entries],
+                "free_energy_kJ_per_mol": [e["free_energy"] for e in entries],
+                "entropy_J_per_K_per_mol": [e["entropy"] for e in entries],
+                "heat_capacity_J_per_K_per_mol": [e["heat_capacity"] for e in entries],
+            }
+        )
+        csv_path = yaml_path.with_suffix(".csv")
+        df.to_csv(csv_path, index=False)
+        return csv_path
+    except Exception as exc:
+        print(f"(could not write CSV for {yaml_path.name}: {exc})")
+        return None
+
+
+def _band_yaml_to_csv(yaml_path):
+    """Convert band.yaml to a CSV of frequencies along the band path.
+
+    One row per q-point: the path distance followed by every band frequency
+    (THz). Returns the csv path, or None on failure.
+    """
+    yaml_path = Path(yaml_path)
+    try:
+        import yaml
+
+        with open(yaml_path, "r") as handle:
+            data = yaml.safe_load(handle)
+        phonons = data.get("phonon", [])
+        if not phonons:
+            return None
+        rows = []
+        for point in phonons:
+            freqs = [band["frequency"] for band in point.get("band", [])]
+            rows.append([point.get("distance")] + freqs)
+        n_bands = max(len(r) - 1 for r in rows)
+        columns = ["distance"] + [f"band_{i}_THz" for i in range(1, n_bands + 1)]
+        df = pd.DataFrame(rows, columns=columns)
+        csv_path = yaml_path.with_suffix(".csv")
+        df.to_csv(csv_path, index=False)
+        return csv_path
+    except Exception as exc:
+        print(f"(could not write CSV for {yaml_path.name}: {exc})")
+        return None
+
+
+def phonopy_stability_check(opt_folder_path, mesh=(20, 20, 20)):
+    """Check the phonon spectrum for imaginary (unstable) modes.
+
+    Rebuilds the force constants from ``phonopy_disp.yaml`` + ``FORCE_SETS`` with
+    the phonopy Python API, samples the frequencies on ``mesh`` and reports the
+    minimum frequency and how many modes fall below zero. A dynamically stable
+    structure has no imaginary modes; the three acoustic branches dip very
+    slightly negative at Gamma purely from numerics, so a small tolerance is used
+    before a mode is called genuinely imaginary. Returns the minimum frequency in
+    THz, or None on failure.
+    """
+    phon = _phon_folder(opt_folder_path)
+    if not _require_postprocess_inputs(phon):
+        return None
+
+    try:
+        import numpy as np
+        import phonopy
+    except ImportError as exc:
+        print(f"ERROR: phonopy/numpy required for the stability check ({exc}).")
+        return None
+
+    try:
+        # phonopy.load reads phonopy_disp.yaml + FORCE_SETS from the folder and,
+        # when a BORN file is present, switches on the non-analytical correction
+        ph = phonopy.load(
+            str(phon / "phonopy_disp.yaml"),
+            force_sets_filename=str(phon / "FORCE_SETS"),
+            is_nac=(phon / "BORN").exists(),
+        )
+        ph.run_mesh(list(mesh))
+        frequencies = np.asarray(ph.get_mesh_dict()["frequencies"])
+    except Exception as exc:
+        print(f"ERROR: could not compute the phonon mesh ({exc}).")
+        return None
+
+    min_freq = float(frequencies.min())
+    # tolerance: acoustic modes at Gamma are ~0 and can be marginally negative
+    tol = 0.05  # THz
+    n_imag = int((frequencies < -tol).sum())
+
+    print(f"Minimum frequency on the {mesh} mesh: {min_freq:.4f} THz")
+    if n_imag == 0:
+        print(
+            "No imaginary modes beyond numerical tolerance - the structure looks "
+            "dynamically STABLE."
+        )
+    else:
+        print(
+            f"*** {n_imag} imaginary mode(s) below -{tol} THz - the structure is "
+            "dynamically UNSTABLE at this level. It may be at a saddle point; "
+            "consider following the soft mode to a lower-symmetry minimum, or "
+            "check the supercell size and force convergence. ***"
+        )
+    return min_freq
+
+
 def phonopy_band_plot(opt_folder_path):
     """Plot the phonon band structure along an automatic high-symmetry path.
 
@@ -665,7 +818,9 @@ def phonopy_band_plot(opt_folder_path):
 
     band_pdf = Path(phon / "band.pdf")
     plot_note = f" Plot saved to {band_pdf}." if band_pdf.exists() else ""
-    print(f"Band structure written to {band_yaml}.{plot_note}")
+    csv_path = _band_yaml_to_csv(band_yaml)
+    csv_note = f" CSV written to {csv_path}." if csv_path else ""
+    print(f"Band structure written to {band_yaml}.{plot_note}{csv_note}")
     return band_yaml
 
 
@@ -692,7 +847,9 @@ def phonopy_dos_plot(opt_folder_path, mesh=(20, 20, 20)):
 
     dos_pdf = Path(phon / "total_dos.pdf")
     plot_note = f" Plot saved to {dos_pdf}." if dos_pdf.exists() else ""
-    print(f"Total DOS written to {dos_dat}.{plot_note}")
+    csv_path = _dat_to_csv(dos_dat)
+    csv_note = f" CSV written to {csv_path}." if csv_path else ""
+    print(f"Total DOS written to {dos_dat}.{plot_note}{csv_note}")
     return dos_dat
 
 
@@ -721,7 +878,9 @@ def phonopy_pdos_plot(opt_folder_path, mesh=(20, 20, 20)):
     # phonopy saves the projected-DOS plot to partial_dos.pdf
     pdos_pdf = Path(phon / "partial_dos.pdf")
     plot_note = f" Plot saved to {pdos_pdf}." if pdos_pdf.exists() else ""
-    print(f"Projected DOS written to {pdos_dat}.{plot_note}")
+    csv_path = _dat_to_csv(pdos_dat)
+    csv_note = f" CSV written to {csv_path}." if csv_path else ""
+    print(f"Projected DOS written to {pdos_dat}.{plot_note}{csv_note}")
     return pdos_dat
 
 
@@ -758,7 +917,14 @@ def phonopy_band_dos_plot(opt_folder_path, mesh=(20, 20, 20), projected=False):
         print("ERROR: phonopy did not produce band_dos.pdf.")
         return None
 
-    print(f"Combined band structure + DOS plot saved to {band_dos_pdf}.")
+    # export whichever data files phonopy produced alongside the combined plot
+    if (phon / "band.yaml").exists():
+        _band_yaml_to_csv(phon / "band.yaml")
+    dos_dat = phon / ("projected_dos.dat" if projected else "total_dos.dat")
+    if dos_dat.exists():
+        _dat_to_csv(dos_dat)
+
+    print(f"Combined band structure + DOS plot saved to {band_dos_pdf}. CSVs written.")
     return band_dos_pdf
 
 
@@ -786,7 +952,9 @@ def phonopy_thermal_properties(opt_folder_path, mesh=(20, 20, 20)):
 
     thermal_pdf = Path(phon / "thermal_properties.pdf")
     plot_note = f" Plot saved to {thermal_pdf}." if thermal_pdf.exists() else ""
-    print(f"Thermal properties written to {thermal_yaml}.{plot_note}")
+    csv_path = _thermal_yaml_to_csv(thermal_yaml)
+    csv_note = f" CSV written to {csv_path}." if csv_path else ""
+    print(f"Thermal properties written to {thermal_yaml}.{plot_note}{csv_note}")
     return thermal_yaml
 
 
@@ -1515,5 +1683,152 @@ def phonopy_qha_process(opt_folder_path, mesh=(20, 20, 20)):
         f"QHA complete in {qha_folder} from {len(ev_rows)} volume(s): thermal "
         "expansion, bulk modulus, Gibbs energy and Cp vs temperature written "
         "(with plots)."
+    )
+    return qha_folder
+
+
+def report_qha_results(opt_folder_path):
+    """Collate the temperature-dependent QHA outputs into a single CSV.
+
+    ``phonopy-qha`` (QHA stage 3) writes one file per property
+    (``*-temperature.dat`` etc.) in the QHA folder. This merges every
+    temperature-indexed file on the shared temperature axis and writes
+    ``qha_summary.csv``, so the thermal expansion, bulk modulus, Gibbs energy and
+    heat capacity can be read together for downstream analysis. It reads existing
+    output only - run QHA stage 3 first. Returns the csv path, or None.
+    """
+    qha_folder = _qha_folder(opt_folder_path)
+    if not qha_folder.is_dir():
+        print(
+            f"No QHA folder ({qha_folder}). Run the quasi-harmonic approximation "
+            "(phonopy menu) first."
+        )
+        return None
+
+    # phonopy-qha's temperature-indexed outputs: 2-column 'temperature value'
+    dat_files = sorted(qha_folder.glob("*-temperature.dat"))
+    if not dat_files:
+        print(
+            f"No QHA temperature outputs (*-temperature.dat) in {qha_folder}. "
+            "Run 'Process results & run QHA analysis' (QHA stage 3) first."
+        )
+        return None
+
+    merged = None
+    for dat in dat_files:
+        # column name from the file stem, e.g. 'thermal_expansion-temperature'
+        prop = dat.stem.replace("-temperature", "")
+        try:
+            frame = pd.read_csv(
+                dat,
+                sep=r"\s+",
+                comment="#",
+                header=None,
+                names=["temperature_K", prop],
+            )
+        except Exception as exc:
+            print(f"(skipping {dat.name}: {exc})")
+            continue
+        merged = frame if merged is None else merged.merge(
+            frame, on="temperature_K", how="outer"
+        )
+
+    if merged is None or merged.empty:
+        print("No readable QHA temperature data found.")
+        return None
+
+    merged = merged.sort_values("temperature_K")
+    csv_path = qha_folder / "qha_summary.csv"
+    merged.to_csv(csv_path, index=False)
+    print(f"QHA properties collated to {csv_path}:")
+    print("  columns: " + ", ".join(merged.columns))
+    print(f"  plots (PDF) are in {qha_folder}.")
+    return csv_path
+
+
+def phonopy_gruneisen(opt_folder_path, mesh=(20, 20, 20)):
+    """Compute mode Grueneisen parameters from the QHA volume phonons.
+
+    The mode Grueneisen parameters measure how each phonon frequency shifts with
+    volume, so they need phonons at three volumes: the equilibrium cell and a
+    smaller and larger one. This reuses the QHA phonon calculations (stage 2),
+    picking the central volume and its two neighbours, and runs
+    ``phonopy-gruneisen`` over them to write ``gruneisen.yaml`` and a plot.
+    Run the QHA stages first. Returns the QHA folder, or None on failure.
+    """
+    try:
+        from ase.io import read as ase_read
+    except ImportError:
+        print("ERROR: ASE is required to order the QHA volumes but is not installed.")
+        return None
+
+    qha_folder = _qha_folder(opt_folder_path)
+    vol_dirs = _qha_vol_dirs(qha_folder)
+    if len(vol_dirs) < 3:
+        print(
+            f"Need at least 3 QHA volumes with phonons in {qha_folder}; found "
+            f"{len(vol_dirs)}. Run the QHA stages (phonopy menu) first."
+        )
+        return None
+
+    # keep only volumes whose phonon calc has FORCE_SETS, ordered by cell volume
+    usable = []
+    for vol_dir in vol_dirs:
+        phon_dir = vol_dir / "phonon"
+        if (phon_dir / "FORCE_SETS").is_file() and (phon_dir / "POSCAR").is_file():
+            try:
+                volume = ase_read(str(phon_dir / "POSCAR"), format="vasp").get_volume()
+            except Exception:
+                continue
+            usable.append((volume, phon_dir))
+    if len(usable) < 3:
+        print(
+            f"Only {len(usable)} QHA volume(s) have FORCE_SETS. Run QHA stage 3 "
+            "(which builds the per-volume FORCE_SETS) first."
+        )
+        return None
+
+    usable.sort(key=lambda item: item[0])
+    # equilibrium = central volume, with its smaller/larger neighbours
+    mid = len(usable) // 2
+    eq_dir = usable[mid][1]
+    minus_dir = usable[mid - 1][1]
+    plus_dir = usable[mid + 1][1] if mid + 1 < len(usable) else usable[-1][1]
+
+    # phonopy-gruneisen takes the three phonon directories (equilibrium, minus,
+    # plus) and reads each one's phonopy_disp.yaml + FORCE_SETS
+    cmd = [
+        "phonopy-gruneisen",
+        os.path.relpath(eq_dir, qha_folder),
+        os.path.relpath(minus_dir, qha_folder),
+        os.path.relpath(plus_dir, qha_folder),
+        *_mesh_args(mesh),
+        "-p",
+        "-s",
+        "-c",
+        str(eq_dir / "POSCAR"),
+    ]
+    env = dict(os.environ, MPLBACKEND="Agg")
+    try:
+        result = sp.run(
+            cmd, cwd=qha_folder, check=True, capture_output=True, text=True, env=env
+        )
+    except FileNotFoundError:
+        print(
+            "ERROR: 'phonopy-gruneisen' command not found. "
+            "Is phonopy installed / the anaconda module loaded?"
+        )
+        return None
+    except sp.CalledProcessError as e:
+        print("ERROR: phonopy-gruneisen failed.")
+        print((e.stdout or "") + (e.stderr or ""))
+        return None
+
+    print(result.stdout)
+    print(
+        f"Mode Grueneisen parameters written to {qha_folder} "
+        "(gruneisen.yaml + plot), using volumes "
+        f"{usable[mid - 1][0]:.1f}/{usable[mid][0]:.1f}/{usable[mid + 1][0]:.1f} "
+        "Ang^3."
     )
     return qha_folder
