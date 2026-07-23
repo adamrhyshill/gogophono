@@ -306,6 +306,36 @@ def _split_convergence_sweeps(conv_df):
     return encut_sweep, kpoint_sweep
 
 
+def _focused_ylim(values, threshold=None, pad=1.3):
+    """A symmetric y-range that shows the converged tail and the threshold band.
+
+    The coarsest convergence points sit far from the converged value, so a full
+    autoscale squashes the settled tail - and the threshold guides - into an
+    unreadable sliver near zero. This bases the range on the converged tail (the
+    second half of the sweep) and the threshold, so those large early points
+    simply clip off the top/bottom and the region that actually matters fills the
+    axes. Returns ``(-lim, lim)`` or None if there is nothing finite to plot.
+    """
+    import numpy as np
+
+    y = np.asarray(list(values), dtype=float)
+    y = y[np.isfinite(y)]
+    if y.size == 0:
+        return None
+    # the converged tail: roughly the last two-thirds of the sweep (at least the
+    # last three points) - enough to show the approach to the threshold while the
+    # far-from-converged coarse points at the start clip off
+    tail = y[-max(3, (2 * y.size) // 3):]
+    scale = float(np.max(np.abs(tail)))
+    if threshold:
+        # keep the +/- threshold guides comfortably inside the view
+        scale = max(scale, abs(float(threshold)))
+    if scale <= 0:
+        scale = float(np.max(np.abs(y))) or 1.0
+    lim = scale * pad
+    return (-lim, lim)
+
+
 def plot_convergence(conv_path, threshold_k=None, threshold_cut=None):
     """Plot the convergence curves from a processed convergence test.
 
@@ -363,6 +393,18 @@ def plot_convergence(conv_path, threshold_k=None, threshold_cut=None):
         for ax in (axes[1, 0], axes[1, 1]):
             ax.axhline(threshold_k, color="grey", ls="--", lw=0.8)
             ax.axhline(-threshold_k, color="grey", ls="--", lw=0.8)
+
+    # focus each y-axis on the convergence region so the large coarse-grid points
+    # do not blow up the scale and hide where the curves settle
+    for ax, vals, thr in (
+        (axes[0, 0], encut_sweep[e_col], threshold_cut),
+        (axes[1, 0], encut_sweep[p_col], threshold_k),
+        (axes[0, 1], kpoint_sweep[e_col], threshold_cut),
+        (axes[1, 1], kpoint_sweep[p_col], threshold_k),
+    ):
+        ylim = _focused_ylim(vals, thr)
+        if ylim is not None:
+            ax.set_ylim(ylim)
 
     for ax in axes.flat:
         ax.grid(True, alpha=0.3)

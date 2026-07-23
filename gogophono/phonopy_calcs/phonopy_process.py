@@ -520,6 +520,32 @@ def _phon_folder(opt_folder_path):
     return Path(Path(opt_folder_path).parent / "2_phonopy_calcs")
 
 
+def _relocate_to_analysis(phon_folder_path, names):
+    """Move produced post-processing artifacts into ``<phon_folder>/analysis/``.
+
+    phonopy writes its plots and data (band.pdf, total_dos.dat, ...) into the
+    folder it runs in, which clutters 2_phonopy_calcs alongside the calculation
+    inputs. Collecting the outputs under an ``analysis/`` subfolder keeps that
+    folder tidy. Names that were not produced are skipped and an existing
+    destination is overwritten. Returns the analysis directory. Best-effort: a
+    move failure is reported but never aborts the caller.
+    """
+    analysis_dir = Path(phon_folder_path) / "analysis"
+    analysis_dir.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        src = Path(phon_folder_path) / name
+        if not src.exists():
+            continue
+        dest = analysis_dir / name
+        try:
+            if dest.exists():
+                dest.unlink()
+            shutil.move(str(src), str(dest))
+        except Exception as exc:
+            print(f"(could not move {name} into analysis/: {exc})")
+    return analysis_dir
+
+
 def _require_postprocess_inputs(phon_folder_path):
     """Check the folder, phonopy_disp.yaml and FORCE_SETS are all present.
 
@@ -692,10 +718,16 @@ def _thermal_yaml_to_csv(yaml_path):
         entries = data.get("thermal_properties", [])
         if not entries:
             return None
+        # phonopy reports the free energy in kJ/mol; also give it in eV (per the
+        # same cell) so it plots directly in the units the lattice energy uses
+        from gogophono.tools.lattice_energy import EV_TO_KJ_MOL
+
+        free_kjmol = [e["free_energy"] for e in entries]
         df = pd.DataFrame(
             {
                 "temperature_K": [e["temperature"] for e in entries],
-                "free_energy_kJ_per_mol": [e["free_energy"] for e in entries],
+                "free_energy_kJ_per_mol": free_kjmol,
+                "free_energy_eV": [f / EV_TO_KJ_MOL for f in free_kjmol],
                 "entropy_J_per_K_per_mol": [e["entropy"] for e in entries],
                 "heat_capacity_J_per_K_per_mol": [e["heat_capacity"] for e in entries],
             }
@@ -811,12 +843,14 @@ def phonopy_band_plot(opt_folder_path):
     ) is None:
         return None
 
-    band_yaml = Path(phon / "band.yaml")
-    if not band_yaml.exists():
+    if not (phon / "band.yaml").exists():
         print("ERROR: phonopy did not produce band.yaml.")
         return None
 
-    band_pdf = Path(phon / "band.pdf")
+    # tuck the outputs (and the CSV built from them) into analysis/
+    analysis_dir = _relocate_to_analysis(phon, ["band.yaml", "band.pdf"])
+    band_yaml = analysis_dir / "band.yaml"
+    band_pdf = analysis_dir / "band.pdf"
     plot_note = f" Plot saved to {band_pdf}." if band_pdf.exists() else ""
     csv_path = _band_yaml_to_csv(band_yaml)
     csv_note = f" CSV written to {csv_path}." if csv_path else ""
@@ -840,12 +874,13 @@ def phonopy_dos_plot(opt_folder_path, mesh=(20, 20, 20)):
     ) is None:
         return None
 
-    dos_dat = Path(phon / "total_dos.dat")
-    if not dos_dat.exists():
+    if not (phon / "total_dos.dat").exists():
         print("ERROR: phonopy did not produce total_dos.dat.")
         return None
 
-    dos_pdf = Path(phon / "total_dos.pdf")
+    analysis_dir = _relocate_to_analysis(phon, ["total_dos.dat", "total_dos.pdf"])
+    dos_dat = analysis_dir / "total_dos.dat"
+    dos_pdf = analysis_dir / "total_dos.pdf"
     plot_note = f" Plot saved to {dos_pdf}." if dos_pdf.exists() else ""
     csv_path = _dat_to_csv(dos_dat)
     csv_note = f" CSV written to {csv_path}." if csv_path else ""
@@ -870,13 +905,16 @@ def phonopy_pdos_plot(opt_folder_path, mesh=(20, 20, 20)):
     ) is None:
         return None
 
-    pdos_dat = Path(phon / "projected_dos.dat")
-    if not pdos_dat.exists():
+    if not (phon / "projected_dos.dat").exists():
         print("ERROR: phonopy did not produce projected_dos.dat.")
         return None
 
     # phonopy saves the projected-DOS plot to partial_dos.pdf
-    pdos_pdf = Path(phon / "partial_dos.pdf")
+    analysis_dir = _relocate_to_analysis(
+        phon, ["projected_dos.dat", "partial_dos.pdf"]
+    )
+    pdos_dat = analysis_dir / "projected_dos.dat"
+    pdos_pdf = analysis_dir / "partial_dos.pdf"
     plot_note = f" Plot saved to {pdos_pdf}." if pdos_pdf.exists() else ""
     csv_path = _dat_to_csv(pdos_dat)
     csv_note = f" CSV written to {csv_path}." if csv_path else ""
@@ -912,17 +950,21 @@ def phonopy_band_dos_plot(opt_folder_path, mesh=(20, 20, 20), projected=False):
     ) is None:
         return None
 
-    band_dos_pdf = Path(phon / "band_dos.pdf")
-    if not band_dos_pdf.exists():
+    if not (phon / "band_dos.pdf").exists():
         print("ERROR: phonopy did not produce band_dos.pdf.")
         return None
 
-    # export whichever data files phonopy produced alongside the combined plot
-    if (phon / "band.yaml").exists():
-        _band_yaml_to_csv(phon / "band.yaml")
-    dos_dat = phon / ("projected_dos.dat" if projected else "total_dos.dat")
-    if dos_dat.exists():
-        _dat_to_csv(dos_dat)
+    # collect the combined plot and whichever data files phonopy produced, then
+    # export the CSVs from their new home in analysis/
+    dos_name = "projected_dos.dat" if projected else "total_dos.dat"
+    analysis_dir = _relocate_to_analysis(
+        phon, ["band_dos.pdf", "band.yaml", dos_name]
+    )
+    band_dos_pdf = analysis_dir / "band_dos.pdf"
+    if (analysis_dir / "band.yaml").exists():
+        _band_yaml_to_csv(analysis_dir / "band.yaml")
+    if (analysis_dir / dos_name).exists():
+        _dat_to_csv(analysis_dir / dos_name)
 
     print(f"Combined band structure + DOS plot saved to {band_dos_pdf}. CSVs written.")
     return band_dos_pdf
@@ -945,17 +987,380 @@ def phonopy_thermal_properties(opt_folder_path, mesh=(20, 20, 20)):
     ) is None:
         return None
 
-    thermal_yaml = Path(phon / "thermal_properties.yaml")
-    if not thermal_yaml.exists():
+    if not (phon / "thermal_properties.yaml").exists():
         print("ERROR: phonopy did not produce thermal_properties.yaml.")
         return None
 
-    thermal_pdf = Path(phon / "thermal_properties.pdf")
+    analysis_dir = _relocate_to_analysis(
+        phon, ["thermal_properties.yaml", "thermal_properties.pdf"]
+    )
+    thermal_yaml = analysis_dir / "thermal_properties.yaml"
+    thermal_pdf = analysis_dir / "thermal_properties.pdf"
     plot_note = f" Plot saved to {thermal_pdf}." if thermal_pdf.exists() else ""
     csv_path = _thermal_yaml_to_csv(thermal_yaml)
     csv_note = f" CSV written to {csv_path}." if csv_path else ""
     print(f"Thermal properties written to {thermal_yaml}.{plot_note}{csv_note}")
     return thermal_yaml
+
+
+def _read_thermal_properties(thermal_yaml):
+    """Read ``(temperatures, free_energies_kJ_per_mol, natom)`` from a phonopy
+    ``thermal_properties.yaml``.
+
+    The free energy is per the cell of ``natom`` atoms that phonopy normalised
+    to. Returns ``(None, None, None)`` on failure.
+    """
+    try:
+        import yaml
+
+        with open(thermal_yaml, "r") as handle:
+            data = yaml.safe_load(handle)
+        entries = data.get("thermal_properties", [])
+        natom = data.get("natom")
+        if not entries or not natom:
+            return None, None, None
+        temps = [e["temperature"] for e in entries]
+        free = [e["free_energy"] for e in entries]
+        return temps, free, int(natom)
+    except Exception as exc:
+        print(f"(could not read {Path(thermal_yaml).name}: {exc})")
+        return None, None, None
+
+
+def plot_lattice_free_energy(opt_folder_path):
+    """Plot total free energy vs temperature = lattice energy + vibrational F(T).
+
+    Combines the static lattice energy per formula unit (from the gas/crystal
+    optimisations, see :mod:`gogophono.tools.lattice_energy`) with the harmonic
+    vibrational Helmholtz free energy ``F_vib(T)`` from the phonon calculation::
+
+        F(T) = E_lattice + F_vib(T)
+
+    Both are expressed per formula unit in eV. ``F_vib`` is extensive, so
+    phonopy's per-cell value is rescaled to the formula unit using its own
+    ``natom`` and the crystal's atoms-per-formula-unit - this avoids any
+    primitive/unit-cell ambiguity. The vibrational term includes the zero-point
+    energy (``F_vib`` at ``T=0``), so the curve starts above the static lattice
+    energy and the two diverge with temperature. Note this adds the *crystal's*
+    vibrational contribution and does not subtract a gas-phase vibrational term.
+
+    Needs both the thermal properties (analysis -> thermodynamics -> thermal
+    properties) and a computable lattice energy (a molecular crystal with
+    completed gas references). Writes ``lattice_free_energy.csv`` and ``.pdf`` into
+    ``analysis/``. Returns the csv path, or None.
+    """
+    phon = _phon_folder(opt_folder_path)
+    analysis_dir = phon / "analysis"
+    thermal_yaml = analysis_dir / "thermal_properties.yaml"
+    if not thermal_yaml.exists():
+        # tolerate a pre-relocation layout (thermal file left in the phon folder)
+        legacy = phon / "thermal_properties.yaml"
+        if legacy.exists():
+            thermal_yaml = legacy
+    if not thermal_yaml.exists():
+        print(
+            "No thermal_properties.yaml found. Run 'Thermal properties' in the "
+            "analysis thermodynamics menu first."
+        )
+        return None
+
+    temps, free_kjmol, natom = _read_thermal_properties(thermal_yaml)
+    if temps is None:
+        return None
+
+    from gogophono.tools import lattice_energy as le
+    from gogophono.tools.lattice_energy import EV_TO_KJ_MOL
+
+    struct_dir = Path(opt_folder_path).parent
+    res = le.lattice_energy_for_structure(struct_dir)
+    if res.get("error"):
+        print(
+            f"Cannot combine: the lattice energy is not available "
+            f"({res['error']}). This plot needs a molecular crystal with "
+            "completed gas-phase reference optimisations."
+        )
+        return None
+    if res.get("critical_mismatches"):
+        print(
+            "WARNING: energy-critical INCAR parameters differ between the crystal "
+            "and its gas references, so the lattice energy - and this combined "
+            "free energy - is UNRELIABLE. See 'Compute lattice energies' for the "
+            "specific mismatches."
+        )
+
+    import numpy as np
+
+    fu_atoms = res["n_atoms_cell"] / res["z_fu"]
+    e_latt = res["e_latt_ev"]  # eV per formula unit
+    # per-formula-unit vibrational free energy (F_vib is extensive in atoms, so
+    # scale phonopy's natom-atom cell down to one formula unit)
+    f_vib_ev = (np.asarray(free_kjmol) / EV_TO_KJ_MOL) * (fu_atoms / natom)
+    f_total = e_latt + f_vib_ev
+
+    analysis_dir.mkdir(parents=True, exist_ok=True)
+    df = pd.DataFrame(
+        {
+            "temperature_K": temps,
+            "E_lattice_eV_per_fu": e_latt,
+            "F_vib_eV_per_fu": f_vib_ev,
+            "F_total_eV_per_fu": f_total,
+            "F_total_kJ_per_mol_per_fu": f_total * EV_TO_KJ_MOL,
+        }
+    )
+    csv_path = analysis_dir / "lattice_free_energy.csv"
+    df.to_csv(csv_path, index=False)
+
+    # plot F_total(T), with the static lattice energy drawn in for reference
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(7, 5))
+    ax.plot(temps, f_total, "-", color="C0", label="E_lattice + F_vib(T)")
+    ax.axhline(e_latt, color="grey", ls="--", lw=0.9, label="E_lattice (static)")
+    ax.set_xlabel("Temperature (K)")
+    ax.set_ylabel("Free energy (eV / formula unit)")
+    ax.set_title(f"Lattice free energy: {struct_dir.name}")
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    pdf_path = analysis_dir / "lattice_free_energy.pdf"
+    fig.savefig(pdf_path)
+    plt.close(fig)
+
+    zpe = float(f_vib_ev[0]) if len(f_vib_ev) else 0.0
+    print(
+        f"Lattice free energy vs T written to {csv_path} and {pdf_path}.\n"
+        f"  E_lattice = {e_latt:.4f} eV/fu; ZPE (F_vib at T=0) = {zpe:.4f} eV/fu; "
+        f"F(0 K) = {e_latt + zpe:.4f} eV/fu.\n"
+        f"  (F_vib rescaled from phonopy's {natom}-atom cell to "
+        f"{fu_atoms:.3g} atoms/formula unit.)"
+    )
+    return csv_path
+
+
+def _crystal_static_energy_and_natoms(opt_folder_path):
+    """``(final static energy in eV, atom count)`` for a completed crystal opt.
+
+    The energy is read from the OUTCAR of the last restart cycle (``Opt-NNN``),
+    the atom count from ``POSCAR.Opt``. Either element is ``None`` if unavailable.
+    """
+    opt = Path(opt_folder_path)
+    outcar = None
+    for cycle in sorted(opt.glob("Opt-*"), reverse=True):
+        candidate = cycle / "OUTCAR"
+        if candidate.is_file():
+            outcar = candidate
+            break
+    if outcar is None and (opt / "OUTCAR").is_file():
+        outcar = opt / "OUTCAR"
+    energy = vp.read_outcar_energy(outcar) if outcar else None
+
+    poscar = opt / "POSCAR.Opt"
+    if not poscar.is_file():
+        poscar = opt / "POSCAR"
+    natoms = None
+    if poscar.is_file():
+        try:
+            # VASP5 line 7 (0-indexed 6) holds the per-species atom counts
+            lines = poscar.read_text().splitlines()
+            natoms = sum(int(tok) for tok in lines[6].split())
+        except Exception:
+            natoms = None
+    return energy, natoms
+
+
+def compare_polymorph_free_energies(opt_folder_paths, output_dir=None):
+    """Compare F(T) = E_crystal + F_vib(T) across polymorphs and find the
+    stability crossover (transition) temperature(s).
+
+    For polymorphs of one compound the gas reference is identical and cancels in
+    the difference, so this deliberately does NOT use the lattice energy: it adds
+    each crystal's static electronic energy to its own harmonic vibrational free
+    energy and works entirely *per atom*. Per-atom (rather than per formula unit)
+    needs no stoichiometry, and because both polymorphs are the same compound the
+    crossover temperature is unchanged by the choice of normalisation.
+
+    A crossover in the overlapping temperature range means the pair/set is
+    enantiotropic (the stability order reverses); none means monotropic. Writes
+    ``polymorph_free_energy.csv`` and ``.pdf`` to ``output_dir`` (default
+    ``./polymorph_comparison``). Returns the csv path, or None.
+
+    Each path is an optimised crystal folder whose phonon thermal properties have
+    already been computed (analysis -> thermodynamics -> thermal properties).
+    """
+    import numpy as np
+    from gogophono.tools.lattice_energy import EV_TO_KJ_MOL, ENERGY_CRITICAL_TAGS
+
+    data = []
+    for opt in opt_folder_paths:
+        opt = Path(opt)
+        label = opt.parent.name  # the structure folder name
+        energy, natoms = _crystal_static_energy_and_natoms(opt)
+        if energy is None or not natoms:
+            print(f"Skipping {label}: no completed crystal energy/atom count in {opt}.")
+            continue
+        phon = _phon_folder(opt)
+        thermal_yaml = phon / "analysis" / "thermal_properties.yaml"
+        if not thermal_yaml.exists():
+            legacy = phon / "thermal_properties.yaml"
+            if legacy.exists():
+                thermal_yaml = legacy
+        if not thermal_yaml.exists():
+            print(
+                f"Skipping {label}: no thermal_properties.yaml "
+                "(run thermal properties for it first)."
+            )
+            continue
+        temps, free_kjmol, natom = _read_thermal_properties(thermal_yaml)
+        if temps is None:
+            print(f"Skipping {label}: could not read its thermal properties.")
+            continue
+        # per-atom Helmholtz free energy in eV: electronic (per crystal-cell atom)
+        # plus vibrational (per phonopy-cell atom); both are per atom of the same
+        # material, so the sum is consistent regardless of any primitive reduction
+        f_per_atom = energy / natoms + (
+            np.asarray(free_kjmol) / EV_TO_KJ_MOL
+        ) / natom
+        incar = {}
+        if (opt / "INCAR").is_file():
+            try:
+                incar = vp.parse_incar(opt / "INCAR")
+            except Exception:
+                incar = {}
+        data.append(
+            {"label": label, "T": np.asarray(temps, float), "F": f_per_atom, "incar": incar}
+        )
+
+    if len(data) < 2:
+        print(
+            "Need at least two structures with both a crystal energy and thermal "
+            "properties to compare."
+        )
+        return None
+
+    # make legend/column labels unique if two folders share a name
+    seen = {}
+    for d in data:
+        base = d["label"]
+        n = seen.get(base, 0)
+        seen[base] = n + 1
+        if n:
+            d["label"] = f"{base}#{n + 1}"
+    labels = [d["label"] for d in data]
+
+    # energy-critical INCAR consistency: a static-energy difference between
+    # polymorphs is only meaningful if these match (see the lattice-energy tags)
+    ref_incar = data[0]["incar"]
+    for d in data[1:]:
+        diffs = [
+            tag
+            for tag in ENERGY_CRITICAL_TAGS
+            if ref_incar.get(tag) != d["incar"].get(tag)
+        ]
+        if diffs:
+            print(
+                f"WARNING: {d['label']} differs from {labels[0]} in energy-critical "
+                f"INCAR tag(s): {', '.join(diffs)}. The static energy difference "
+                "between polymorphs is only meaningful if these match."
+            )
+
+    # common temperature window and grid (phonopy's own T points within overlap)
+    t_min = max(d["T"][0] for d in data)
+    t_max = min(d["T"][-1] for d in data)
+    if t_max <= t_min:
+        print("The thermal-property temperature ranges do not overlap; cannot compare.")
+        return None
+    t0 = data[0]["T"]
+    grid = t0[(t0 >= t_min) & (t0 <= t_max)]
+    if grid.size < 2:
+        print("Too few overlapping temperature points to compare.")
+        return None
+    free = np.vstack([np.interp(grid, d["T"], d["F"]) for d in data])  # (n, nT) eV/atom
+
+    # most stable (lowest F) at each temperature, and the switch temperatures
+    winner = np.argmin(free, axis=0)
+    ref = int(winner[0])  # most stable at the lowest temperature
+    switches = []
+    for i in range(grid.size - 1):
+        a, b = int(winner[i]), int(winner[i + 1])
+        if a == b:
+            continue
+        d0 = free[a, i] - free[b, i]
+        d1 = free[a, i + 1] - free[b, i + 1]
+        t_cross = (
+            grid[i]
+            if d1 == d0
+            else grid[i] + (grid[i + 1] - grid[i]) * (-d0) / (d1 - d0)
+        )
+        switches.append((float(t_cross), labels[a], labels[b]))
+
+    # delta F relative to the low-T most stable structure, in meV/atom
+    d_free_mev = (free - free[ref]) * 1000.0
+
+    # ---- CSV ----
+    out_dir = Path(output_dir) if output_dir else Path.cwd() / "polymorph_comparison"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    table = {"temperature_K": grid}
+    for i, lab in enumerate(labels):
+        table[f"F_{lab}_eV_per_atom"] = free[i]
+    for i, lab in enumerate(labels):
+        table[f"dF_{lab}_meV_per_atom"] = d_free_mev[i]
+    csv_path = out_dir / "polymorph_free_energy.csv"
+    pd.DataFrame(table).to_csv(csv_path, index=False)
+
+    # ---- plot: absolute F/atom (top) and dF vs reference (bottom) ----
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 9), sharex=True)
+    for i, lab in enumerate(labels):
+        ax1.plot(grid, free[i], label=lab)
+    ax1.set_ylabel("F = E_crystal + F_vib  (eV / atom)")
+    ax1.set_title("Polymorph free energy vs temperature")
+    ax1.grid(True, alpha=0.3)
+    ax1.legend(fontsize=8)
+
+    for i, lab in enumerate(labels):
+        ax2.plot(grid, d_free_mev[i], label=lab)
+    ax2.axhline(0.0, color="grey", ls="--", lw=0.9)
+    y_top = ax2.get_ylim()[1]
+    for t_cross, _, _ in switches:
+        ax2.axvline(t_cross, color="k", ls=":", lw=0.8)
+        ax2.text(t_cross, y_top, f" {t_cross:.0f} K", rotation=90, va="top",
+                 ha="left", fontsize=8)
+    ax2.set_xlabel("Temperature (K)")
+    ax2.set_ylabel(f"delta F vs {labels[ref]}  (meV / atom)")
+    ax2.grid(True, alpha=0.3)
+    ax2.legend(fontsize=8)
+    fig.tight_layout()
+    pdf_path = out_dir / "polymorph_free_energy.pdf"
+    fig.savefig(pdf_path)
+    plt.close(fig)
+
+    # ---- report ----
+    print(f"\n--- Polymorph free-energy comparison ({len(data)} structures) ---")
+    print("Per atom, F(T) = E_crystal + F_vib(T) (gas-independent - valid for")
+    print("relative stability; not an absolute free energy).")
+    print(f"Most stable at {grid[0]:.0f} K: {labels[ref]}")
+    if not switches:
+        print(
+            f"No stability crossover between {grid[0]:.0f} and {grid[-1]:.0f} K: "
+            "MONOTROPIC over this range (the order does not reverse)."
+        )
+    else:
+        print("Stability crossover(s) found -> ENANTIOTROPIC:")
+        for t_cross, a, b in switches:
+            print(
+                f"  T ~ {t_cross:.1f} K: {b} becomes more stable than {a} above "
+                "this temperature."
+            )
+    print(f"Data written to {csv_path}")
+    print(f"Plot written to {pdf_path}")
+    return csv_path
 
 
 def phonopy_irreps(opt_folder_path, qpoint=(0, 0, 0)):
@@ -979,11 +1384,12 @@ def phonopy_irreps(opt_folder_path, qpoint=(0, 0, 0)):
     ) is None:
         return None
 
-    irreps_yaml = Path(phon / "irreps.yaml")
-    if not irreps_yaml.exists():
+    if not (phon / "irreps.yaml").exists():
         print("ERROR: phonopy did not produce irreps.yaml.")
         return None
 
+    analysis_dir = _relocate_to_analysis(phon, ["irreps.yaml"])
+    irreps_yaml = analysis_dir / "irreps.yaml"
     print(f"Irreducible representations written to {irreps_yaml}.")
     return irreps_yaml
 
@@ -1652,6 +2058,10 @@ def phonopy_qha_process(opt_folder_path, mesh=(20, 20, 20)):
     with open(ev_path, "w") as ev_file:
         for volume, energy in ev_rows:
             ev_file.write(f"{volume:.8f} {energy:.8f}\n")
+    # also as CSV for downstream analysis (the .dat is what phonopy-qha reads)
+    pd.DataFrame(ev_rows, columns=["volume_Ang3", "energy_eV"]).to_csv(
+        qha_folder / "e-v.csv", index=False
+    )
 
     cmd = [
         "phonopy-qha",

@@ -454,6 +454,8 @@ def lattice_energy_for_structure(struct_dir):
             "e_crystal": e_crystal,
             "e_cell": e_cell,
             "z_fu": z_fu,
+            "crystal_comp": crystal_comp,
+            "n_atoms_cell": sum(crystal_comp.values()),
             "e_latt_ev": e_per_fu,
             "e_latt_kjmol": e_per_fu * EV_TO_KJ_MOL,
             "species": species_rows,

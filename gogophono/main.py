@@ -47,6 +47,8 @@ from gogophono.phonopy_calcs.phonopy_process import (
     phonopy_pdos_plot,
     phonopy_band_dos_plot,
     phonopy_thermal_properties,
+    plot_lattice_free_energy,
+    compare_polymorph_free_energies,
     phonopy_irreps,
     report_band_gap,
     phonopy_born_submit,
@@ -997,6 +999,7 @@ def analysis_thermo_menu(opt_path):
         print("\n--- Analysis: Thermodynamics ---")
         print("1. Thermal properties (F, S, Cv vs T)")
         print("2. QHA results summary (collate outputs + locate plots)")
+        print("3. Lattice free energy vs T (E_lattice + vibrational F)")
         print("0. Back to analysis menu")
         print(f"\nOptimised calc path = {opt_path}")
 
@@ -1012,6 +1015,12 @@ def analysis_thermo_menu(opt_path):
                 print("Collating QHA results:")
                 # reads the phonopy-qha outputs produced by the QHA stage
                 report_qha_results(opt_path)
+                pause()
+            case "3":
+                print("Plotting lattice free energy vs temperature:")
+                # combines the static lattice energy with the harmonic
+                # vibrational free energy F_vib(T); needs both to be available
+                plot_lattice_free_energy(opt_path)
                 pause()
             case "0":
                 break
@@ -1045,7 +1054,8 @@ def analysis_menu():
         print("4. Irreducible representations")
         print("5. Mode Grueneisen parameters")
         print("6. Compute lattice energies")
-        print("7. ZT plots (WIP)")
+        print("7. Compare polymorph free energies vs temperature")
+        print("8. ZT plots (WIP)")
         print("0. Return to main menu")
 
         if opt_exists:
@@ -1102,6 +1112,29 @@ def analysis_menu():
                 lattice_energy.report_lattice_energies(parent_dir)
                 pause()
             case "7":
+                print("Compare polymorph free energies vs temperature:")
+                print(
+                    "Select two or more optimised crystal folders (each with a "
+                    "completed phonon thermal-properties run)."
+                )
+                poly_paths = []
+                while True:
+                    d = get_valid_dir(
+                        f"Optimised folder for polymorph {len(poly_paths) + 1}"
+                    )
+                    if d is None:
+                        if not get_confirm("Path not found. Try again? (y/n): "):
+                            break
+                        continue
+                    poly_paths.append(d)
+                    if not get_confirm("Add another polymorph to compare? (y/n): "):
+                        break
+                if len(poly_paths) < 2:
+                    print("Need at least two structures to compare.")
+                else:
+                    compare_polymorph_free_energies(poly_paths)
+                pause()
+            case "8":
                 print("ZT plots: ")
                 # Run ZT plotting scripts
             case "0":
