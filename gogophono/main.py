@@ -221,11 +221,11 @@ def convergence_menu():
         print("6. Plot convergence curves")
         print("7. Resume / resubmit an incomplete convergence test")
         print("8. Export chosen convergence parameters (CSV)")
-        print("0. Return to main menu \n")
+        print("q. Return to main menu \n")
         # print values for cutoffs for reference
         print(f"k-points threshold = {threshold_k} kbar")
         print(f"Planewave cutoff = {threshold_cut} meV per atom\n")
-        choice = input("\nChoose a convergence option: ")
+        choice = input("\nChoose a convergence option: ").strip().lower()
 
         match choice:
             case "1":
@@ -310,7 +310,7 @@ def convergence_menu():
                     continue
                 export_convergence_summary(conv_dir)
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in convergence menu.")
@@ -330,10 +330,10 @@ def optimisation_diagnostics_menu():
         print("1. Relaxation sanity check")
         print("2. Unsymmetrised force / drift check (ISYM=0 static)")
         print("3. Plot ionic convergence trajectory")
-        print("0. Back to optimisation menu")
+        print("q. Back to optimisation menu")
         print(f"\nOptimised folder = {opt_path}")
 
-        choice = input("\nChoose a diagnostic: ")
+        choice = input("\nChoose a diagnostic: ").strip().lower()
 
         match choice:
             case "1":
@@ -357,7 +357,7 @@ def optimisation_diagnostics_menu():
                 print("Plot ionic convergence trajectory:")
                 plot_ionic_trajectory(opt_path)
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in diagnostics menu.")
@@ -395,7 +395,7 @@ def optimisation_menu():
         print("6. Reoptimise with new parameters")
         print("7. Restart a stalled optimisation (continue from CONTCAR)")
         print("8. Diagnostics (sanity check / unsymmetrised drift / trajectory)")
-        print("0. Return to main menu \n")
+        print("q. Return to main menu \n")
 
         if conv_loaded:
             # print values for cutoffs for reference
@@ -408,7 +408,7 @@ def optimisation_menu():
             print(f"\nNO CONVERGENCE DATA FOUND IN SELECTED PATH {convergence_path}")
             print("PLEASE SELECT A FOLDER CONTAINING A COMPLETED CONVERGENCE TEST.")
 
-        choice = input("\nChoose an optimisation option: ")
+        choice = input("\nChoose an optimisation option: ").strip().lower()
 
         match choice:
             # choose path to read converged files
@@ -519,7 +519,7 @@ def optimisation_menu():
                 pause()
             case "8":
                 optimisation_diagnostics_menu()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in optimisation menu.")
@@ -546,12 +546,12 @@ def phonopy_born_menu(opt_path, dry_run=False):
         print("2. Submit BORN/dielectric calculation")
         print("3. Generate BORN file")
         print("4. Compute POP frequency (for AMSET)")
-        print("0. Back to phonopy menu")
+        print("q. Back to phonopy menu")
         if dry_run:
             print("\n[DRY RUN] option 2 will prepare inputs but NOT submit.")
         print(f"\nOptimised calc path = {opt_path}")
 
-        choice = input("\nChoose BORN option: ")
+        choice = input("\nChoose BORN option: ").strip().lower()
 
         match choice:
             case "1":
@@ -587,7 +587,7 @@ def phonopy_born_menu(opt_path, dry_run=False):
                 # Gamma-point modes; needs FORCE_SETS and the BORN file
                 phonopy_pop_frequency(opt_path)
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in BORN menu.")
@@ -605,12 +605,12 @@ def phonopy_qha_menu(opt_path, opt_exists, dry_run=False):
         print("1. Set up volumes & submit energy calcs")
         print("2. Set up & submit phonons for each volume")
         print("3. Process results & run QHA analysis")
-        print("0. Back to phonopy menu")
+        print("q. Back to phonopy menu")
         if dry_run:
             print("\n[DRY RUN] stages 1-2 will prepare inputs but NOT submit.")
         print(f"\nOptimised calc path = {opt_path}")
 
-        choice = input("\nChoose QHA option: ")
+        choice = input("\nChoose QHA option: ").strip().lower()
 
         match choice:
             case "1":
@@ -644,7 +644,7 @@ def phonopy_qha_menu(opt_path, opt_exists, dry_run=False):
                 mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
                 phonopy_qha_process(opt_path, (mesh, mesh, mesh))
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in QHA menu.")
@@ -663,12 +663,12 @@ def phonopy_force_menu(opt_path, opt_exists, dry_run=False):
         print("2. Submit force calculations")
         print("3. Create force sets")
         print("4. Write force constants (FORCE_CONSTANTS + hdf5)")
-        print("0. Back to phonopy menu")
+        print("q. Back to phonopy menu")
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
         print(f"\nOptimised calc path = {opt_path}")
 
-        choice = input("\nChoose force-generation option: ")
+        choice = input("\nChoose force-generation option: ").strip().lower()
 
         match choice:
             case "1":
@@ -727,7 +727,7 @@ def phonopy_force_menu(opt_path, opt_exists, dry_run=False):
                 # tools read
                 phonopy_force_constants(opt_path)
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in force-generation menu.")
@@ -741,10 +741,10 @@ def phonopy_checks_menu(opt_path):
         clear_screen()
         print("\n--- Phonopy: Checks ---")
         print("1. Phonon stability check (imaginary modes)")
-        print("0. Back to phonopy menu")
+        print("q. Back to phonopy menu")
         print(f"\nOptimised calc path = {opt_path}")
 
-        choice = input("\nChoose a check: ")
+        choice = input("\nChoose a check: ").strip().lower()
 
         match choice:
             case "1":
@@ -754,7 +754,7 @@ def phonopy_checks_menu(opt_path):
                 mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
                 phonopy_stability_check(opt_path, (mesh, mesh, mesh))
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in checks menu.")
@@ -787,7 +787,7 @@ def phonopy_menu():
         print("5. BORN / dielectric & POP frequency (optional - polar/insulating)")
         print("6. Quasi-harmonic approximation (QHA)")
         print(f"D. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
-        print("0. Return to main menu")
+        print("q. Return to main menu")
 
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
@@ -799,7 +799,7 @@ def phonopy_menu():
             print(f"\nNO OPTIMISED STRUCTURE FOUND IN SELECTED PATH {opt_path}")
             print("PLEASE SELECT A FOLDER CONTAINING A COMPLETED OPTIMISATION TEST.")
 
-        choice = input("\nChoose phonopy option: ")
+        choice = input("\nChoose phonopy option: ").strip().lower()
 
         match choice:
             case "1":
@@ -829,11 +829,11 @@ def phonopy_menu():
                 phonopy_born_menu(opt_path, dry_run)
             case "6":
                 phonopy_qha_menu(opt_path, opt_exists, dry_run)
-            case "d" | "D":
+            case "d":
                 dry_run = not dry_run
                 print(f"Dry-run mode {'ON' if dry_run else 'OFF'}.")
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in phonopy menu.")
@@ -850,8 +850,8 @@ def phono3py_menu():
         print("4. Wigner corrections.")
         print("5. Lifetime calculations.")
         print("6. JDOS and weighted JDOS calculation.")
-        print("0. Return to main menu")
-        choice = input("\nChoose a phono3py option: ")
+        print("q. Return to main menu")
+        choice = input("\nChoose a phono3py option: ").strip().lower()
 
         match choice:
             case "1":
@@ -877,7 +877,7 @@ def phono3py_menu():
             case "6":
                 print("JDOS / weighted JDOS.")
                 # placeholder - will need to discuss
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in phono3py menu.")
@@ -894,8 +894,8 @@ def amset_menu():
         print("4. Dielectric calculation.")
         print("5. Convergence run.")
         print("6. Production run.")
-        print("0. Return to main menu")
-        choice = input("\nChoose an amset menu option: ")
+        print("q. Return to main menu")
+        choice = input("\nChoose an amset menu option: ").strip().lower()
 
         match choice:
             case "1":
@@ -924,7 +924,7 @@ def amset_menu():
                 print("Production run.")
                 # rerun with converged choice
                 # also use tighter spacing
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in amset menu.")
@@ -943,11 +943,11 @@ def analysis_plots_menu(opt_path):
         print("3. Projected DOS (PDOS)")
         print("4. Band structure + DOS/PDOS")
         print("5. All plots (band + DOS + PDOS + band/DOS)")
-        print("0. Back to analysis menu")
+        print("q. Back to analysis menu")
         print("\n(each plot also writes a CSV of its data)")
         print(f"\nOptimised calc path = {opt_path}")
 
-        choice = input("\nChoose a plot: ")
+        choice = input("\nChoose a plot: ").strip().lower()
 
         match choice:
             case "1":
@@ -984,7 +984,7 @@ def analysis_plots_menu(opt_path):
                 phonopy_pdos_plot(opt_path, (mesh, mesh, mesh))
                 phonopy_band_dos_plot(opt_path, (mesh, mesh, mesh), projected)
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in plots menu.")
@@ -1000,10 +1000,10 @@ def analysis_thermo_menu(opt_path):
         print("1. Thermal properties (F, S, Cv vs T)")
         print("2. QHA results summary (collate outputs + locate plots)")
         print("3. Lattice free energy vs T (E_lattice + vibrational F)")
-        print("0. Back to analysis menu")
+        print("q. Back to analysis menu")
         print(f"\nOptimised calc path = {opt_path}")
 
-        choice = input("\nChoose an option: ")
+        choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
             case "1":
@@ -1022,7 +1022,7 @@ def analysis_thermo_menu(opt_path):
                 # vibrational free energy F_vib(T); needs both to be available
                 plot_lattice_free_energy(opt_path)
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in thermodynamics menu.")
@@ -1056,7 +1056,7 @@ def analysis_menu():
         print("6. Compute lattice energies")
         print("7. Compare polymorph free energies vs temperature")
         print("8. ZT plots (WIP)")
-        print("0. Return to main menu")
+        print("q. Return to main menu")
 
         if opt_exists:
             # print path for reference
@@ -1065,7 +1065,7 @@ def analysis_menu():
             print(f"\nNO OPTIMISED STRUCTURE FOUND IN SELECTED PATH {opt_path}")
             print("PLEASE SELECT A FOLDER CONTAINING A COMPLETED OPTIMISATION.")
 
-        choice = input("\nChoose analysis option: ")
+        choice = input("\nChoose analysis option: ").strip().lower()
 
         match choice:
             case "1":
@@ -1137,7 +1137,7 @@ def analysis_menu():
             case "8":
                 print("ZT plots: ")
                 # Run ZT plotting scripts
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in analysis menu.")
@@ -1153,8 +1153,8 @@ def vasp_checks_menu():
         print("1. Check POSCAR for errors")
         print("2. Check INCAR for errors")
         print("3. Check KPOINTS")
-        print("0. Back to tools menu")
-        choice = input("\nChoose a file to check: ")
+        print("q. Back to tools menu")
+        choice = input("\nChoose a file to check: ").strip().lower()
 
         match choice:
             case "1":
@@ -1181,7 +1181,7 @@ def vasp_checks_menu():
                 else:
                     print("KPOINTS does not exist.")
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in VASP checks menu.")
@@ -1198,8 +1198,8 @@ def tools_menu():
         print("4. Inspect a structure (formula, cell, symmetry, supercell)")
         print("5. Compare two structures")
         print("6. Clean calculation directory (reclaim disk)")
-        print("0. Return to main menu")
-        choice = input("\nChoose a tools menu option: ")
+        print("q. Return to main menu")
+        choice = input("\nChoose a tools menu option: ").strip().lower()
 
         match choice:
             case "1":
@@ -1254,7 +1254,7 @@ def tools_menu():
                 else:
                     print("Nothing deleted.")
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in tools menu.")
@@ -1273,8 +1273,8 @@ def workflow_convergence_menu():
         print("1. Batch convergence calc CIFs")
         print("2. Batch convergence calc POSCARs")
         print("3. Batch compute convergence thresholds")
-        print("0. Back to workflow menu")
-        choice = input("\nChoose an option: ")
+        print("q. Back to workflow menu")
+        choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
             case "1":
@@ -1338,7 +1338,7 @@ def workflow_convergence_menu():
                     parent_dir, safe_mode, threshold_cut, threshold_k
                 )
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in workflow convergence menu.")
@@ -1356,8 +1356,8 @@ def workflow_optimisation_menu():
         print("2. Batch reoptimisation of optimised calcs")
         print("3. Batch gas conformer calculation")
         print("4. Batch reoptimisation of gas conformers")
-        print("0. Back to workflow menu")
-        choice = input("\nChoose an option: ")
+        print("q. Back to workflow menu")
+        choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
             case "1":
@@ -1494,7 +1494,7 @@ def workflow_optimisation_menu():
                     resources,
                 )
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in workflow optimisation menu.")
@@ -1507,8 +1507,8 @@ def workflow_phonon_menu():
         print("\n--- Workflow: Batch Phonons ---")
         print("1. Batch phonopy setup + force calcs")
         print("2. Batch force sets + force constants")
-        print("0. Back to workflow menu")
-        choice = input("\nChoose an option: ")
+        print("q. Back to workflow menu")
+        choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
             case "1":
@@ -1573,7 +1573,7 @@ def workflow_phonon_menu():
                 # runs phonopy locally (no HPC submission), so no resource prompt
                 workflow.batch_force_constants(parent_dir)
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in workflow phonon menu.")
@@ -1640,8 +1640,8 @@ def workflow_analysis_menu():
         print("7. Batch POP frequencies (for AMSET)")
         print("8. Batch ALL plots + thermal properties")
         print("9. Batch lattice energies")
-        print("0. Back to workflow menu")
-        choice = input("\nChoose an option: ")
+        print("q. Back to workflow menu")
+        choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
             case "1":
@@ -1693,7 +1693,7 @@ def workflow_analysis_menu():
                     continue
                 lattice_energy.report_lattice_energies(parent_dir)
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in workflow analysis menu.")
@@ -1707,8 +1707,8 @@ def workflow_born_menu():
         clear_screen()
         print("\n--- Workflow: Batch BORN / dielectric ---")
         print("1. Batch submit BORN/dielectric calculations")
-        print("0. Back to workflow menu")
-        choice = input("\nChoose an option: ")
+        print("q. Back to workflow menu")
+        choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
             case "1":
@@ -1734,7 +1734,7 @@ def workflow_born_menu():
                 resources = prompt_job_resources()
                 workflow.batch_born_submit(parent_dir, resources, dry_run, method)
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in workflow BORN menu.")
@@ -1750,8 +1750,8 @@ def workflow_qha_menu():
         print("1. Set up volumes & submit energy calcs")
         print("2. Set up & submit phonons for each volume")
         print("3. Process results & run QHA analysis")
-        print("0. Back to workflow menu")
-        choice = input("\nChoose an option: ")
+        print("q. Back to workflow menu")
+        choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
             case "1":
@@ -1807,7 +1807,7 @@ def workflow_qha_menu():
                 mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
                 workflow.batch_qha_process(parent_dir, (mesh, mesh, mesh))
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in workflow QHA menu.")
@@ -1829,8 +1829,8 @@ def workflow_menu():
         print("7. Batch results summary (CSV)")
         print("8. Batch cleanup (reclaim disk)")
         print("9. Check calculation progress")
-        print("0. Return to main menu")
-        choice = input("\nChoose a workflow menu option: ")
+        print("q. Return to main menu")
+        choice = input("\nChoose a workflow menu option: ").strip().lower()
 
         match choice:
             case "1":
@@ -1892,7 +1892,7 @@ def workflow_menu():
                     continue
                 status_report.report_progress(parent_dir)
                 pause()
-            case "0":
+            case "q":
                 break
             case _:
                 print("\nERROR: Invalid choice in workflow menu.")
@@ -1930,8 +1930,8 @@ def main_menu():
         )
         output_state = "silent" if output.is_silent() else "verbose"
         print(f"V. Toggle Verbose Output. Currently {output_state}.")
-        print("0. Exit")
-        choice = input("\nSelect an option by number: ").strip()
+        print("q. Exit")
+        choice = input("\nSelect an option: ").strip().lower()
 
         if choice in MAIN_MENU_ITEMS:
             MAIN_MENU_ITEMS[choice][1]()
@@ -1997,7 +1997,7 @@ def main_menu():
             new_state = "silent" if output.is_silent() else "verbose"
             print(f"Output is now {new_state}.")
             pause()
-        elif choice == "0":
+        elif choice == "q":
             print("Exiting program.")
             break
         else:
