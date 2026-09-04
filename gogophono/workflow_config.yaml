@@ -126,6 +126,12 @@ GENERIC_SLURM:
 
   hpc:
     parallel_environments: "SLURM_QUEUE_NAME"
+    # leave empty to omit the #SBATCH --qos line entirely
+    qos: ""
+
+  # no resources block: cores/nodes auto-sizing falls back to the built-in
+  # defaults in gogophono.io_menu.hpc_scripts.DEFAULT_RESOURCE_MODEL. Add one
+  # here (see csf4 above) to match this cluster's node specs.
 
   software:
     vasp_std:
@@ -137,14 +143,19 @@ GENERIC_SLURM:
     anaconda:
       executable_name: "python"
       modules: ["PATH"]
-    pot_dir: ""
+  # pot_dir is read as config["pot_dir"], so it belongs at system level - not
+  # nested under software
+  pot_dir: ""
 
 GENERIC_SGE:
   type: "SGE"
   job:
     account: "XXX"
   hpc:
+    # the SGE parallel environment to request with '#$ -pe <pe> <slots>'
     parallel_environments: "SGE_QUEUE_NAME"
+
+  # no resources block: see the note under GENERIC_SLURM above.
 
   software:
     vasp_std:
@@ -156,4 +167,6 @@ GENERIC_SGE:
     anaconda:
       executable_name: "python"
       modules: ["PATH"]
-    pot_dir: ""
+  # pot_dir is read as config["pot_dir"], so it belongs at system level - not
+  # nested under software
+  pot_dir: ""

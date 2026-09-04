@@ -83,9 +83,11 @@ if __name__ == "__main__":
         sys.exit(1)
 
     # Job-array mode: each task handles exactly one displacement, chosen by its
-    # 1-based array index (--array=1-N). Outside an array this is unset and we
-    # run every displacement serially instead.
-    task_id = os.environ.get("SLURM_ARRAY_TASK_ID")
+    # 1-based array index (SLURM --array=1-N, or SGE -t 1-N). Outside an array
+    # both are unset and we run every displacement serially instead.
+    task_id = os.environ.get("SLURM_ARRAY_TASK_ID") or os.environ.get(
+        "SGE_TASK_ID"
+    )
     if task_id is not None:
         idx = int(task_id)
         if idx < 1 or idx > len(disp_files):

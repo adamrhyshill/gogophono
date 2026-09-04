@@ -64,12 +64,49 @@ def ensure_user_workflow_config():
     return user_config
 
 
+def _merge_defaults(default, user):
+    """Recursively overlay ``user`` onto ``default``, with the user's values winning.
+
+    Returns a new mapping holding every key from both: the user's value wherever
+    they set one (including whole systems of their own the package knows nothing
+    about), the packaged default wherever they did not.
+    """
+    merged = dict(default)
+    for key, user_value in user.items():
+        default_value = merged.get(key)
+        if isinstance(default_value, dict) and isinstance(user_value, dict):
+            merged[key] = _merge_defaults(default_value, user_value)
+        else:
+            merged[key] = user_value
+    return merged
+
+
 def load_workflow_config():
+    """The workflow config: the user's file overlaid on the packaged defaults.
+
+    The user's copy is made once (see :func:`ensure_user_workflow_config`) and is
+    never rewritten afterwards, so a config created by an older version keeps
+    working but would otherwise be missing every key added since - which is a
+    KeyError at the point of use, not a graceful default. Merging the packaged
+    defaults underneath it means newly shipped keys (a new 'qos', the 'resources'
+    auto-sizing block, a whole new system) reach existing installs, while
+    anything the user has set still wins. To override a new key, add just that
+    key to the user file; there is no need to keep it in step otherwise.
+    """
     user_config = ensure_user_workflow_config()
 
-    # Always load the user config
     with open(user_config, "r") as f:
-        return yaml.safe_load(f)
+        user_data = yaml.safe_load(f) or {}
+
+    default_config = Path(__file__).parent.parent / "workflow_config.yaml"
+    try:
+        with open(default_config, "r") as f:
+            default_data = yaml.safe_load(f) or {}
+    except OSError:
+        # no packaged default to fall back on - the user's file is all there is
+        return user_data
+
+    return _merge_defaults(default_data, user_data)
 
 
 def detect_system(all_configs):

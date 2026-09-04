@@ -147,13 +147,20 @@ def get_float(prompt="Enter a float value: "):
             print("Invalid input. Please enter a valid number.")
 
 
-# checking that an int has been entered
-def get_int(prompt="Enter an int value: "):
+# checking that a POSITIVE int has been entered. Used for every count where zero
+# or a negative is meaningless - supercell multipliers, q-meshes, k-point grids,
+# ENCUT, volume counts. A zero supercell multiplier in particular used to divide
+# the k-mesh down by it and take out the whole program with a ZeroDivisionError.
+def get_positive_int(prompt="Enter a positive int value: "):
     while True:
         try:
-            return int(input(prompt))
+            value = int(input(prompt))
         except ValueError:
             print("Invalid input. Please enter a valid number.")
+            continue
+        if value > 0:
+            return value
+        print("Invalid input. Please enter a number greater than zero.")
 
 
 # loop for user confirmation
@@ -479,9 +486,9 @@ def optimisation_menu():
                         )
                 pause()
             case "4":
-                kx = get_int("Enter a new number for kx points: ")
-                ky = get_int("Enter a new number for ky points: ")
-                kz = get_int("Enter a new number for kz points: ")
+                kx = get_positive_int("Enter a new number for kx points: ")
+                ky = get_positive_int("Enter a new number for ky points: ")
+                kz = get_positive_int("Enter a new number for kz points: ")
                 conv_values[0:3] = [kx, ky, kz]
                 override = True
                 ## function to edit kpoints file
@@ -526,10 +533,39 @@ def optimisation_menu():
                 pause()
 
 
+# phonopy-qha fits an equation of state through the E-V points, which needs a
+# handful of distinct volumes to be meaningful; below this it either fails or
+# returns a fit worth nothing. Checked at the menu so the jobs are never queued.
+QHA_MIN_VOLUMES = 5
+
+
 def _linspace_strains(smin, smax, npts):
-    """Evenly spaced volume strains (percent) from smin to smax over npts points."""
-    if npts < 2:
-        return [smin]
+    """Evenly spaced volume strains (percent) from smin to smax over npts points.
+
+    The endpoints are sorted, so entering them the other way round still gives
+    volumes in increasing order (which is the order e-v.dat wants). Returns None
+    if the range is degenerate or too few points were asked for - every volume
+    would be the same cell, i.e. N identical calculations and no curve to fit.
+    """
+    if npts < QHA_MIN_VOLUMES:
+        print(
+            f"ERROR: {npts} volume(s) is too few - phonopy-qha needs at least "
+            f"{QHA_MIN_VOLUMES} for a stable equation-of-state fit."
+        )
+        return None
+    smin, smax = sorted((smin, smax))
+    if smin == smax:
+        print(
+            "ERROR: the minimum and maximum strain are the same, so every "
+            "volume would be an identical cell. Give a range (e.g. -5 to 5)."
+        )
+        return None
+    if smin <= -100:
+        print(
+            f"ERROR: a volume strain of {smin}% collapses the cell to zero (or "
+            "negative) volume. Strains must be greater than -100%."
+        )
+        return None
     step = (smax - smin) / (npts - 1)
     return [smin + step * i for i in range(npts)]
 
@@ -625,23 +661,26 @@ def phonopy_qha_menu(opt_path, opt_exists, dry_run=False):
                 )
                 smin = get_float("Enter minimum volume strain (%, e.g. -5): ")
                 smax = get_float("Enter maximum volume strain (%, e.g. 5): ")
-                npts = get_int("Enter number of volumes (e.g. 11): ")
+                npts = get_positive_int("Enter number of volumes (e.g. 11): ")
                 strains = _linspace_strains(smin, smax, npts)
+                if strains is None:
+                    pause()
+                    continue
                 resources = prompt_job_resources()
                 phonopy_qha_setup(opt_path, strains, relax, resources, dry_run)
                 pause()
             case "2":
                 print("Set up & submit phonons for each volume:")
-                na = get_int("Enter value for supercell (a-axis): ")
-                nb = get_int("Enter value for supercell (b-axis): ")
-                nc = get_int("Enter value for supercell (c-axis): ")
+                na = get_positive_int("Enter value for supercell (a-axis): ")
+                nb = get_positive_int("Enter value for supercell (b-axis): ")
+                nc = get_positive_int("Enter value for supercell (c-axis): ")
                 disp_values = [na, nb, nc]
                 resources = prompt_job_resources()
                 phonopy_qha_phonons(opt_path, disp_values, resources, dry_run)
                 pause()
             case "3":
                 print("Process results & run QHA:")
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
                 phonopy_qha_process(opt_path, (mesh, mesh, mesh))
                 pause()
             case "q":
@@ -673,9 +712,9 @@ def phonopy_force_menu(opt_path, opt_exists, dry_run=False):
         match choice:
             case "1":
                 print("Create displaced supercells:")
-                na = get_int("Enter value for supercell (a-axis): ")
-                nb = get_int("Enter value for supercell (b-axis): ")
-                nc = get_int("Enter value for supercell (c-axis): ")
+                na = get_positive_int("Enter value for supercell (a-axis): ")
+                nb = get_positive_int("Enter value for supercell (b-axis): ")
+                nc = get_positive_int("Enter value for supercell (c-axis): ")
                 disp_values = [na, nb, nc]
                 # when there is no optimisation to inherit converged
                 # INCAR/KPOINTS from, optionally let the user supply them - but
@@ -696,10 +735,10 @@ def phonopy_force_menu(opt_path, opt_exists, dry_run=False):
                     if get_confirm(
                         "Enter ENCUT/KPOINTS manually and continue? (y/n): "
                     ):
-                        encut = get_int("Enter ENCUT (eV): ")
-                        ka = get_int("Enter unit-cell KPOINTS (a-axis): ")
-                        kb = get_int("Enter unit-cell KPOINTS (b-axis): ")
-                        kc = get_int("Enter unit-cell KPOINTS (c-axis): ")
+                        encut = get_positive_int("Enter ENCUT (eV): ")
+                        ka = get_positive_int("Enter unit-cell KPOINTS (a-axis): ")
+                        kb = get_positive_int("Enter unit-cell KPOINTS (b-axis): ")
+                        kc = get_positive_int("Enter unit-cell KPOINTS (c-axis): ")
                         manual_params = (encut, [ka, kb, kc])
                     else:
                         print("Aborting displaced supercell creation.")
@@ -751,7 +790,7 @@ def phonopy_checks_menu(opt_path):
                 print("Phonon stability check:")
                 # sample the frequencies on a mesh and flag any imaginary modes;
                 # needs FORCE_SETS from the force-generation steps
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
                 phonopy_stability_check(opt_path, (mesh, mesh, mesh))
                 pause()
             case "q":
@@ -765,8 +804,11 @@ def phonopy_menu():
     # dry-run mode prepares job inputs/scripts without submitting to the queue,
     # so a setup can be validated before committing HPC time
     dry_run = False
-    # default path is where program is started for now
-    parent_folder = Path("./")
+    # where the program was started, unless option 1 points somewhere else. The
+    # phonopy folder is created alongside whichever path is in use, so this has
+    # to be re-pointable: without an optimisation to select, it is the only thing
+    # that decides where 2_phonopy_calcs lands.
+    parent_folder = Path("./").resolve()
     last_opt_path = find_opt_final(parent_folder)
     opt_exists = False
     ### function to find last optimised calc
@@ -780,7 +822,7 @@ def phonopy_menu():
             opt_path = parent_folder
             opt_exists = False
         print("\n--- Phonopy Menu ---")
-        print("1. Update path to optimised calculation folder")
+        print("1. Update path (optimised calc folder, or a working folder)")
         print("2. Analyse symmetry / standardise cell")
         print("3. Force generation (displacements -> force constants)")
         print("4. Checks (phonon stability / imaginary modes)")
@@ -796,22 +838,42 @@ def phonopy_menu():
             # print values for cutoffs for reference
             print(f"Default optimised calc path = {opt_path}")
         else:
-            print(f"\nNO OPTIMISED STRUCTURE FOUND IN SELECTED PATH {opt_path}")
-            print("PLEASE SELECT A FOLDER CONTAINING A COMPLETED OPTIMISATION TEST.")
+            print(f"\nNO OPTIMISED STRUCTURE FOUND IN {Path(opt_path).resolve()}")
+            print(
+                "Select a folder containing a completed optimisation (option 1), "
+                "or work from this folder without one - the force-generation step "
+                "will warn before building phonons from an unrelaxed structure."
+            )
 
         choice = input("\nChoose phonopy option: ").strip().lower()
 
         match choice:
             case "1":
-                print("Update path to optimised calculation folder:")
+                print("Update path:")
                 new_path = get_file_path("Optimised calculation folder")
                 if validate_opt_dir(new_path, silent=False):
                     last_opt_path = new_path
-                    print("New optimisation calculation folder selected.")
+                    parent_folder = Path(new_path).parent
+                    print(f"New optimised calculation folder selected: {new_path}")
+                elif os.path.isdir(new_path):
+                    # not an optimisation, but a real directory: take it as the
+                    # working folder. Either it holds an optimisation this picks
+                    # up, or the no-optimisation route builds phonons there -
+                    # which was unreachable while this only accepted opt folders.
+                    parent_folder = Path(new_path)
+                    found = find_opt_final(parent_folder)
+                    if validate_opt_dir(found):
+                        last_opt_path = found
+                        print(f"Working folder set. Optimisation found: {found}")
+                    else:
+                        last_opt_path = parent_folder
+                        print(
+                            f"Working folder set to {parent_folder}.\n"
+                            "No completed optimisation in it - phonon folders "
+                            "will be created here."
+                        )
                 else:
-                    print(
-                        "Error with optimised calculation folder. Please check your results."
-                    )
+                    print(f"Not a directory: {new_path}")
                 pause()
             case "2":
                 print("Analysing symmetry / standardising cell:")
@@ -887,7 +949,7 @@ def phono3py_menu():
 def amset_menu():
     while True:
         clear_screen()
-        print("\n--- Amset Menu ---")
+        print("\n--- Amset Menu (WIP) ---")
         print("1. Wavefunction calculation.")
         print("2. Deformation calculation.")
         print("3. Elastic calculation.")
@@ -956,17 +1018,17 @@ def analysis_plots_menu(opt_path):
                 pause()
             case "2":
                 print("Plotting phonon DOS:")
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
                 phonopy_dos_plot(opt_path, (mesh, mesh, mesh))
                 pause()
             case "3":
                 print("Plotting projected DOS (PDOS):")
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
                 phonopy_pdos_plot(opt_path, (mesh, mesh, mesh))
                 pause()
             case "4":
                 print("Plotting band structure + DOS/PDOS together:")
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
                 # pair the bands with either the total DOS or the atom-projected DOS
                 projected = get_confirm(
                     "Use projected DOS (PDOS) alongside the bands? (y/n): "
@@ -975,7 +1037,7 @@ def analysis_plots_menu(opt_path):
                 pause()
             case "5":
                 print("Generating all phonon plots:")
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
                 projected = get_confirm(
                     "Use projected DOS (PDOS) alongside the bands? (y/n): "
                 )
@@ -1008,7 +1070,7 @@ def analysis_thermo_menu(opt_path):
         match choice:
             case "1":
                 print("Computing thermal properties:")
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
                 phonopy_thermal_properties(opt_path, (mesh, mesh, mesh))
                 pause()
             case "2":
@@ -1100,7 +1162,7 @@ def analysis_menu():
             case "5":
                 print("Computing mode Grueneisen parameters:")
                 # needs the three-volume phonons from the QHA stage
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
                 phonopy_gruneisen(opt_path, (mesh, mesh, mesh))
                 pause()
             case "6":
@@ -1135,8 +1197,10 @@ def analysis_menu():
                     compare_polymorph_free_energies(poly_paths)
                 pause()
             case "8":
-                print("ZT plots: ")
-                # Run ZT plotting scripts
+                # not implemented yet - say so rather than clearing the screen
+                # on an empty branch, which read as the menu ignoring the key
+                print("ZT plots are not implemented yet (WIP).")
+                pause()
             case "q":
                 break
             case _:
@@ -1379,9 +1443,9 @@ def workflow_optimisation_menu():
                     continue
                 # check if user wants to override kpoints with value
                 if get_confirm("Override convergence set with user values? (y/n): "):
-                    kx = get_int("Enter a new number for kx points: ")
-                    ky = get_int("Enter a new number for ky points: ")
-                    kz = get_int("Enter a new number for kz points: ")
+                    kx = get_positive_int("Enter a new number for kx points: ")
+                    ky = get_positive_int("Enter a new number for ky points: ")
+                    kz = get_positive_int("Enter a new number for kz points: ")
                     encut = get_float("Enter a new value for planewave cutoff (eV): ")
                     conv_values = [kx, ky, kz, encut]
                     override = True
@@ -1598,18 +1662,14 @@ def _workflow_batch_analysis(tasks, need_mesh=True, ask_projected=False):
         # from its own reciprocal lattice (n_i ~ length * |b_i|), so one value
         # suits a batch of differently sized cells; an explicit NxNxN applies
         # the same mesh to every structure regardless of cell size
-        if get_confirm(
-            "Auto-size q-mesh per structure from a density length? (y/n): "
-        ):
+        if get_confirm("Auto-size q-mesh per structure from a density length? (y/n): "):
             mesh = get_float("Enter mesh density length (e.g. 100): ")
         else:
-            mesh_val = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+            mesh_val = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
             mesh = (mesh_val, mesh_val, mesh_val)
         # optionally pin specific structures to an explicit mesh via a CSV,
         # mirroring the supercell override file at the phonon setup stage
-        if get_confirm(
-            "Provide a CSV of per-structure mesh overrides? (y/n): "
-        ):
+        if get_confirm("Provide a CSV of per-structure mesh overrides? (y/n): "):
             csv_path = get_file_path("CSV of mesh overrides (structure,qa,qb,qc)")
             if validate_file(csv_path, silent=False):
                 mesh_overrides = workflow.load_mesh_overrides(csv_path)
@@ -1618,9 +1678,7 @@ def _workflow_batch_analysis(tasks, need_mesh=True, ask_projected=False):
                 print("CSV not found - using the shared mesh for every structure.")
     projected = False
     if ask_projected:
-        projected = get_confirm(
-            "Use projected DOS (PDOS) alongside the bands? (y/n): "
-        )
+        projected = get_confirm("Use projected DOS (PDOS) alongside the bands? (y/n): ")
     workflow.batch_phonopy_analysis(parent_dir, tasks, mesh, projected, mesh_overrides)
 
 
@@ -1768,8 +1826,11 @@ def workflow_qha_menu():
                 )
                 smin = get_float("Enter minimum volume strain (%, e.g. -5): ")
                 smax = get_float("Enter maximum volume strain (%, e.g. 5): ")
-                npts = get_int("Enter number of volumes (e.g. 11): ")
+                npts = get_positive_int("Enter number of volumes (e.g. 11): ")
                 strains = _linspace_strains(smin, smax, npts)
+                if strains is None:
+                    pause()
+                    continue
                 dry_run = get_confirm(
                     "Dry run (prepare inputs but do NOT submit)? (y/n): "
                 )
@@ -1778,9 +1839,7 @@ def workflow_qha_menu():
                 pause()
             case "2":
                 print("Batch QHA phonons for each volume")
-                parent_dir = get_valid_dir(
-                    "Parent dir containing QHA volume calcs"
-                )
+                parent_dir = get_valid_dir("Parent dir containing QHA volume calcs")
                 if parent_dir is None:
                     pause()
                     continue
@@ -1798,13 +1857,11 @@ def workflow_qha_menu():
                 pause()
             case "3":
                 print("Batch QHA processing")
-                parent_dir = get_valid_dir(
-                    "Parent dir containing QHA phonon calcs"
-                )
+                parent_dir = get_valid_dir("Parent dir containing QHA phonon calcs")
                 if parent_dir is None:
                     pause()
                     continue
-                mesh = get_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
                 workflow.batch_qha_process(parent_dir, (mesh, mesh, mesh))
                 pause()
             case "q":
@@ -1936,9 +1993,7 @@ def main_menu():
         if choice in MAIN_MENU_ITEMS:
             MAIN_MENU_ITEMS[choice][1]()
         elif choice in ("M", "m"):
-            print(
-                f"\nCurrent mode: {mode.SETTING_NAMES[struct_mode]} ({struct_mode})."
-            )
+            print(f"\nCurrent mode: {mode.SETTING_NAMES[struct_mode]} ({struct_mode}).")
             print(
                 "  [a] auto  - detect mol/mat from each structure at submission "
                 "(default)"

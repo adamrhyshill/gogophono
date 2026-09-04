@@ -272,6 +272,31 @@ def validate_walltime(w):
     return bool(re.match(pattern, w))
 
 
+def walltime_to_hms(walltime):
+    """Convert a SLURM-style walltime to the plain ``HH:MM:SS`` SGE wants.
+
+    SLURM accepts ``D-HH:MM:SS``; SGE's ``h_rt`` takes hours:minutes:seconds with
+    no day field, so the days are folded into the hours (``2-06:00:00`` becomes
+    ``54:00:00``). A value already in ``HH:MM:SS`` is returned unchanged.
+    """
+    text = str(walltime).strip()
+    days = 0
+    if "-" in text:
+        day_part, _, text = text.partition("-")
+        try:
+            days = int(day_part)
+        except ValueError:
+            return text
+    parts = text.split(":")
+    if len(parts) != 3:
+        return text
+    try:
+        hours, minutes, seconds = (int(x) for x in parts)
+    except ValueError:
+        return text
+    return f"{days * 24 + hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
 def prompt_job_resources():
     print("\n\n")
     # --- auto-configure cores/nodes/walltime from the number of atoms? ---
@@ -338,7 +363,8 @@ def write_job_script(
             # Extract values from YAML
             account_name = config["job"]["account"]
             pe_name = config["hpc"]["parallel_environments"]
-            qos = config["hpc"]["qos"]
+            # optional: omitted entirely on systems with no qos to request
+            qos = config["hpc"].get("qos", "")
             anaconda_mod = config["software"]["anaconda"]["modules"][0]
             vasp_mod = config["software"]["vasp_std"]["modules"][0]
 
@@ -391,7 +417,8 @@ conda deactivate
             pe_multinode = config["hpc"].get("parallel_environments_multinode")
             if nodes > 1 and pe_multinode:
                 pe_name = pe_multinode
-            qos = config["hpc"]["qos"]
+            # optional: omitted entirely on systems with no qos to request
+            qos = config["hpc"].get("qos", "")
             anaconda_mod = config["software"]["anaconda"]["modules"][0]
             vasp_mod = config["software"]["vasp_std"]["modules"][0]
 
@@ -434,7 +461,65 @@ source deactivate
         return script
     elif config["type"] == "SGE":
         say("Making job script for SGE")
-        ### NEED TO POPULATE THIS FOR SGE ###
+
+        # NOTE: written to match the SGE scripts shipped in templates/ (see
+        # SGE_template_script.sub). It has NOT been run against a live SGE
+        # cluster - check the generated .sub before relying on a large batch.
+        pe_name = config["hpc"]["parallel_environments"]
+        anaconda_mod = config["software"]["anaconda"]["modules"][0]
+        vasp_mod = config["software"]["vasp_std"]["modules"][0]
+
+        env_info = detect_python_environment()
+        say(env_info)
+        python_exe = env_info["python_exe"]
+        if env_info["env_type"] == "virtualenv":
+            activate_cmd = f"source {env_info['env_path']}/bin/activate"
+        elif env_info["env_type"] == "conda":
+            activate_cmd = f"source activate {env_info['env_name']}"
+        else:
+            activate_cmd = ""
+
+        # SGE's '-pe' asks for a total slot count and the parallel environment
+        # decides how those are laid out, so there is no separate node request
+        total_tasks = cores * nodes
+
+        # job array: '-t 1-N', with '-tc K' capping how many run at once. The
+        # index arrives as SGE_TASK_ID (run_phon_sp.py reads that as well as the
+        # SLURM equivalent).
+        array_lines = []
+        if array_size and array_size > 0:
+            array_lines.append(f"#$ -t 1-{array_size}")
+            if array_throttle and array_throttle > 0:
+                array_lines.append(f"#$ -tc {array_throttle}")
+        sge_array = "\n".join(array_lines)
+
+        script = f"""#!/bin/bash --login
+#$ -cwd
+#$ -pe {pe_name} {total_tasks}
+#$ -N {job_name}
+#$ -l h_rt={walltime_to_hms(walltime)}
+{sge_array}
+
+module load {anaconda_mod}
+module load {vasp_mod}
+
+# Activate the environment
+{activate_cmd}
+# Run the workflow
+{python_exe} {job_type} {total_tasks}
+
+# Optional cleanup
+source deactivate
+"""
+        return script
+
+    # an unrecognised scheduler must not fall through returning None: the caller
+    # would write the literal "None" into a .sub file and submit that
+    print(
+        f"ERROR: unknown scheduler type {config['type']!r} for system "
+        f"{system_name}; cannot write a job script."
+    )
+    return None
 
 
 def submit_job(job_path):
@@ -449,10 +534,16 @@ def submit_job(job_path):
     os.chdir(abs_path)
     # find job script name
     job_name = Path(job_path).name
-    # Run sbatch command
+    # the submit command follows the scheduler: sbatch on SLURM, qsub on SGE.
+    # Defaults to sbatch when the system's type cannot be read.
+    try:
+        scheduler = (get_config() or {}).get("type", "SLURM")
+    except Exception:
+        scheduler = "SLURM"
+    submit_cmd = "qsub" if scheduler == "SGE" else "sbatch"
     try:
         result = sp.run(
-            ["sbatch", job_name], check=True, capture_output=True, text=True
+            [submit_cmd, job_name], check=True, capture_output=True, text=True
         )
         # Always report a queued job (via print, not say) so the user gets
         # confirmation even in the default silent mode. submit_job is the single
@@ -463,6 +554,11 @@ def submit_job(job_path):
         # sbatch prints e.g. "Submitted batch job 123456"; surface the id if present
         detail = f" ({submit_msg})" if submit_msg else ""
         print(f"QUEUED: {job_path}{detail}")
+    except FileNotFoundError:
+        print(
+            f"Error submitting job: '{submit_cmd}' not found. Is this a "
+            f"{scheduler} system with its scheduler on PATH?"
+        )
     except sp.CalledProcessError as e:
         print("Error submitting job:")
         print(e.stderr)

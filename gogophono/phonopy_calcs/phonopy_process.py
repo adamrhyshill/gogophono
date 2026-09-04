@@ -18,11 +18,24 @@ from importlib_resources import files
 # whole-node jobs simultaneously.
 PHON_ARRAY_MAX_CONCURRENT = 20
 
-## TODO - finish menu design
-## TODO - check phonopy working as required install
-## TODO - decide what functions and flags can be used for phonopy plots
-## TODO - discuss what options are essential
-## TODO - add to workflow menu for high throughput
+# Folder layout under a structure's directory. The numbered folders are the main
+# pipeline in order (3_ is reserved for phono3py and 4_ for amset); QHA is an
+# optional side calculation, so it stays unnumbered and out of that sequence.
+# Every analysis output lands in one ANALYSIS_DIR_NAME folder alongside them,
+# rather than being scattered through the calculation folders it came from.
+#
+#   <structure>/0_convergence_test
+#               1_structure_optimisation
+#               2_phonopy_calcs
+#               qha_calcs            (optional)
+#               analysis             (all plots, .dat/.yaml data and CSVs)
+PHON_DIR_NAME = "2_phonopy_calcs"
+QHA_DIR_NAME = "qha_calcs"
+# QHA folders made before the rename, still read so existing runs are not orphaned
+LEGACY_QHA_DIR_NAME = "3_qha_calcs"
+ANALYSIS_DIR_NAME = "analysis"
+
+## TODO - decide which further phonopy plot flags are worth exposing
 
 
 def _run_phonopy_setup(cwd, args, action):
@@ -70,6 +83,25 @@ def _run_phonopy_setup(cwd, args, action):
     return None
 
 
+def _valid_disp_values(disp_values, context="supercell"):
+    """True when ``disp_values`` is a usable [na, nb, nc] supercell multiplier set.
+
+    Every multiplier must be a positive integer: the k-mesh is divided down by
+    these to sample the (larger) supercell equivalently, so a zero raises
+    ZeroDivisionError and a negative writes a nonsense KPOINTS file - both before
+    phonopy ever sees the bad ``--dim``. Reports the problem and returns False.
+    """
+    if len(disp_values) != 3 or any(
+        not isinstance(n, int) or n < 1 for n in disp_values
+    ):
+        print(
+            f"ERROR: invalid {context} multipliers {list(disp_values)}. "
+            "All three axes need a positive whole number (e.g. 2 2 2)."
+        )
+        return False
+    return True
+
+
 def _run_displacements(cwd, dim_str):
     """Create displaced supercells (setup op; v3/v4 aware, see _run_phonopy_setup)."""
     args = ["-d", f"--dim={dim_str}", "--pa=auto", "-c", "POSCAR"]
@@ -80,13 +112,14 @@ def phonopy_setup(disp_values, opt_folder_path, exists, manual_params=None):
     # manual_params is only used on the risky no-optimisation path: a tuple
     # (encut, [ka, kb, kc]) of an un-converged ENCUT and unit-cell KPOINTS mesh
     # supplied by the user. None means the caller has not opted into that path.
+    if not _valid_disp_values(disp_values):
+        return
+
     phon_kpoints = []
-    # template directory for scripts to copy
-    python_template_dir = files("gogophono") / "templates" / "python_jobs"
     parent_folder = Path(opt_folder_path).parent
 
     # make opt folder
-    phon_folder_path = Path(parent_folder / "2_phonopy_calcs")
+    phon_folder_path = Path(parent_folder / PHON_DIR_NAME)
     os.makedirs(phon_folder_path, exist_ok=True)
 
     # copy files to simulation folder if optimisation exists
@@ -175,11 +208,10 @@ def phonopy_setup(disp_values, opt_folder_path, exists, manual_params=None):
                 phon_kpoints.append(k_val)
             vp.write_k_points(phon_kpoints_path, phon_kpoints, "KPOINTS")
 
-    # NOTE: this INCAR is inherited from the optimisation, so its NCORE already
-    # divides the optimisation job's rank count. When force-calc submission
-    # (phonopy menu option 4) is wired up, size resources from the *supercell*
-    # POSCAR and reset NCORE with hpc.compute_ncore(cores, nodes) before
-    # submitting, since the supercell will use a different core/node count.
+    # NOTE: NCORE in this INCAR still divides the *optimisation* job's rank
+    # count. phonopy_forces_submit re-sizes resources from a displacement
+    # supercell and resets NCORE accordingly before submitting, so it does not
+    # need to be correct here.
 
     # the displacement command reads POSCAR from the phonopy folder
     phon_poscar_path = Path(phon_folder_path / "POSCAR")
@@ -215,8 +247,8 @@ def phonopy_setup(disp_values, opt_folder_path, exists, manual_params=None):
     print(
         f"Created {len(disp_files)} displaced supercell(s) in {phon_folder_path}."
     )
-    # next: run VASP single-point on each displacement (menu option 4),
-    # then collect forces into FORCE_SETS (menu option 5)
+    # next: run a VASP single point on each displacement (Force generation,
+    # option 2), then collect the forces into FORCE_SETS (option 3)
 
 
 def supercell_for_target_length(poscar_path, target_length):
@@ -253,7 +285,7 @@ def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5):
     """
     # phonopy folder sits alongside the optimisation folder
     parent_folder = Path(opt_folder_path).parent
-    phon_folder_path = Path(parent_folder / "2_phonopy_calcs")
+    phon_folder_path = Path(parent_folder / PHON_DIR_NAME)
     os.makedirs(phon_folder_path, exist_ok=True)
 
     phon_poscar_path = Path(phon_folder_path / "POSCAR")
@@ -322,19 +354,19 @@ def phonopy_forces_submit(
     VASP is run once at the displaced geometry (forced static with IBRION=-1,
     NSW=0) inside its own disp-XXX subfolder. A single job script drives all of
     them via the run_phon_sp.py template; the forces are collected into
-    FORCE_SETS afterwards (menu option 5).
+    FORCE_SETS afterwards (Force generation, option 3).
     """
     # template directory for the python job script
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
 
     # phonopy folder sits alongside the optimisation folder
     parent_folder = Path(opt_folder_path).parent
-    phon_folder_path = Path(parent_folder / "2_phonopy_calcs")
+    phon_folder_path = Path(parent_folder / PHON_DIR_NAME)
 
     if not phon_folder_path.is_dir():
         print(
             f"ERROR: phonopy folder {phon_folder_path} not found. "
-            "Create displaced supercells first (option 3)."
+            "Create displaced supercells first (Force generation, option 1)."
         )
         return
 
@@ -347,7 +379,8 @@ def phonopy_forces_submit(
     if not disp_files:
         print(
             "ERROR: no displacement files (POSCAR-XXX) in "
-            f"{phon_folder_path}. Create displaced supercells first (option 3)."
+            f"{phon_folder_path}. Create displaced supercells first "
+            "(Force generation, option 1)."
         )
         return
 
@@ -436,12 +469,12 @@ def phonopy_force_sets(opt_folder_path):
     """
     # phonopy folder sits alongside the optimisation folder
     parent_folder = Path(opt_folder_path).parent
-    phon_folder_path = Path(parent_folder / "2_phonopy_calcs")
+    phon_folder_path = Path(parent_folder / PHON_DIR_NAME)
 
     if not phon_folder_path.is_dir():
         print(
             f"ERROR: phonopy folder {phon_folder_path} not found. "
-            "Create displaced supercells first (option 3)."
+            "Create displaced supercells first (Force generation, option 1)."
         )
         return None
 
@@ -449,7 +482,8 @@ def phonopy_force_sets(opt_folder_path):
     if not (phon_folder_path / "phonopy_disp.yaml").exists():
         print(
             "ERROR: phonopy_disp.yaml not found in "
-            f"{phon_folder_path}. Create displaced supercells first (option 3)."
+            f"{phon_folder_path}. Create displaced supercells first "
+            "(Force generation, option 1)."
         )
         return None
 
@@ -471,7 +505,8 @@ def phonopy_force_sets(opt_folder_path):
     if not vasprun_files:
         print(
             "ERROR: no disp-XXX/vasprun.xml files found in "
-            f"{phon_folder_path}. Run the force calculations first (option 4)."
+            f"{phon_folder_path}. Run the force calculations first "
+            "(Force generation, option 2)."
         )
         return None
 
@@ -517,23 +552,34 @@ def phonopy_force_sets(opt_folder_path):
 
 def _phon_folder(opt_folder_path):
     """The 2_phonopy_calcs folder that sits alongside the optimisation folder."""
-    return Path(Path(opt_folder_path).parent / "2_phonopy_calcs")
+    return Path(Path(opt_folder_path).parent / PHON_DIR_NAME)
 
 
-def _relocate_to_analysis(phon_folder_path, names):
-    """Move produced post-processing artifacts into ``<phon_folder>/analysis/``.
+def _analysis_folder(opt_folder_path):
+    """The analysis folder that sits alongside the calculation folders.
+
+    One folder per structure holds every analysis output, whichever calculation
+    produced it, so results are read from a single place instead of being hunted
+    for inside 2_phonopy_calcs and qha_calcs.
+    """
+    return Path(Path(opt_folder_path).parent / ANALYSIS_DIR_NAME)
+
+
+def _relocate_to_analysis(source_folder, names):
+    """Move produced post-processing artifacts into the structure's ``analysis/``.
 
     phonopy writes its plots and data (band.pdf, total_dos.dat, ...) into the
-    folder it runs in, which clutters 2_phonopy_calcs alongside the calculation
-    inputs. Collecting the outputs under an ``analysis/`` subfolder keeps that
-    folder tidy. Names that were not produced are skipped and an existing
-    destination is overwritten. Returns the analysis directory. Best-effort: a
-    move failure is reported but never aborts the caller.
+    folder it runs in, which clutters the calculation folder alongside the inputs.
+    ``source_folder`` is that calculation folder (2_phonopy_calcs or qha_calcs);
+    the outputs are collected into the ``analysis/`` folder beside it, so both
+    sources land in the same place. Names that were not produced are skipped and
+    an existing destination is overwritten. Returns the analysis directory.
+    Best-effort: a move failure is reported but never aborts the caller.
     """
-    analysis_dir = Path(phon_folder_path) / "analysis"
+    analysis_dir = Path(source_folder).parent / ANALYSIS_DIR_NAME
     analysis_dir.mkdir(parents=True, exist_ok=True)
     for name in names:
-        src = Path(phon_folder_path) / name
+        src = Path(source_folder) / name
         if not src.exists():
             continue
         dest = analysis_dir / name
@@ -555,22 +601,43 @@ def _require_postprocess_inputs(phon_folder_path):
     if not phon_folder_path.is_dir():
         print(
             f"ERROR: phonopy folder {phon_folder_path} not found. "
-            "Create displaced supercells first (option 3)."
+            "Create displaced supercells first (Force generation, option 1)."
         )
         return False
     if not (phon_folder_path / "phonopy_disp.yaml").exists():
         print(
             "ERROR: phonopy_disp.yaml not found in "
-            f"{phon_folder_path}. Create displaced supercells first (option 3)."
+            f"{phon_folder_path}. Create displaced supercells first "
+            "(Force generation, option 1)."
         )
         return False
     if not (phon_folder_path / "FORCE_SETS").exists():
         print(
             "ERROR: FORCE_SETS not found in "
-            f"{phon_folder_path}. Create force sets first (option 5)."
+            f"{phon_folder_path}. Create force sets first "
+            "(Force generation, option 3)."
         )
         return False
     return True
+
+
+# Whether the phonopy-load CLI accepts the '--nac' flag. In phonopy v3 the flag
+# is how the non-analytical term correction is switched on; v4 removed it and
+# enables NAC automatically whenever a BORN file is present
+# (https://phonopy.github.io/phonopy/migration-v4.html), rejecting the flag
+# outright - which would otherwise fail every post-processing step the moment a
+# BORN file exists. Seeded from the presence of 'phonopy-init' (a v4-only entry
+# point) and corrected from phonopy's own error message on first use.
+_NAC_FLAG_SUPPORTED = None
+
+
+def _nac_flag_supported():
+    """True when this phonopy's CLI still takes '--nac' (i.e. v3)."""
+    global _NAC_FLAG_SUPPORTED
+    if _NAC_FLAG_SUPPORTED is None:
+        # 'phonopy-init' only exists from v4 on, where '--nac' was removed
+        _NAC_FLAG_SUPPORTED = shutil.which("phonopy-init") is None
+    return _NAC_FLAG_SUPPORTED
 
 
 def _run_phonopy_load(phon_folder_path, args, action):
@@ -578,43 +645,55 @@ def _run_phonopy_load(phon_folder_path, args, action):
 
     phonopy-load rebuilds the force constants from phonopy_disp.yaml + FORCE_SETS,
     so the supercell size and primitive axis do not need to be re-specified. The
-    non-analytical term correction is switched on automatically when a BORN file
-    is present. Plotting runs headless (matplotlib Agg backend) so it works over
-    SSH without a display. Returns phonopy's stdout, or None on failure.
+    non-analytical term correction is switched on when a BORN file is present:
+    explicitly with '--nac' on phonopy v3, automatically (and without the flag,
+    which v4 removed) from v4 on. Plotting runs headless (matplotlib Agg backend)
+    so it works over SSH without a display. Returns phonopy's stdout, or None on
+    failure.
     """
-    cmd = ["phonopy-load", "phonopy_disp.yaml"]
-    # include LO-TO splitting when Born charges / dielectric are available
-    if (phon_folder_path / "BORN").exists():
-        cmd.append("--nac")
-    cmd += args
+    global _NAC_FLAG_SUPPORTED
 
     # force a non-interactive matplotlib backend for the -p/-s plotting
     env = dict(os.environ, MPLBACKEND="Agg")
+    # LO-TO splitting is applied whenever Born charges / dielectric are available
+    born_exists = (phon_folder_path / "BORN").exists()
 
-    try:
-        result = sp.run(
-            cmd,
-            cwd=phon_folder_path,
-            check=True,
-            capture_output=True,
-            text=True,
-            env=env,
-        )
-    except FileNotFoundError:
-        print(
-            "ERROR: 'phonopy-load' command not found. "
-            "Is phonopy installed / the anaconda module loaded?"
-        )
-        return None
-    except sp.CalledProcessError as e:
-        # phonopy writes its diagnostics to stdout as well as stderr, so combine
-        # both - otherwise the real reason for the failure is hidden.
-        print(f"ERROR: phonopy failed to {action}.")
-        print((e.stdout or "") + (e.stderr or ""))
-        return None
+    while True:
+        cmd = ["phonopy-load", "phonopy_disp.yaml"]
+        if born_exists and _nac_flag_supported():
+            cmd.append("--nac")
+        cmd += args
 
-    print(result.stdout)
-    return result.stdout
+        try:
+            result = sp.run(
+                cmd,
+                cwd=phon_folder_path,
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+        except FileNotFoundError:
+            print(
+                "ERROR: 'phonopy-load' command not found. "
+                "Is phonopy installed / the anaconda module loaded?"
+            )
+            return None
+        except sp.CalledProcessError as e:
+            # phonopy writes its diagnostics to stdout as well as stderr, so
+            # combine both - otherwise the real reason for the failure is hidden.
+            output = (e.stdout or "") + (e.stderr or "")
+            # a phonopy that rejects '--nac' is newer than the seed guess made:
+            # record that and retry without it (NAC still applies, automatically)
+            if "--nac" in cmd and "'--nac' was removed" in output:
+                _NAC_FLAG_SUPPORTED = False
+                continue
+            print(f"ERROR: phonopy failed to {action}.")
+            print(output)
+            return None
+
+        print(result.stdout)
+        return result.stdout
 
 
 def phonopy_force_constants(opt_folder_path):
@@ -909,13 +988,23 @@ def phonopy_pdos_plot(opt_folder_path, mesh=(20, 20, 20)):
         print("ERROR: phonopy did not produce projected_dos.dat.")
         return None
 
-    # phonopy saves the projected-DOS plot to partial_dos.pdf
+    # the projected-DOS plot is projected_dos.pdf from phonopy v4 on; older
+    # versions named it partial_dos.pdf. Collect whichever one was produced,
+    # otherwise the plot is left behind in the calculation folder and the user
+    # is told nothing about where it went.
     analysis_dir = _relocate_to_analysis(
-        phon, ["projected_dos.dat", "partial_dos.pdf"]
+        phon, ["projected_dos.dat", "projected_dos.pdf", "partial_dos.pdf"]
     )
     pdos_dat = analysis_dir / "projected_dos.dat"
-    pdos_pdf = analysis_dir / "partial_dos.pdf"
-    plot_note = f" Plot saved to {pdos_pdf}." if pdos_pdf.exists() else ""
+    pdos_pdf = next(
+        (
+            analysis_dir / name
+            for name in ("projected_dos.pdf", "partial_dos.pdf")
+            if (analysis_dir / name).exists()
+        ),
+        None,
+    )
+    plot_note = f" Plot saved to {pdos_pdf}." if pdos_pdf else ""
     csv_path = _dat_to_csv(pdos_dat)
     csv_note = f" CSV written to {csv_path}." if csv_path else ""
     print(f"Projected DOS written to {pdos_dat}.{plot_note}{csv_note}")
@@ -1050,13 +1139,18 @@ def plot_lattice_free_energy(opt_folder_path):
     ``analysis/``. Returns the csv path, or None.
     """
     phon = _phon_folder(opt_folder_path)
-    analysis_dir = phon / "analysis"
+    analysis_dir = _analysis_folder(opt_folder_path)
     thermal_yaml = analysis_dir / "thermal_properties.yaml"
     if not thermal_yaml.exists():
-        # tolerate a pre-relocation layout (thermal file left in the phon folder)
-        legacy = phon / "thermal_properties.yaml"
-        if legacy.exists():
-            thermal_yaml = legacy
+        # tolerate earlier layouts: analysis/ nested inside the phonopy folder,
+        # or the thermal file left in the phonopy folder itself
+        for legacy in (
+            phon / ANALYSIS_DIR_NAME / "thermal_properties.yaml",
+            phon / "thermal_properties.yaml",
+        ):
+            if legacy.exists():
+                thermal_yaml = legacy
+                break
     if not thermal_yaml.exists():
         print(
             "No thermal_properties.yaml found. Run 'Thermal properties' in the "
@@ -1202,11 +1296,16 @@ def compare_polymorph_free_energies(opt_folder_paths, output_dir=None):
             print(f"Skipping {label}: no completed crystal energy/atom count in {opt}.")
             continue
         phon = _phon_folder(opt)
-        thermal_yaml = phon / "analysis" / "thermal_properties.yaml"
+        thermal_yaml = _analysis_folder(opt) / "thermal_properties.yaml"
         if not thermal_yaml.exists():
-            legacy = phon / "thermal_properties.yaml"
-            if legacy.exists():
-                thermal_yaml = legacy
+            # earlier layouts, as in plot_lattice_free_energy
+            for legacy in (
+                phon / ANALYSIS_DIR_NAME / "thermal_properties.yaml",
+                phon / "thermal_properties.yaml",
+            ):
+                if legacy.exists():
+                    thermal_yaml = legacy
+                    break
         if not thermal_yaml.exists():
             print(
                 f"Skipping {label}: no thermal_properties.yaml "
@@ -1485,7 +1584,7 @@ def phonopy_born_submit(
     if not phon_folder_path.is_dir():
         print(
             f"ERROR: phonopy folder {phon_folder_path} not found. "
-            "Create displaced supercells first (option 3)."
+            "Create displaced supercells first (Force generation, option 1)."
         )
         return
 
@@ -1498,7 +1597,7 @@ def phonopy_born_submit(
     if missing:
         print(
             f"ERROR: missing VASP input(s) {missing} in {phon_folder_path}. "
-            "Set up the displaced supercells first (option 3)."
+            "Set up the displaced supercells first (Force generation, option 1)."
         )
         return
 
@@ -1508,6 +1607,17 @@ def phonopy_born_submit(
     # copy the unit-cell inputs across
     for name in ("POSCAR", "POTCAR", "INCAR"):
         shutil.copy(phon_folder_path / name, born_folder_path / name)
+
+    # re-seed MAGMOM from the unit cell. The shared phonon INCAR is rewritten by
+    # phonopy_forces_submit to carry one MAGMOM entry per *supercell* atom, and
+    # the force calculations are normally run before this one - so the INCAR just
+    # copied would carry (na*nb*nc) times too many entries for the unit cell this
+    # run uses. A MAGMOM whose count does not match NIONS makes VASP fall back to
+    # defaults or abort, silently costing the Born charges this run exists for.
+    born_incar_path = Path(born_folder_path / "INCAR")
+    if "MAGMOM" in vp.parse_incar(born_incar_path):
+        _, magmom = vp.check_magnetic(born_folder_path / "POSCAR")
+        vp.incar_change(born_incar_path, ["MAGMOM"], [vp.format_magmom(magmom)])
 
     # KPOINTS is the exception: the phonopy folder's mesh was divided down by the
     # supercell multipliers for the (much larger) displaced supercells, but this
@@ -1537,7 +1647,6 @@ def phonopy_born_submit(
         if method == "lepsilon"
         else ("LCALCEPS", "LEPSILON")
     )
-    born_incar_path = Path(born_folder_path / "INCAR")
     vp.incar_change(
         born_incar_path,
         [chosen, other, "IBRION", "NSW", "LREAL"],
@@ -1708,7 +1817,13 @@ def phonopy_pop_frequency(opt_folder_path):
     def _fmt(value):
         return "null" if value is None else f"{value:.4f}"
 
-    pop_path = Path(phon / "pop_frequency.yaml")
+    # mesh.yaml stays in the calculation folder: phonopy rewrites it on every
+    # mesh run (a later DOS would leave a newer one behind), so it is an
+    # intermediate like phonopy.yaml rather than a result. Only the summary is
+    # an analysis product.
+    analysis_dir = _analysis_folder(opt_folder_path)
+    analysis_dir.mkdir(parents=True, exist_ok=True)
+    pop_path = analysis_dir / "pop_frequency.yaml"
     with open(pop_path, "w") as pop_file:
         pop_file.write(
             "# Effective polar optical phonon frequency (THz), averaged over the\n"
@@ -1736,8 +1851,20 @@ def phonopy_pop_frequency(opt_folder_path):
 
 
 def _qha_folder(opt_folder_path):
-    """The 3_qha_calcs folder that sits alongside the optimisation folder."""
-    return Path(Path(opt_folder_path).parent / "3_qha_calcs")
+    """The QHA folder that sits alongside the optimisation folder.
+
+    QHA is optional and off the numbered pipeline, so it is plain ``qha_calcs``.
+    A folder from before that rename (``3_qha_calcs``, which would now collide
+    with the phono3py slot) is still returned when it is the only one present, so
+    runs made under the old name keep working.
+    """
+    parent = Path(opt_folder_path).parent
+    current = Path(parent / QHA_DIR_NAME)
+    if not current.exists():
+        legacy = Path(parent / LEGACY_QHA_DIR_NAME)
+        if legacy.is_dir():
+            return legacy
+    return current
 
 
 def _qha_vol_dirs(qha_folder):
@@ -1793,7 +1920,7 @@ def phonopy_qha_setup(
     # source optimised structure + inputs
     src_poscar = Path(opt_folder_path / "POSCAR.Opt")
     if not src_poscar.exists():
-        src_poscar = Path(parent / "2_phonopy_calcs" / "POSCAR")
+        src_poscar = Path(parent / PHON_DIR_NAME / "POSCAR")
     src_potcar = Path(opt_folder_path / "POTCAR")
     src_kpoints = Path(opt_folder_path / "KPOINTS")
     if not src_poscar.exists() or not src_potcar.exists():
@@ -1815,13 +1942,25 @@ def phonopy_qha_setup(
         vol_dir = Path(qha_folder / f"vol_{i:02d}_{strain:+.2f}")
         os.makedirs(vol_dir, exist_ok=True)
 
-        # isotropic scaling to the target volume strain
+        # isotropic scaling to the target volume strain. A strain at or below
+        # -100% would collapse the cell to zero volume, which ASE rejects with a
+        # bare RuntimeError - catch it rather than let it end the session.
+        if strain <= -100:
+            print(
+                f"WARNING: skipping {vol_dir.name}: a {strain}% volume strain "
+                "leaves no cell to calculate."
+            )
+            continue
         f_lin = (1.0 + strain / 100.0) ** (1.0 / 3.0)
         atoms = base_atoms.copy()
         atoms.set_cell(base_atoms.cell * f_lin, scale_atoms=True)
-        ase_write(
-            str(vol_dir / "POSCAR"), atoms, format="vasp", direct=True, sort=False
-        )
+        try:
+            ase_write(
+                str(vol_dir / "POSCAR"), atoms, format="vasp", direct=True, sort=False
+            )
+        except (RuntimeError, ValueError) as exc:
+            print(f"WARNING: skipping {vol_dir.name}: could not scale cell ({exc}).")
+            continue
 
         shutil.copy(src_potcar, vol_dir / "POTCAR")
         if src_kpoints.exists():
@@ -1854,8 +1993,9 @@ def phonopy_qha_setup(
 
     verb = "Prepared" if dry_run else "Submitted"
     mode_str = "fixed-volume relaxation" if relax else "static single point"
+    n_done = len(_qha_vol_dirs(qha_folder))
     print(
-        f"{verb} {len(strains)} QHA volume calculation(s) ({mode_str}) in "
+        f"{verb} {n_done} QHA volume calculation(s) ({mode_str}) in "
         f"{qha_folder}."
     )
 
@@ -1880,6 +2020,8 @@ def phonopy_qha_phonons(
     vol_dirs = _qha_vol_dirs(qha_folder)
     if not vol_dirs:
         print(f"ERROR: no vol_NN folders in {qha_folder}. Run QHA stage 1 first.")
+        return
+    if not _valid_disp_values(disp_values):
         return
 
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
@@ -2058,9 +2200,13 @@ def phonopy_qha_process(opt_folder_path, mesh=(20, 20, 20)):
     with open(ev_path, "w") as ev_file:
         for volume, energy in ev_rows:
             ev_file.write(f"{volume:.8f} {energy:.8f}\n")
-    # also as CSV for downstream analysis (the .dat is what phonopy-qha reads)
+    # also as CSV for downstream analysis. The .dat stays in the QHA folder
+    # because phonopy-qha reads it as an input; only the CSV export is an
+    # analysis product, so that is what goes to analysis/.
+    analysis_dir = _analysis_folder(opt_folder_path)
+    analysis_dir.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(ev_rows, columns=["volume_Ang3", "energy_eV"]).to_csv(
-        qha_folder / "e-v.csv", index=False
+        analysis_dir / "e-v.csv", index=False
     )
 
     cmd = [
@@ -2089,10 +2235,20 @@ def phonopy_qha_process(opt_folder_path, mesh=(20, 20, 20)):
         return None
 
     print(result.stdout)
+
+    # phonopy-qha drops its property tables and plots into the folder it ran in;
+    # collect them into analysis/ with everything else. e-v.dat is deliberately
+    # left behind - it is this command's input, not one of its results.
+    produced = sorted(
+        f.name
+        for f in qha_folder.iterdir()
+        if f.is_file() and f.suffix in (".dat", ".pdf") and f.name != "e-v.dat"
+    )
+    analysis_dir = _relocate_to_analysis(qha_folder, produced)
     print(
-        f"QHA complete in {qha_folder} from {len(ev_rows)} volume(s): thermal "
-        "expansion, bulk modulus, Gibbs energy and Cp vs temperature written "
-        "(with plots)."
+        f"QHA complete from {len(ev_rows)} volume(s): thermal expansion, bulk "
+        "modulus, Gibbs energy and Cp vs temperature written (with plots) to "
+        f"{analysis_dir}."
     )
     return qha_folder
 
@@ -2108,18 +2264,23 @@ def report_qha_results(opt_folder_path):
     output only - run QHA stage 3 first. Returns the csv path, or None.
     """
     qha_folder = _qha_folder(opt_folder_path)
-    if not qha_folder.is_dir():
+    analysis_dir = _analysis_folder(opt_folder_path)
+    if not qha_folder.is_dir() and not analysis_dir.is_dir():
         print(
             f"No QHA folder ({qha_folder}). Run the quasi-harmonic approximation "
             "(phonopy menu) first."
         )
         return None
 
-    # phonopy-qha's temperature-indexed outputs: 2-column 'temperature value'
-    dat_files = sorted(qha_folder.glob("*-temperature.dat"))
+    # phonopy-qha's temperature-indexed outputs: 2-column 'temperature value'.
+    # They live in analysis/ now; a run processed before the move left them in
+    # the QHA folder, so fall back to that.
+    dat_files = sorted(analysis_dir.glob("*-temperature.dat"))
+    if not dat_files:
+        dat_files = sorted(qha_folder.glob("*-temperature.dat"))
     if not dat_files:
         print(
-            f"No QHA temperature outputs (*-temperature.dat) in {qha_folder}. "
+            f"No QHA temperature outputs (*-temperature.dat) in {analysis_dir}. "
             "Run 'Process results & run QHA analysis' (QHA stage 3) first."
         )
         return None
@@ -2148,11 +2309,12 @@ def report_qha_results(opt_folder_path):
         return None
 
     merged = merged.sort_values("temperature_K")
-    csv_path = qha_folder / "qha_summary.csv"
+    analysis_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = analysis_dir / "qha_summary.csv"
     merged.to_csv(csv_path, index=False)
     print(f"QHA properties collated to {csv_path}:")
     print("  columns: " + ", ".join(merged.columns))
-    print(f"  plots (PDF) are in {qha_folder}.")
+    print(f"  plots (PDF) are in {analysis_dir}.")
     return csv_path
 
 
@@ -2235,10 +2397,16 @@ def phonopy_gruneisen(opt_folder_path, mesh=(20, 20, 20)):
         return None
 
     print(result.stdout)
+
+    # phonopy-gruneisen writes gruneisen.yaml and its plot into the folder it ran
+    # in; collect them into analysis/ alongside the other results
+    analysis_dir = _relocate_to_analysis(
+        qha_folder, ["gruneisen.yaml", "gruneisen.pdf", "gruneisen_band.pdf"]
+    )
     print(
-        f"Mode Grueneisen parameters written to {qha_folder} "
+        f"Mode Grueneisen parameters written to {analysis_dir} "
         "(gruneisen.yaml + plot), using volumes "
         f"{usable[mid - 1][0]:.1f}/{usable[mid][0]:.1f}/{usable[mid + 1][0]:.1f} "
         "Ang^3."
     )
-    return qha_folder
+    return analysis_dir
