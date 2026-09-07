@@ -152,7 +152,7 @@ class SetupTests(InheritanceFixture):
         """
         if harmonic is None:
             harmonic = self.HARMONIC_DIM
-        with mock.patch.object(p3, "_run_phono3py") as run, mock.patch.object(
+        with mock.patch.object(p3, "_run_phono3py_setup") as run, mock.patch.object(
             p3, "_supercell_dim", return_value=harmonic
         ), mock.patch.object(p3.vp, "write_incar"), mock.patch.object(
             p3.vp, "write_k_points"
@@ -210,13 +210,13 @@ class SetupTests(InheritanceFixture):
 
     def test_missing_harmonic_folder_aborts(self):
         shutil.rmtree(self.phon)
-        with mock.patch.object(p3, "_run_phono3py") as run:
+        with mock.patch.object(p3, "_run_phono3py_setup") as run:
             p3.phono3py_setup([2, 2, 2], self.opt)
         run.assert_not_called()
         self.assertFalse(self.phon3.exists())
 
     def test_invalid_supercell_aborts(self):
-        with mock.patch.object(p3, "_run_phono3py") as run:
+        with mock.patch.object(p3, "_run_phono3py_setup") as run:
             p3.phono3py_setup([2, 0, 2], self.opt)
         run.assert_not_called()
 
@@ -277,7 +277,7 @@ class ForceConstantsTests(InheritanceFixture):
 
     def test_missing_force_sets_aborts(self):
         (self.phon3 / "fc2.hdf5").write_text("fc2", encoding="utf-8")
-        with mock.patch.object(p3, "_run_phono3py") as run:
+        with mock.patch.object(p3, "_run_phono3py_fc") as run:
             self.assertIsNone(p3.phono3py_force_constants(self.opt))
         run.assert_not_called()
 
@@ -286,7 +286,7 @@ class ForceConstantsTests(InheritanceFixture):
         # set this workflow never computes, so stop with the inheritance step
         # named rather than letting it fail deep inside phono3py
         (self.phon3 / "FORCES_FC3").write_text("forces", encoding="utf-8")
-        with mock.patch.object(p3, "_run_phono3py") as run:
+        with mock.patch.object(p3, "_run_phono3py_fc") as run:
             self.assertIsNone(p3.phono3py_force_constants(self.opt))
         run.assert_not_called()
 
@@ -294,14 +294,14 @@ class ForceConstantsTests(InheritanceFixture):
         (self.phon3 / "FORCES_FC3").write_text("forces", encoding="utf-8")
         (self.phon3 / "fc2.hdf5").write_text("fc2", encoding="utf-8")
 
-        def _fake_run(cwd, args, action):
+        def _fake_run(cwd, action):
             (Path(cwd) / "fc3.hdf5").write_text("fc3", encoding="utf-8")
             return mock.Mock(stdout="")
 
-        with mock.patch.object(p3, "_run_phono3py", side_effect=_fake_run) as run:
+        with mock.patch.object(p3, "_run_phono3py_fc", side_effect=_fake_run) as run:
             result = p3.phono3py_force_constants(self.opt)
         self.assertEqual(result, (self.phon3 / "fc3.hdf5", self.phon3 / "fc2.hdf5"))
-        self.assertIn("--sym-fc", run.call_args[0][1])
+        run.assert_called_once()
 
 
 class ForceSetsTests(InheritanceFixture):
@@ -321,7 +321,7 @@ class ForceSetsTests(InheritanceFixture):
 
     def test_no_results_aborts(self):
         self._add_displacement(1, with_result=False)
-        with mock.patch.object(p3, "_run_phono3py") as run:
+        with mock.patch.object(p3, "_run_phono3py_setup") as run:
             self.assertIsNone(p3.phono3py_force_sets(self.opt))
         run.assert_not_called()
 
@@ -335,7 +335,9 @@ class ForceSetsTests(InheritanceFixture):
             (Path(cwd) / "FORCES_FC3").write_text("forces", encoding="utf-8")
             return mock.Mock(stdout="")
 
-        with mock.patch.object(p3, "_run_phono3py", side_effect=_fake_run) as run:
+        with mock.patch.object(
+            p3, "_run_phono3py_setup", side_effect=_fake_run
+        ) as run:
             result = p3.phono3py_force_sets(self.opt)
         self.assertEqual(result, self.phon3 / "FORCES_FC3")
         args = run.call_args[0][1]
@@ -347,7 +349,7 @@ class ForceSetsTests(InheritanceFixture):
     def test_missing_disp_yaml_aborts(self):
         (self.phon3 / "phono3py_disp.yaml").unlink()
         self._add_displacement(1)
-        with mock.patch.object(p3, "_run_phono3py") as run:
+        with mock.patch.object(p3, "_run_phono3py_setup") as run:
             self.assertIsNone(p3.phono3py_force_sets(self.opt))
         run.assert_not_called()
 
@@ -405,6 +407,96 @@ class ForcesSubmitTests(InheritanceFixture):
         with mock.patch.object(p3.hpc, "write_job_script") as write:
             p3.phono3py_forces_submit(self.opt)
         write.assert_not_called()
+
+
+class VersionDispatchTests(unittest.TestCase):
+    """The v3 / v4 CLI split is handled the way the harmonic stage handles it.
+
+    phono3py v4 moved the setup operations onto a 'phono3py-init' entry point and
+    dropped '--sym-fc' (symmetrisation became the default), so both forms have to
+    work without the user being asked which version their cluster module has.
+    """
+
+    def setUp(self):
+        # the '--sym-fc' support flag is cached across calls; each test decides
+        # what it should be seeded to
+        self._saved = p3._SYM_FC_FLAG_SUPPORTED
+        self.addCleanup(setattr, p3, "_SYM_FC_FLAG_SUPPORTED", self._saved)
+        p3._SYM_FC_FLAG_SUPPORTED = None
+
+    def test_setup_prefers_the_v4_entry_point(self):
+        with mock.patch.object(p3.sp, "run") as run:
+            p3._run_phono3py_setup("cwd", ["-d"], "do a thing")
+        self.assertEqual(run.call_args[0][0][0], "phono3py-init")
+
+    def test_setup_falls_back_to_v3(self):
+        # no 'phono3py-init' installed: the same operation lives on 'phono3py'
+        calls = []
+
+        def _run(cmd, **kwargs):
+            calls.append(cmd[0])
+            if cmd[0] == "phono3py-init":
+                raise FileNotFoundError
+            return mock.Mock(stdout="")
+
+        with mock.patch.object(p3.sp, "run", side_effect=_run):
+            result = p3._run_phono3py_setup("cwd", ["-d"], "do a thing")
+        self.assertIsNotNone(result)
+        self.assertEqual(calls, ["phono3py-init", "phono3py"])
+
+    def test_setup_reports_when_neither_entry_point_exists(self):
+        with mock.patch.object(p3.sp, "run", side_effect=FileNotFoundError):
+            self.assertIsNone(p3._run_phono3py_setup("cwd", ["-d"], "do a thing"))
+
+    def test_v3_gets_the_sym_fc_flag(self):
+        # no 'phono3py-init' on PATH means v3, which needs the flag
+        with mock.patch.object(p3.shutil, "which", return_value=None):
+            with mock.patch.object(p3.sp, "run") as run:
+                p3._run_phono3py_fc("cwd", "write fc3.hdf5")
+        self.assertIn("--sym-fc", run.call_args[0][0])
+
+    def test_v4_omits_the_sym_fc_flag(self):
+        with mock.patch.object(p3.shutil, "which", return_value="/usr/bin/x"):
+            with mock.patch.object(p3.sp, "run") as run:
+                p3._run_phono3py_fc("cwd", "write fc3.hdf5")
+        self.assertNotIn("--sym-fc", run.call_args[0][0])
+
+    def test_a_rejected_sym_fc_is_retried_without_it(self):
+        # a v4 phono3py reached through a wrong seed guess: it rejects the flag,
+        # and the retry (and every later call) must drop it rather than fail
+        attempts = []
+
+        def _run(cmd, **kwargs):
+            attempts.append(list(cmd))
+            if "--sym-fc" in cmd:
+                raise p3.sp.CalledProcessError(
+                    2, cmd, output="", stderr="unrecognized arguments: --sym-fc"
+                )
+            return mock.Mock(stdout="")
+
+        with mock.patch.object(p3.shutil, "which", return_value=None):
+            with mock.patch.object(p3.sp, "run", side_effect=_run):
+                result = p3._run_phono3py_fc("cwd", "write fc3.hdf5")
+                self.assertIsNotNone(result)
+                # the correction sticks, so the next call goes straight through
+                p3._run_phono3py_fc("cwd", "write fc3.hdf5")
+        self.assertEqual(len(attempts), 3)
+        self.assertIn("--sym-fc", attempts[0])
+        self.assertNotIn("--sym-fc", attempts[1])
+        self.assertNotIn("--sym-fc", attempts[2])
+
+    def test_an_unrelated_failure_is_not_retried(self):
+        # a real phono3py error must be reported once, not masked by a retry
+        def _run(cmd, **kwargs):
+            raise p3.sp.CalledProcessError(
+                1, cmd, output="", stderr="displacement count mismatch"
+            )
+
+        with mock.patch.object(p3.shutil, "which", return_value=None):
+            with mock.patch.object(p3.sp, "run", side_effect=_run) as run:
+                self.assertIsNone(p3._run_phono3py_fc("cwd", "write fc3.hdf5"))
+        self.assertEqual(run.call_count, 1)
+
 
 
 if __name__ == "__main__":

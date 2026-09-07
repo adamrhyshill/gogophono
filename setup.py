@@ -34,6 +34,7 @@ setup(
         "art",
         "PyYAML",
         "phonopy",
+        "phono3py",
         "seekpath",
     ],
     author="Adam Hill",

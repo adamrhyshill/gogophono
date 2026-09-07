@@ -53,32 +53,116 @@ def _phon3_folder(opt_folder_path):
     return Path(Path(opt_folder_path).parent / PHON3PY_DIR_NAME)
 
 
-def _run_phono3py(cwd, args, action):
-    """Run a ``phono3py`` command, reporting failures the way phonopy_process does.
+def _run_phono3py(cwd, args, action, exe="phono3py"):
+    """Run a phono3py command, reporting failures the way phonopy_process does.
 
     phono3py writes its diagnostics to stdout as well as stderr, so both are
     combined into the error message - otherwise the real reason for a failure (a
     displacement/force count mismatch, an unreadable vasprun.xml) is hidden
-    behind the generic message. Returns the CompletedProcess, or None on failure.
+    behind the generic message. Returns the CompletedProcess, or None on failure;
+    a missing entry point raises FileNotFoundError for the caller to handle.
     """
     try:
         return sp.run(
-            ["phono3py", *args],
+            [exe, *args],
             cwd=cwd,
             check=True,
             capture_output=True,
             text=True,
         )
-    except FileNotFoundError:
-        print(
-            f"ERROR: could not {action} - the 'phono3py' command was not found. "
-            "Is phono3py installed / the anaconda module loaded?"
-        )
-        return None
     except sp.CalledProcessError as e:
         print(f"ERROR: phono3py failed to {action}.")
         print((e.stdout or "") + (e.stderr or ""))
         return None
+
+
+def _run_phono3py_setup(cwd, args, action):
+    """Run a phono3py setup operation, supporting both phono3py v3 and v4.
+
+    In phono3py v4 the setup operations (displacement generation '-d', force
+    collection '--cf3'/'--cf2', ...) moved from the 'phono3py' command to a
+    dedicated 'phono3py-init' entry point - the same split phonopy made at its
+    own v4, which the harmonic stage already handles in
+    :func:`gogophono.phonopy_calcs.phonopy_process._run_phonopy_setup`. The v4
+    entry point is tried first and the v3 form used when it is not installed.
+    Returns the CompletedProcess on success, or None on failure.
+    """
+    for exe in ("phono3py-init", "phono3py"):
+        try:
+            return _run_phono3py(cwd, args, action, exe=exe)
+        except FileNotFoundError:
+            # this entry point isn't installed - try the next one
+            continue
+    print(
+        f"ERROR: could not {action} - neither 'phono3py-init' (v4) nor "
+        "'phono3py' (v3) was found. Is phono3py installed / the anaconda module "
+        "loaded?"
+    )
+    return None
+
+
+# Whether this phono3py's CLI still takes '--sym-fc'. In v3 the flag is how force
+# constant symmetrisation is switched on; v4 makes it the default and keeps only
+# the negation ('--no-fc-symmetry' / '--no-sym-fc'), rejecting '--sym-fc'
+# outright - which would otherwise fail every force-constant build. Seeded from
+# the presence of 'phono3py-init' (a v4-only entry point) and corrected from
+# phono3py's own error message on first use, mirroring how the harmonic stage
+# handles phonopy's removed '--nac'.
+_SYM_FC_FLAG_SUPPORTED = None
+
+
+def _sym_fc_flag_supported():
+    """True when this phono3py's CLI still takes '--sym-fc' (i.e. v3)."""
+    global _SYM_FC_FLAG_SUPPORTED
+    if _SYM_FC_FLAG_SUPPORTED is None:
+        _SYM_FC_FLAG_SUPPORTED = shutil.which("phono3py-init") is None
+    return _SYM_FC_FLAG_SUPPORTED
+
+
+def _run_phono3py_fc(phon3_folder_path, action):
+    """Build the force constants from the displacement yaml and FORCES_FC3.
+
+    Both versions read phono3py_disp.yaml positionally and write fc3.hdf5 (and
+    fc2.hdf5 when it is not already there). They differ only over '--sym-fc', so
+    the flag is added on v3 and dropped when phono3py reports it as unrecognised
+    - which also corrects a wrong seed guess for every later call.
+    """
+    global _SYM_FC_FLAG_SUPPORTED
+
+    while True:
+        cmd = ["phono3py", "phono3py_disp.yaml"]
+        if _sym_fc_flag_supported():
+            cmd.append("--sym-fc")
+
+        try:
+            result = sp.run(
+                cmd,
+                cwd=phon3_folder_path,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError:
+            print(
+                f"ERROR: could not {action} - the 'phono3py' command was not "
+                "found. Is phono3py installed / the anaconda module loaded?"
+            )
+            return None
+        except sp.CalledProcessError as e:
+            # phono3py writes its diagnostics to stdout as well as stderr, so
+            # combine both - otherwise the real reason for the failure is hidden
+            output = (e.stdout or "") + (e.stderr or "")
+            # a phono3py that rejects '--sym-fc' is newer than the seed guess
+            # made: record that and retry without it (symmetrisation still
+            # applies, by default). Only ever steps v3 -> v4, so it cannot loop.
+            if "--sym-fc" in cmd and "--sym-fc" in output:
+                _SYM_FC_FLAG_SUPPORTED = False
+                continue
+            print(f"ERROR: phono3py failed to {action}.")
+            print(output)
+            return None
+
+        return result
 
 
 def _diagonal_dim(matrix):
@@ -329,7 +413,7 @@ def phono3py_setup(
     if cutoff_pair_distance:
         args.append(f"--cutoff-pair-distance={cutoff_pair_distance}")
 
-    result = _run_phono3py(phon3, args, "create pair-displaced supercells")
+    result = _run_phono3py_setup(phon3, args, "create pair-displaced supercells")
     if result is None:
         return
     # phono3py prints the supercell / displacement summary to stdout
@@ -444,9 +528,11 @@ def phono3py_forces_submit(
 def phono3py_force_sets(opt_folder_path):
     """Collect the pair-displacement forces into FORCES_FC3.
 
-    Runs ``phono3py --cf3 disp-00001/vasprun.xml ...`` in the phono3py folder.
-    phono3py reads the displacement dataset from phono3py_disp.yaml and the
-    forces from each completed single point. Returns the FORCES_FC3 path, or None.
+    Runs ``--cf3 disp-00001/vasprun.xml ...`` in the phono3py folder (on the v4
+    'phono3py-init' entry point, or 'phono3py' on v3 - see
+    :func:`_run_phono3py_setup`). phono3py reads the displacement dataset from
+    phono3py_disp.yaml and the forces from each completed single point. Returns
+    the FORCES_FC3 path, or None.
     """
     phon3 = _phon3_folder(opt_folder_path)
 
@@ -493,7 +579,9 @@ def phono3py_force_sets(opt_folder_path):
             "have finished - FORCES_FC3 will be incomplete or rejected."
         )
 
-    result = _run_phono3py(phon3, ["--cf3", *vasprun_files], "create FORCES_FC3")
+    result = _run_phono3py_setup(
+        phon3, ["--cf3", *vasprun_files], "create FORCES_FC3"
+    )
     if result is None:
         return None
     print(result.stdout)
@@ -579,11 +667,12 @@ def phono3py_inherit_fc2(opt_folder_path):
 def phono3py_force_constants(opt_folder_path):
     """Build fc3.hdf5 from FORCES_FC3, reusing the inherited fc2.hdf5.
 
-    Runs ``phono3py --sym-fc`` in the phono3py folder, which symmetrises the
-    force constants and writes them out. fc2.hdf5 is expected to already be there
-    from :func:`phono3py_inherit_fc2`; without it phono3py would fall back to
-    building fc2 from FORCES_FC2, which this workflow deliberately does not
-    compute. Returns the ``(fc3.hdf5, fc2.hdf5)`` paths, or None on failure.
+    Reads phono3py_disp.yaml and FORCES_FC3 in the phono3py folder, symmetrising
+    the force constants (explicitly with '--sym-fc' on v3, by default on v4 -
+    see :func:`_run_phono3py_fc`). fc2.hdf5 is expected to already be there from
+    :func:`phono3py_inherit_fc2`; without it phono3py would fall back to building
+    fc2 from FORCES_FC2, which this workflow deliberately does not compute.
+    Returns the ``(fc3.hdf5, fc2.hdf5)`` paths, or None on failure.
     """
     phon3 = _phon3_folder(opt_folder_path)
 
@@ -609,7 +698,7 @@ def phono3py_force_constants(opt_folder_path):
         )
         return None
 
-    result = _run_phono3py(phon3, ["--sym-fc"], "write fc3.hdf5")
+    result = _run_phono3py_fc(phon3, "write fc3.hdf5")
     if result is None:
         return None
     print(result.stdout)
