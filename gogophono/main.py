@@ -61,6 +61,7 @@ from gogophono.phonopy_calcs.phonopy_process import (
     report_qha_results,
     phonopy_gruneisen,
     PHON_DIR_NAME,
+    PHON3PY_DIR_NAME,
 )
 from gogophono.phono3py_calcs.phono3py_process import (
     harmonic_dim,
@@ -73,6 +74,7 @@ from gogophono.phono3py_calcs.phono3py_process import (
     phono3py_kappa_submit,
     phono3py_kappa_collect,
     phono3py_kaccum,
+    phono3py_inherit_born,
     TRANSPORT_NAMES,
 )
 import gogophono.workflow.workflow as workflow
@@ -1115,9 +1117,10 @@ def phono3py_menu():
         print("1. Update path (optimised calc folder, or a working folder)")
         print(f"2. Harmonic inheritance status (what {PHON_DIR_NAME} provides)")
         print("3. Force generation (pair displacements -> fc3)")
-        print("4. Thermal conductivity (convergence, RTA / LBTE / Wigner)")
-        print("5. Lifetime calculations (WIP)")
-        print("6. JDOS and weighted JDOS calculation (WIP)")
+        print("4. BORN / dielectric (needed for LO-TO; shared with phonopy menu)")
+        print("5. Thermal conductivity (convergence, RTA / LBTE / Wigner)")
+        print("6. Lifetime calculations (WIP)")
+        print("7. JDOS and weighted JDOS calculation (WIP)")
         print(f"D. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
         print("q. Return to main menu")
 
@@ -1178,14 +1181,24 @@ def phono3py_menu():
                 # pair displacements -> force calcs -> FORCES_FC3 -> fc3.hdf5
                 phono3py_force_menu(opt_path, dry_run)
             case "4":
+                # the same sub-menu the phonopy menu offers, on the same folder:
+                # BORN belongs to the harmonic stage but is needed here, so it is
+                # reachable from both rather than duplicated or hunted for
+                phonopy_born_menu(opt_path, dry_run)
+                # a BORN made just now is only picked up by the phono3py folder
+                # if it is copied across, so offer that straight away
+                if (Path(opt_path).parent / PHON3PY_DIR_NAME).is_dir():
+                    phono3py_inherit_born(opt_path)
+                    pause()
+            case "5":
                 # convergence sweep, RTA / LBTE / Wigner runs, and the analysis
                 # that reads their kappa-mNNN.hdf5 files back
                 phono3py_kappa_menu(opt_path, dry_run)
-            case "5":
+            case "6":
                 print("Lifetime calculations.")
                 # placeholder - will need to discuss
                 pause()
-            case "6":
+            case "7":
                 print("JDOS / weighted JDOS.")
                 # placeholder - will need to discuss
                 pause()

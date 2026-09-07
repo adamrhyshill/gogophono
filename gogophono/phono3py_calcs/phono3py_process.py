@@ -35,6 +35,7 @@ import gogophono.tools.vasp_parse as vp
 import pandas as pd
 from gogophono.phonopy_calcs.phonopy_process import (
     ANALYSIS_SUBDIRS,
+    METALLIC_GAP,
     PHON_DIR_NAME,
     PHON3PY_DIR_NAME,
     _analysis_folder,
@@ -362,12 +363,32 @@ def report_harmonic_inheritance(opt_folder_path):
             "constants first (Phonopy menu -> Force generation, option 4)."
         )
 
+    # the Born charges. Their absence is not an error - phono3py just computes
+    # without the non-analytical term correction - so say what that means here
+    # rather than leaving a silently un-corrected polar material to be spotted
+    born = phon / "BORN"
+    if born.exists():
+        print("  BORN             found - LO-TO splitting (NAC) will be applied")
+    else:
+        gap_result = vp.get_band_gap_from_dir(opt_folder_path)
+        if gap_result is not None and gap_result[0] > METALLIC_GAP:
+            print(
+                f"  BORN             MISSING - this material has a "
+                f"{gap_result[0]:.3f} eV gap, so conductivity would be computed "
+                "without LO-TO splitting. Run the BORN / dielectric menu."
+            )
+        elif gap_result is not None:
+            print("  BORN             absent - correct for a metal (no LO-TO)")
+        else:
+            print("  BORN             absent - no band gap read to judge if needed")
+
     return {
         "folder": phon,
         "dim": dim,
         "inputs": inputs,
         "fc_hdf5": fc_hdf5 if fc_hdf5.exists() else None,
         "fc_text": fc_text if fc_text.exists() else None,
+        "born": born if born.exists() else None,
     }
 
 
@@ -430,6 +451,14 @@ def _inherit_vasp_inputs(phon_folder_path, phon3_folder_path, disp_values):
     # divide down for the (larger) fc3 supercell, never below a single point
     phon3_mesh = [max(1, k // n) for k, n in zip(unit_cell_mesh, disp_values)]
     vp.write_k_points(phon3_folder_path / "KPOINTS", phon3_mesh, "KPOINTS")
+
+    # the Born charges, when the harmonic stage has them. Copied again at
+    # conductivity time (see phono3py_kappa_submit) so a BORN produced after this
+    # setup is still picked up.
+    born = phon_folder_path / "BORN"
+    if born.exists():
+        shutil.copy(born, phon3_folder_path / "BORN")
+        print("Inherited the BORN file - LO-TO splitting (NAC) will be applied.")
     return True
 
 
@@ -711,6 +740,68 @@ def phono3py_force_sets(opt_folder_path):
     return forces_fc3
 
 
+def phono3py_inherit_born(opt_folder_path):
+    """Copy the harmonic stage's BORN file into the phono3py folder.
+
+    phono3py applies the non-analytical term correction whenever a BORN file sits
+    in its working folder - v4 switches NAC on automatically from the file's
+    presence (it removed '--nac' and kept '--nonac'), v3 took '--nac' - so for a
+    polar material the LO-TO splitting depends on this file having been copied
+    across. Nothing fails without it: phono3py simply computes without NAC and
+    returns a different answer, which is why its absence is reported here rather
+    than left to be noticed.
+
+    The band gap decides how loudly that is said: Born charges are not defined
+    for a metal, so a missing BORN is correct there and only worth a note.
+    Returns the copied path, or None when there was nothing to copy.
+    """
+    phon = _phon_folder(opt_folder_path)
+    phon3 = _phon3_folder(opt_folder_path)
+    source = phon / "BORN"
+
+    if not phon3.is_dir():
+        print(
+            f"ERROR: phono3py folder {phon3} not found. Create pair-displaced "
+            "supercells first (Force generation, option 1)."
+        )
+        return None
+
+    if source.exists():
+        target = phon3 / "BORN"
+        shutil.copy(source, target)
+        print(
+            f"Inherited Born effective charges: {source} -> {target}\n"
+            "  LO-TO splitting (NAC) will be applied to the conductivity runs."
+        )
+        return target
+
+    # no BORN to inherit - whether that matters depends on the material
+    gap_result = vp.get_band_gap_from_dir(opt_folder_path)
+    if gap_result is None:
+        print(
+            f"NOTE: no BORN file in {phon}, and the band gap could not be read "
+            "to judge whether one is needed. Conductivity runs will be computed "
+            "without LO-TO splitting."
+        )
+    elif gap_result[0] <= METALLIC_GAP:
+        print(
+            f"No BORN file in {phon} - correct for a metal (gap "
+            f"{gap_result[0]:.3f} eV): Born charges are not defined and there is "
+            "no LO-TO splitting to correct for."
+        )
+    else:
+        print(
+            f"*** WARNING: no BORN file in {phon}, but this material has a "
+            f"{gap_result[0]:.3f} eV gap. ***\n"
+            "    Conductivity will be computed WITHOUT the non-analytical term "
+            "correction, so the optical branches near Gamma - and the lattice "
+            "thermal conductivity that depends on them - will be wrong for a "
+            "polar material.\n"
+            "    Run the BORN / dielectric menu first, then repeat this step."
+        )
+    return None
+
+
 def phono3py_inherit_fc2(opt_folder_path):
     """Put the phonopy stage's harmonic force constants in place as fc2.hdf5.
 
@@ -985,6 +1076,12 @@ def phono3py_kappa_submit(
             "fc3.hdf5 from FORCES_FC3 first (Force generation, options 4 and 5)."
         )
         return
+
+    # refresh the Born charges from the harmonic stage before submitting. NAC is
+    # switched on by the BORN file simply being in the folder, and the harmonic
+    # stage may well have produced one after these displacements were set up, so
+    # this is the last point at which it can still be picked up.
+    phono3py_inherit_born(opt_folder_path)
 
     primary, fallback = _kappa_command_forms(phon3)
     config = {

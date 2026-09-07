@@ -12,6 +12,7 @@ load time are replaced with lightweight stand-ins only when they are not install
 """
 
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -912,6 +913,110 @@ class KaccumTests(InheritanceFixture):
         with mock.patch.object(p3.sp, "run") as run:
             self.assertIsNone(p3.phono3py_kaccum(self.opt))
         run.assert_not_called()
+
+
+
+class BornInheritanceTests(InheritanceFixture):
+    """BORN has to reach the phono3py folder, since NAC turns on by its presence."""
+
+    def setUp(self):
+        super().setUp()
+        self.phon3.mkdir()
+
+    def _gap(self, value):
+        """Patch the band gap reader; None means no readable EIGENVAL."""
+        return mock.patch.object(
+            p3.vp,
+            "get_band_gap_from_dir",
+            return_value=None if value is None else (value, 0.0, value),
+        )
+
+    def test_born_is_copied_when_the_harmonic_stage_has_one(self):
+        (self.phon / "BORN").write_text("born-data", encoding="utf-8")
+        with self._gap(2.5):
+            result = p3.phono3py_inherit_born(self.opt)
+        self.assertEqual(result, self.phon3 / "BORN")
+        self.assertEqual(
+            (self.phon3 / "BORN").read_text(encoding="utf-8"), "born-data"
+        )
+
+    def test_a_gapped_material_without_born_is_warned_about(self):
+        # nothing fails without BORN - phono3py just drops NAC - so the warning
+        # is the only thing standing between the user and a quietly wrong kappa
+        with self._gap(2.5), mock.patch.object(sys.stdout, "write") as out:
+            self.assertIsNone(p3.phono3py_inherit_born(self.opt))
+        printed = "".join(c.args[0] for c in out.call_args_list)
+        self.assertIn("WARNING", printed)
+        self.assertIn("without the non-analytical term", printed.lower())
+
+    def test_a_metal_without_born_is_not_warned_about(self):
+        # Born charges are not defined for a metal, so a missing BORN is correct
+        with self._gap(0.0), mock.patch.object(sys.stdout, "write") as out:
+            self.assertIsNone(p3.phono3py_inherit_born(self.opt))
+        printed = "".join(c.args[0] for c in out.call_args_list)
+        self.assertNotIn("WARNING", printed)
+        self.assertIn("metal", printed)
+
+    def test_an_unreadable_gap_is_reported_without_alarm(self):
+        with self._gap(None), mock.patch.object(sys.stdout, "write") as out:
+            self.assertIsNone(p3.phono3py_inherit_born(self.opt))
+        printed = "".join(c.args[0] for c in out.call_args_list)
+        self.assertIn("could not be read", printed)
+        self.assertNotIn("WARNING", printed)
+
+    def test_a_missing_phono3py_folder_is_reported(self):
+        shutil.rmtree(self.phon3)
+        (self.phon / "BORN").write_text("born-data", encoding="utf-8")
+        self.assertIsNone(p3.phono3py_inherit_born(self.opt))
+
+    def test_setup_carries_born_across(self):
+        (self.phon / "BORN").write_text("born-data", encoding="utf-8")
+
+        def _fake_run(cwd, args, action):
+            (Path(cwd) / "POSCAR-00001").write_text("x", encoding="utf-8")
+            return mock.Mock(stdout="")
+
+        with mock.patch.object(
+            p3, "_run_phono3py_setup", side_effect=_fake_run
+        ), mock.patch.object(
+            p3, "_supercell_dim", return_value=self.HARMONIC_DIM
+        ), mock.patch.object(
+            p3, "harmonic_dim", return_value=self.HARMONIC_DIM
+        ), mock.patch.object(p3.vp, "write_incar"), mock.patch.object(
+            p3.vp, "write_k_points"
+        ):
+            p3.phono3py_setup([2, 2, 2], self.opt)
+        self.assertEqual(
+            (self.phon3 / "BORN").read_text(encoding="utf-8"), "born-data"
+        )
+
+    def test_kappa_submit_refreshes_born_before_submitting(self):
+        # the BORN file is often produced after the displacements were set up, so
+        # the submission is the last chance to pick it up
+        _write_disp_yaml(self.phon3 / "phono3py_disp.yaml", _diag([2, 2, 2]))
+        for name in ("fc2.hdf5", "fc3.hdf5"):
+            (self.phon3 / name).write_text("x", encoding="utf-8")
+        (self.phon / "BORN").write_text("born-data", encoding="utf-8")
+        self.assertFalse((self.phon3 / "BORN").exists())
+
+        # the BORN copy is the thing under test, so shutil.copy has to stay real
+        # for it - but the job template is fetched through importlib_resources,
+        # which is stubbed when it is not installed, so that source will not
+        # exist. Copy what is really there and skip what is not.
+        real_copy = shutil.copy
+
+        def _copy_if_real(src, dst):
+            return real_copy(src, dst) if os.path.exists(src) else dst
+
+        with mock.patch.object(
+            p3.hpc, "write_job_script", return_value="#!/bin/bash\n"
+        ), mock.patch.object(
+            p3.shutil, "copy", side_effect=_copy_if_real
+        ), mock.patch.object(p3, "_submit_or_dry"), self._gap(2.5):
+            p3.phono3py_kappa_submit(self.opt, [[7, 7, 7]])
+        self.assertEqual(
+            (self.phon3 / "BORN").read_text(encoding="utf-8"), "born-data"
+        )
 
 
 if __name__ == "__main__":
