@@ -866,14 +866,17 @@ class PopFrequencyTests(unittest.TestCase):
         # only Gamma is needed, and the eigenvectors must be written out
         self.assertEqual(run.call_args[0][1], ["--mesh", "1", "1", "1", "--eigvecs"])
         # the summary is an analysis product, so it lands in the structure's
-        # analysis folder rather than in the calculation folder
+        # analysis folder rather than in the calculation folder, grouped under
+        # the stage that produced it
         self.assertEqual(
-            pop_path, phon.parent / "analysis" / "pop_frequency.yaml"
+            pop_path, phon.parent / "analysis" / "phonons" / "pop_frequency.yaml"
         )
         # mesh.yaml is an intermediate phonopy rewrites on every mesh run, so it
         # stays in the calculation folder rather than being copied into analysis
         self.assertTrue((phon / "mesh.yaml").exists())
-        self.assertFalse((phon.parent / "analysis" / "mesh.yaml").exists())
+        self.assertFalse(
+            (phon.parent / "analysis" / "phonons" / "mesh.yaml").exists()
+        )
 
         text = pop_path.read_text()
         # AMSET's weighting is the headline value, under the key its settings use

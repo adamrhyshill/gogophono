@@ -19,21 +19,45 @@ from importlib_resources import files
 PHON_ARRAY_MAX_CONCURRENT = 20
 
 # Folder layout under a structure's directory. The numbered folders are the main
-# pipeline in order (3_ is reserved for phono3py and 4_ for amset); QHA is an
+# pipeline in order, ending at the thermoelectric figure of merit; QHA is an
 # optional side calculation, so it stays unnumbered and out of that sequence.
-# Every analysis output lands in one ANALYSIS_DIR_NAME folder alongside them,
-# rather than being scattered through the calculation folders it came from.
+# Every analysis output lands in the one ANALYSIS_DIR_NAME folder alongside them
+# rather than in the calculation folder it came from, grouped by the stage that
+# produced it - the stages write similarly named results (mode Grueneisen
+# parameters from both the QHA volumes and phono3py, thermal properties from the
+# harmonic cell and from each QHA volume), so a single flat folder would make it
+# ambiguous which calculation a given file came out of.
 #
 #   <structure>/0_convergence_test
 #               1_structure_optimisation
-#               2_phonopy_calcs
-#               qha_calcs            (optional)
-#               analysis             (all plots, .dat/.yaml data and CSVs)
+#               2_phonopy_calcs          harmonic force constants
+#               3_phono3py_calcs         anharmonic -> lattice thermal conductivity
+#               4_amset_calcs            electronic transport
+#               qha_calcs                (optional) thermal expansion
+#               analysis/phonons         bands, DOS, thermal properties, irreps
+#                       /qha             E-V curve, QHA summary, Grueneisen
+#                       /lattice_thermal kappa_lattice
+#                       /transport       Seebeck, conductivity, kappa_electronic
+#                       /zt              figure of merit
 PHON_DIR_NAME = "2_phonopy_calcs"
 QHA_DIR_NAME = "qha_calcs"
 # QHA folders made before the rename, still read so existing runs are not orphaned
 LEGACY_QHA_DIR_NAME = "3_qha_calcs"
+# reserved for the stages still to be built out (phono3py / amset menus)
+PHON3PY_DIR_NAME = "3_phono3py_calcs"
+AMSET_DIR_NAME = "4_amset_calcs"
+
 ANALYSIS_DIR_NAME = "analysis"
+# which analysis subfolder each calculation folder's results belong in
+ANALYSIS_SUBDIRS = {
+    PHON_DIR_NAME: "phonons",
+    QHA_DIR_NAME: "qha",
+    LEGACY_QHA_DIR_NAME: "qha",
+    PHON3PY_DIR_NAME: "lattice_thermal",
+    AMSET_DIR_NAME: "transport",
+}
+# the combined figure of merit, which no single calculation folder produces
+ZT_SUBDIR = "zt"
 
 ## TODO - decide which further phonopy plot flags are worth exposing
 
@@ -555,14 +579,42 @@ def _phon_folder(opt_folder_path):
     return Path(Path(opt_folder_path).parent / PHON_DIR_NAME)
 
 
-def _analysis_folder(opt_folder_path):
+def _analysis_folder(opt_folder_path, subfolder=None):
     """The analysis folder that sits alongside the calculation folders.
 
     One folder per structure holds every analysis output, whichever calculation
-    produced it, so results are read from a single place instead of being hunted
-    for inside 2_phonopy_calcs and qha_calcs.
+    produced it, so results are read from one place instead of being hunted for
+    inside 2_phonopy_calcs, qha_calcs and the rest. ``subfolder`` selects the
+    stage's group within it (see :data:`ANALYSIS_SUBDIRS`); omit it for the
+    analysis folder itself.
     """
-    return Path(Path(opt_folder_path).parent / ANALYSIS_DIR_NAME)
+    base = Path(Path(opt_folder_path).parent / ANALYSIS_DIR_NAME)
+    return base / subfolder if subfolder else base
+
+
+def _first_existing(*candidates):
+    """The first candidate path that exists, or the first one if none do.
+
+    Used to read results written by an earlier layout without losing the new
+    path in the error message when nothing is found at all.
+    """
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[0]
+
+
+def _phonon_thermal_yaml(opt_folder_path):
+    """thermal_properties.yaml for a structure, across the layouts that shipped."""
+    phon = _phon_folder(opt_folder_path)
+    return _first_existing(
+        _analysis_folder(opt_folder_path, "phonons") / "thermal_properties.yaml",
+        # earlier layouts: a flat analysis folder, analysis/ nested inside the
+        # phonopy folder, or the file left in the phonopy folder itself
+        _analysis_folder(opt_folder_path) / "thermal_properties.yaml",
+        phon / ANALYSIS_DIR_NAME / "thermal_properties.yaml",
+        phon / "thermal_properties.yaml",
+    )
 
 
 def _relocate_to_analysis(source_folder, names):
@@ -570,13 +622,18 @@ def _relocate_to_analysis(source_folder, names):
 
     phonopy writes its plots and data (band.pdf, total_dos.dat, ...) into the
     folder it runs in, which clutters the calculation folder alongside the inputs.
-    ``source_folder`` is that calculation folder (2_phonopy_calcs or qha_calcs);
-    the outputs are collected into the ``analysis/`` folder beside it, so both
-    sources land in the same place. Names that were not produced are skipped and
-    an existing destination is overwritten. Returns the analysis directory.
-    Best-effort: a move failure is reported but never aborts the caller.
+    ``source_folder`` is that calculation folder (2_phonopy_calcs, qha_calcs, ...);
+    the outputs are collected into the ``analysis/`` folder beside it, under the
+    subfolder for that stage (:data:`ANALYSIS_SUBDIRS`). Names that were not
+    produced are skipped and an existing destination is overwritten. Returns the
+    analysis directory. Best-effort: a move failure is reported but never aborts
+    the caller.
     """
-    analysis_dir = Path(source_folder).parent / ANALYSIS_DIR_NAME
+    source = Path(source_folder)
+    analysis_dir = source.parent / ANALYSIS_DIR_NAME
+    subfolder = ANALYSIS_SUBDIRS.get(source.name)
+    if subfolder:
+        analysis_dir = analysis_dir / subfolder
     analysis_dir.mkdir(parents=True, exist_ok=True)
     for name in names:
         src = Path(source_folder) / name
@@ -1138,19 +1195,8 @@ def plot_lattice_free_energy(opt_folder_path):
     completed gas references). Writes ``lattice_free_energy.csv`` and ``.pdf`` into
     ``analysis/``. Returns the csv path, or None.
     """
-    phon = _phon_folder(opt_folder_path)
-    analysis_dir = _analysis_folder(opt_folder_path)
-    thermal_yaml = analysis_dir / "thermal_properties.yaml"
-    if not thermal_yaml.exists():
-        # tolerate earlier layouts: analysis/ nested inside the phonopy folder,
-        # or the thermal file left in the phonopy folder itself
-        for legacy in (
-            phon / ANALYSIS_DIR_NAME / "thermal_properties.yaml",
-            phon / "thermal_properties.yaml",
-        ):
-            if legacy.exists():
-                thermal_yaml = legacy
-                break
+    analysis_dir = _analysis_folder(opt_folder_path, "phonons")
+    thermal_yaml = _phonon_thermal_yaml(opt_folder_path)
     if not thermal_yaml.exists():
         print(
             "No thermal_properties.yaml found. Run 'Thermal properties' in the "
@@ -1295,17 +1341,7 @@ def compare_polymorph_free_energies(opt_folder_paths, output_dir=None):
         if energy is None or not natoms:
             print(f"Skipping {label}: no completed crystal energy/atom count in {opt}.")
             continue
-        phon = _phon_folder(opt)
-        thermal_yaml = _analysis_folder(opt) / "thermal_properties.yaml"
-        if not thermal_yaml.exists():
-            # earlier layouts, as in plot_lattice_free_energy
-            for legacy in (
-                phon / ANALYSIS_DIR_NAME / "thermal_properties.yaml",
-                phon / "thermal_properties.yaml",
-            ):
-                if legacy.exists():
-                    thermal_yaml = legacy
-                    break
+        thermal_yaml = _phonon_thermal_yaml(opt)
         if not thermal_yaml.exists():
             print(
                 f"Skipping {label}: no thermal_properties.yaml "
@@ -1821,7 +1857,9 @@ def phonopy_pop_frequency(opt_folder_path):
     # mesh run (a later DOS would leave a newer one behind), so it is an
     # intermediate like phonopy.yaml rather than a result. Only the summary is
     # an analysis product.
-    analysis_dir = _analysis_folder(opt_folder_path)
+    # grouped with the phonon results: it is computed here from the Gamma modes
+    # and Born charges, even though AMSET is what consumes it
+    analysis_dir = _analysis_folder(opt_folder_path, "phonons")
     analysis_dir.mkdir(parents=True, exist_ok=True)
     pop_path = analysis_dir / "pop_frequency.yaml"
     with open(pop_path, "w") as pop_file:
@@ -2203,7 +2241,7 @@ def phonopy_qha_process(opt_folder_path, mesh=(20, 20, 20)):
     # also as CSV for downstream analysis. The .dat stays in the QHA folder
     # because phonopy-qha reads it as an input; only the CSV export is an
     # analysis product, so that is what goes to analysis/.
-    analysis_dir = _analysis_folder(opt_folder_path)
+    analysis_dir = _analysis_folder(opt_folder_path, "qha")
     analysis_dir.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(ev_rows, columns=["volume_Ang3", "energy_eV"]).to_csv(
         analysis_dir / "e-v.csv", index=False
@@ -2264,7 +2302,7 @@ def report_qha_results(opt_folder_path):
     output only - run QHA stage 3 first. Returns the csv path, or None.
     """
     qha_folder = _qha_folder(opt_folder_path)
-    analysis_dir = _analysis_folder(opt_folder_path)
+    analysis_dir = _analysis_folder(opt_folder_path, "qha")
     if not qha_folder.is_dir() and not analysis_dir.is_dir():
         print(
             f"No QHA folder ({qha_folder}). Run the quasi-harmonic approximation "
@@ -2277,7 +2315,10 @@ def report_qha_results(opt_folder_path):
     # the QHA folder, so fall back to that.
     dat_files = sorted(analysis_dir.glob("*-temperature.dat"))
     if not dat_files:
-        dat_files = sorted(qha_folder.glob("*-temperature.dat"))
+        # a flat analysis folder, then the QHA folder itself (pre-move runs)
+        dat_files = sorted(
+            _analysis_folder(opt_folder_path).glob("*-temperature.dat")
+        ) or sorted(qha_folder.glob("*-temperature.dat"))
     if not dat_files:
         print(
             f"No QHA temperature outputs (*-temperature.dat) in {analysis_dir}. "
