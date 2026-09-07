@@ -922,7 +922,7 @@ def phono3py_force_menu(opt_path, dry_run=False):
         print("1. Create pair-displaced supercells (fc3)")
         print("2. Submit force calculations")
         print("3. Create force sets (FORCES_FC3)")
-        print(f"4. Inherit harmonic force constants from {PHON_DIR_NAME} (fc2.hdf5)")
+        print(f"4. Build fc2.hdf5 from the {PHON_DIR_NAME} force constants")
         print("5. Write third-order force constants (fc3.hdf5)")
         print("q. Back to phono3py menu")
         if dry_run:
@@ -968,9 +968,10 @@ def phono3py_force_menu(opt_path, dry_run=False):
                 phono3py_force_sets(opt_path)
                 pause()
             case "4":
-                print("Inherit harmonic force constants:")
-                # copy the phonopy stage's force constants in as fc2.hdf5 rather
-                # than running a second harmonic displacement set here
+                print("Build fc2.hdf5 from the harmonic force constants:")
+                # reuse the phonopy stage's force constants rather than running a
+                # second harmonic displacement set here, building them from its
+                # FORCE_SETS first if that stage stopped short of writing them
                 phono3py_inherit_fc2(opt_path)
                 pause()
             case "5":

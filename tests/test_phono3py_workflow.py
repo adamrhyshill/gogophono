@@ -409,6 +409,124 @@ class ForcesSubmitTests(InheritanceFixture):
         write.assert_not_called()
 
 
+class Fc2GenerationTests(InheritanceFixture):
+    """fc2 is built from the harmonic FORCE_SETS when it was never written out."""
+
+    def setUp(self):
+        super().setUp()
+        self.phon3.mkdir()
+        _write_disp_yaml(
+            self.phon3 / "phono3py_disp.yaml",
+            _diag([2, 2, 2]),
+            _diag(self.HARMONIC_DIM),
+        )
+        # the harmonic stage stopped at FORCE_SETS - no force_constants.hdf5
+        (self.phon / "FORCE_SETS").write_text("forces", encoding="utf-8")
+
+    def _write_fc(self, *a, **k):
+        (self.phon / p3.PHONOPY_FC_HDF5).write_text("built-fc2", encoding="utf-8")
+        return self.phon / p3.PHONOPY_FC_HDF5
+
+    @unittest.skipUnless(HAVE_YAML, "PyYAML not installed")
+    def test_missing_force_constants_are_built_then_copied(self):
+        with mock.patch.object(
+            p3, "_generate_harmonic_fc2", side_effect=self._write_fc
+        ) as gen:
+            result = p3.phono3py_inherit_fc2(self.opt)
+        gen.assert_called_once()
+        # built for the harmonic supercell, which is what --dim-fc2 declared
+        self.assertEqual(gen.call_args[0][1], self.HARMONIC_DIM)
+        self.assertEqual(result, self.phon3 / "fc2.hdf5")
+        self.assertEqual(
+            (self.phon3 / "fc2.hdf5").read_text(encoding="utf-8"), "built-fc2"
+        )
+
+    @unittest.skipUnless(HAVE_YAML, "PyYAML not installed")
+    def test_existing_force_constants_are_not_rebuilt(self):
+        (self.phon / p3.PHONOPY_FC_HDF5).write_text("existing", encoding="utf-8")
+        with mock.patch.object(p3, "_generate_harmonic_fc2") as gen:
+            result = p3.phono3py_inherit_fc2(self.opt)
+        gen.assert_not_called()
+        self.assertEqual(
+            (self.phon3 / "fc2.hdf5").read_text(encoding="utf-8"), "existing"
+        )
+        self.assertIsNotNone(result)
+
+    @unittest.skipUnless(HAVE_YAML, "PyYAML not installed")
+    def test_a_supercell_mismatch_is_caught_before_anything_is_built(self):
+        # generating force constants the setup cannot use would be wasted work
+        _write_disp_yaml(
+            self.phon3 / "phono3py_disp.yaml", _diag([2, 2, 2]), _diag([4, 4, 4])
+        )
+        with mock.patch.object(p3, "_generate_harmonic_fc2") as gen:
+            self.assertIsNone(p3.phono3py_inherit_fc2(self.opt))
+        gen.assert_not_called()
+
+    @unittest.skipUnless(HAVE_YAML, "PyYAML not installed")
+    def test_missing_force_sets_stop_the_build(self):
+        (self.phon / "FORCE_SETS").unlink()
+        with mock.patch.object(p3, "_generate_harmonic_fc2") as gen:
+            self.assertIsNone(p3.phono3py_inherit_fc2(self.opt))
+        gen.assert_not_called()
+
+    @unittest.skipUnless(HAVE_YAML, "PyYAML not installed")
+    def test_a_failed_build_is_reported(self):
+        with mock.patch.object(p3, "_generate_harmonic_fc2", return_value=None):
+            self.assertIsNone(p3.phono3py_inherit_fc2(self.opt))
+        self.assertFalse((self.phon3 / "fc2.hdf5").exists())
+
+
+class Fc2GenerationCommandTests(InheritanceFixture):
+    """The generator covers both phonopy generations, as phonopy split --dim off."""
+
+    def test_the_load_form_is_tried_first(self):
+        def _load(folder, args, action):
+            (folder / p3.PHONOPY_FC_HDF5).write_text("x", encoding="utf-8")
+            return "ok"
+
+        with mock.patch.object(
+            p3, "_run_phonopy_load", side_effect=_load
+        ) as load, mock.patch.object(p3.sp, "run") as run:
+            result = p3._generate_harmonic_fc2(self.phon, self.HARMONIC_DIM)
+        self.assertEqual(result, self.phon / p3.PHONOPY_FC_HDF5)
+        self.assertEqual(load.call_args[0][1], ["--writefc", "--hdf5"])
+        run.assert_not_called()
+
+    def test_the_v3_form_is_the_fallback(self):
+        # phonopy v4 moved --dim onto phonopy-init, so this form only lands on v3
+        def _run(cmd, **kwargs):
+            (self.phon / p3.PHONOPY_FC_HDF5).write_text("x", encoding="utf-8")
+            return mock.Mock(stdout="")
+
+        with mock.patch.object(
+            p3, "_run_phonopy_load", return_value=None
+        ), mock.patch.object(p3.sp, "run", side_effect=_run) as run:
+            result = p3._generate_harmonic_fc2(self.phon, self.HARMONIC_DIM)
+        self.assertEqual(result, self.phon / p3.PHONOPY_FC_HDF5)
+        cmd = run.call_args[0][0]
+        self.assertEqual(cmd[0], "phonopy")
+        self.assertIn("--dim=3 3 3", cmd)
+        for flag in ("-c", "POSCAR", "--writefc", "--hdf5", "--pa=auto"):
+            self.assertIn(flag, cmd)
+
+    def test_the_fallback_is_skipped_without_a_known_supercell(self):
+        # the v3 form has to state --dim, so there is nothing to fall back to
+        with mock.patch.object(
+            p3, "_run_phonopy_load", return_value=None
+        ), mock.patch.object(p3.sp, "run") as run:
+            self.assertIsNone(p3._generate_harmonic_fc2(self.phon, None))
+        run.assert_not_called()
+
+    def test_a_missing_phonopy_is_reported(self):
+        with mock.patch.object(
+            p3, "_run_phonopy_load", return_value=None
+        ), mock.patch.object(p3.sp, "run", side_effect=FileNotFoundError):
+            self.assertIsNone(
+                p3._generate_harmonic_fc2(self.phon, self.HARMONIC_DIM)
+            )
+
+
+
 class VersionDispatchTests(unittest.TestCase):
     """The v3 / v4 CLI split is handled the way the harmonic stage handles it.
 

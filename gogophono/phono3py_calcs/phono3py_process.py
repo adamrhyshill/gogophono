@@ -6,8 +6,12 @@ and the force constants themselves - so this stage inherits from that folder
 rather than repeating the work. What is genuinely new here is the third-order
 set:
 
-    2_phonopy_calcs/force_constants.hdf5  ->  3_phono3py_calcs/fc2.hdf5   (copied)
-    3_phono3py_calcs/POSCAR-XXXXX         ->  fc3.hdf5                    (computed)
+    2_phonopy_calcs/FORCE_SETS -> force_constants.hdf5 -> 3_phono3py_calcs/fc2.hdf5
+    3_phono3py_calcs/POSCAR-XXXXX                       -> 3_phono3py_calcs/fc3.hdf5
+
+Only the second line is new work. fc2 comes from the harmonic run either way: its
+force_constants.hdf5 is reused where it exists and built from its FORCE_SETS where
+it does not, so no harmonic displacement set is ever computed twice.
 
 phono3py describes the two supercells separately: ``--dim`` is the (usually
 smaller) supercell the pair displacements are built on, and ``--dim-fc2`` the
@@ -31,6 +35,8 @@ from gogophono.phonopy_calcs.phonopy_process import (
     PHON_DIR_NAME,
     PHON3PY_DIR_NAME,
     _phon_folder,
+    _require_postprocess_inputs,
+    _run_phonopy_load,
     _submit_or_dry,
     _valid_disp_values,
 )
@@ -44,6 +50,12 @@ PHON3_ARRAY_MAX_CONCURRENT = 20
 # The harmonic force-constant files a phonopy run leaves behind. The HDF5 form is
 # what phono3py reads as fc2.hdf5 without any conversion; the text form is only
 # mentioned in diagnostics, as a hint that the HDF5 one is a re-run away.
+#
+# phonopy's '--writefc --hdf5' writes a COMPACT array - (n_prim, n_super, 3, 3)
+# rather than the full (n_super, n_super, 3, 3) - alongside the 'p2s_map' that
+# indexes it. phono3py's own reader takes that in its stride (checked against
+# phonopy/phono3py 4.4.0: read_fc2_from_hdf5 returns the compact array intact),
+# so the copy needs no '--full-fc' and no conversion.
 PHONOPY_FC_HDF5 = "force_constants.hdf5"
 PHONOPY_FC_TEXT = "FORCE_CONSTANTS"
 
@@ -163,6 +175,70 @@ def _run_phono3py_fc(phon3_folder_path, action):
             return None
 
         return result
+
+
+def _generate_harmonic_fc2(phon_folder_path, dim):
+    """Write force_constants.hdf5 in the harmonic folder from its FORCE_SETS.
+
+    This is what makes "reuse the phonopy force constants" the default rather
+    than a step the user has to remember: if the harmonic stage was only taken as
+    far as FORCE_SETS, the HDF5 force constants phono3py needs are built here.
+
+    Two command forms are tried, because phonopy split them across its v3 -> v4
+    boundary the same way phono3py did:
+
+      both:    ``phonopy-load phonopy_disp.yaml --writefc --hdf5``
+      v3 only: ``phonopy -c POSCAR --dim="na nb nc" --writefc --hdf5 --pa=auto``
+
+    v4 moved ``--dim`` off the 'phonopy' command onto 'phonopy-init', so the
+    second form only ever succeeds on v3 - it is the fallback for a v3 whose
+    phonopy-load cannot rebuild the force constants. ``dim`` is the harmonic
+    supercell (from phonopy_disp.yaml); without it the fallback is skipped.
+    Returns the force_constants.hdf5 path, or None.
+    """
+    fc_hdf5 = phon_folder_path / PHONOPY_FC_HDF5
+
+    # phonopy-load rebuilds the force constants from phonopy_disp.yaml +
+    # FORCE_SETS, so neither the supercell nor the primitive axis is re-stated
+    if _run_phonopy_load(
+        phon_folder_path, ["--writefc", "--hdf5"], "write force_constants.hdf5"
+    ) is not None and fc_hdf5.exists():
+        return fc_hdf5
+
+    if not dim:
+        return None
+
+    # v3 fallback: state the cell, supercell and primitive axis explicitly
+    print("Retrying with the phonopy v3 force-constant command.")
+    args = [
+        "-c",
+        "POSCAR",
+        f"--dim={dim[0]} {dim[1]} {dim[2]}",
+        "--writefc",
+        "--hdf5",
+        "--pa=auto",
+    ]
+    try:
+        result = sp.run(
+            ["phonopy", *args],
+            cwd=phon_folder_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        print(
+            "ERROR: the 'phonopy' command was not found. Is phonopy installed / "
+            "the anaconda module loaded?"
+        )
+        return None
+    except sp.CalledProcessError as e:
+        print("ERROR: phonopy failed to write force_constants.hdf5.")
+        print((e.stdout or "") + (e.stderr or ""))
+        return None
+
+    print(result.stdout)
+    return fc_hdf5 if fc_hdf5.exists() else None
 
 
 def _diagonal_dim(matrix):
@@ -598,18 +674,20 @@ def phono3py_force_sets(opt_folder_path):
 
 
 def phono3py_inherit_fc2(opt_folder_path):
-    """Take the harmonic force constants over from the phonopy stage as fc2.hdf5.
+    """Put the phonopy stage's harmonic force constants in place as fc2.hdf5.
 
-    This is the step that makes the anharmonic stage cheaper than it looks: the
-    second-order force constants already sit in 2_phonopy_calcs, so they are
-    copied in rather than recomputed from a fresh harmonic displacement set.
+    Reusing them is the default route to fc2 - the harmonic data is already in
+    2_phonopy_calcs, so nothing here recomputes it from a fresh displacement set.
     phono3py reads an fc2.hdf5 in its working folder in place of FORCES_FC2.
 
-    The copy is only valid if it describes the supercell phono3py expects, so the
+    The phonopy stage may only have been taken as far as FORCE_SETS, so
+    force_constants.hdf5 is built there when it is missing (see
+    :func:`_generate_harmonic_fc2`) rather than sending the user back to the
+    phonopy menu. It is only valid on the supercell phono3py expects, so the
     harmonic supercell (phonopy_disp.yaml) is checked against the one recorded at
     setup time (phono3py_disp.yaml's phonon_supercell_matrix, or its
-    supercell_matrix when no separate --dim-fc2 was given). Returns the fc2.hdf5
-    path, or None.
+    supercell_matrix when no separate --dim-fc2 was given) before anything is
+    built. Returns the fc2.hdf5 path, or None.
     """
     phon = _phon_folder(opt_folder_path)
     phon3 = _phon3_folder(opt_folder_path)
@@ -621,21 +699,10 @@ def phono3py_inherit_fc2(opt_folder_path):
         )
         return None
 
-    source = phon / PHONOPY_FC_HDF5
-    if not source.exists():
-        print(
-            f"ERROR: {source} not found. Write the harmonic force constants "
-            "first (Phonopy menu -> Force generation, option 4)."
-        )
-        if (phon / PHONOPY_FC_TEXT).exists():
-            print(
-                f"       (the text {PHONOPY_FC_TEXT} is there, but phono3py "
-                "reads fc2 as HDF5 - that option writes both.)"
-            )
-        return None
-
     # the supercell phono3py will expect fc2 on: the separate harmonic one when
-    # --dim-fc2 was declared at setup, otherwise the fc3 supercell itself
+    # --dim-fc2 was declared at setup, otherwise the fc3 supercell itself. This is
+    # checked before anything is built, so a setup pointed at the wrong supercell
+    # fails immediately instead of after generating force constants it cannot use.
     disp_yaml = phon3 / "phono3py_disp.yaml"
     expected = _supercell_dim(
         disp_yaml, "phonon_supercell_matrix"
@@ -654,9 +721,27 @@ def phono3py_inherit_fc2(opt_folder_path):
     if not expected or not found:
         print(
             "WARNING: could not confirm the fc2 supercell from the displacement "
-            "yaml files. phono3py will reject the copied fc2.hdf5 if it does not "
-            "match."
+            "yaml files. phono3py will reject the fc2.hdf5 if it does not match."
         )
+
+    # build the harmonic force constants if the phonopy stage stopped at
+    # FORCE_SETS, so reusing them is the default rather than a step to remember
+    source = phon / PHONOPY_FC_HDF5
+    if not source.exists():
+        print(
+            f"No {PHONOPY_FC_HDF5} in {phon} - building it from the harmonic "
+            "FORCE_SETS."
+        )
+        if not _require_postprocess_inputs(phon):
+            return None
+        source = _generate_harmonic_fc2(phon, found)
+        if source is None:
+            print(
+                f"ERROR: could not build {PHONOPY_FC_HDF5} in {phon}. Write the "
+                "harmonic force constants from the Phonopy menu (Force "
+                "generation, option 4) and try again."
+            )
+            return None
 
     target = phon3 / "fc2.hdf5"
     shutil.copy(source, target)
