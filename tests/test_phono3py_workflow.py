@@ -11,6 +11,7 @@ As with the other test modules, heavy third-party libraries the modules import a
 load time are replaced with lightweight stand-ins only when they are not installed.
 """
 
+import json
 import shutil
 import sys
 import tempfile
@@ -648,6 +649,269 @@ class VersionDispatchTests(unittest.TestCase):
                 self.assertIsNone(p3._run_phono3py_fc("cwd", "write fc3.hdf5"))
         self.assertEqual(run.call_count, 1)
 
+
+
+
+
+def _importable(name):
+    try:
+        __import__(name)
+    except Exception:
+        return False
+    return not isinstance(sys.modules.get(name), mock.MagicMock)
+
+
+HAVE_ANALYSIS = all(_importable(m) for m in ("h5py", "numpy", "pandas", "matplotlib"))
+
+
+class KappaNamingTests(unittest.TestCase):
+    """The kappa file name is how a sweep keeps its meshes apart."""
+
+    def test_filename_matches_phono3py_convention(self):
+        # phono3py builds the suffix as '-m%d%d%d'
+        self.assertEqual(p3._kappa_filename([11, 11, 11]), "kappa-m111111.hdf5")
+        self.assertEqual(p3._kappa_filename([7, 7, 7]), "kappa-m777.hdf5")
+        self.assertEqual(p3._kappa_filename([9, 9, 11]), "kappa-m9911.hdf5")
+
+
+class TransportArgsTests(unittest.TestCase):
+    """Each transport treatment maps to the flags its phono3py version wants."""
+
+    def test_rta_and_lbte(self):
+        self.assertEqual(p3._transport_args("rta"), ["--br"])
+        self.assertEqual(p3._transport_args("lbte"), ["--lbte"])
+
+    def test_wigner_on_v3_uses_the_removed_flag(self):
+        with mock.patch.object(p3, "_phono3py_is_v4", return_value=False):
+            self.assertEqual(p3._transport_args("wigner"), ["--br", "--wigner"])
+
+    def test_wigner_on_v4_uses_the_plugin_transport_type(self):
+        # v4 removed --wigner; the solver is the separate phono3py-wte plugin
+        with mock.patch.object(p3, "_phono3py_is_v4", return_value=True):
+            self.assertEqual(p3._transport_args("wigner"), ["--br", "--tt", "wte"])
+
+    def test_an_unknown_mode_is_refused(self):
+        self.assertIsNone(p3._transport_args("nonsense"))
+
+
+class KappaSubmitTests(InheritanceFixture):
+    """A sweep is a job array over meshes, all reading the same force constants."""
+
+    def setUp(self):
+        super().setUp()
+        self.phon3.mkdir()
+        _write_disp_yaml(self.phon3 / "phono3py_disp.yaml", _diag([2, 2, 2]))
+        for name in ("fc2.hdf5", "fc3.hdf5"):
+            (self.phon3 / name).write_text("x", encoding="utf-8")
+
+    def _submit(self, meshes, mode="rta", dry_run=False):
+        with mock.patch.object(
+            p3.hpc, "write_job_script", return_value="#!/bin/bash\n"
+        ) as write, mock.patch.object(p3.shutil, "copy"), mock.patch.object(
+            p3, "_submit_or_dry"
+        ) as submit:
+            p3.phono3py_kappa_submit(
+                self.opt, meshes, dry_run=dry_run, mode=mode
+            )
+        return write, submit
+
+    def _config(self):
+        with open(self.phon3 / "kappa_job.json") as handle:
+            return json.load(handle)
+
+    def test_the_array_has_one_task_per_mesh(self):
+        write, submit = self._submit([[7, 7, 7], [9, 9, 9], [11, 11, 11]])
+        self.assertEqual(write.call_args.kwargs["array_size"], 3)
+        self.assertEqual(
+            write.call_args.kwargs["array_throttle"], p3.KAPPA_ARRAY_MAX_CONCURRENT
+        )
+        submit.assert_called_once()
+
+    def test_the_job_config_carries_the_meshes_and_mode(self):
+        self._submit([[7, 7, 7], [9, 9, 9]])
+        config = self._config()
+        self.assertEqual(config["meshes"], [[7, 7, 7], [9, 9, 9]])
+        self.assertEqual(config["mode_args"], ["--br"])
+        self.assertEqual(config["primary"], ["phono3py", "phono3py_disp.yaml"])
+
+    @unittest.skipUnless(HAVE_YAML, "PyYAML not installed")
+    def test_the_v3_fallback_states_the_supercell(self):
+        # a v3 phono3py that will not take the yaml alone needs -c and --dim
+        self._submit([[7, 7, 7]])
+        fallback = self._config()["fallback"]
+        self.assertIn("--dim=2 2 2", fallback)
+        self.assertIn("-c", fallback)
+        self.assertIn("POSCAR", fallback)
+
+    def test_lbte_mode_is_passed_through(self):
+        self._submit([[7, 7, 7]], mode="lbte")
+        self.assertEqual(self._config()["mode_args"], ["--lbte"])
+
+    def test_dry_run_is_passed_through(self):
+        _, submit = self._submit([[7, 7, 7]], dry_run=True)
+        self.assertIs(submit.call_args[0][1], True)
+
+    def test_missing_force_constants_abort(self):
+        # every mesh reads these, so without them the array would fail per task
+        (self.phon3 / "fc3.hdf5").unlink()
+        write, _ = self._submit([[7, 7, 7]])
+        write.assert_not_called()
+
+    def test_an_invalid_mesh_aborts(self):
+        write, _ = self._submit([[7, 0, 7]])
+        write.assert_not_called()
+
+    def test_no_meshes_aborts(self):
+        write, _ = self._submit([])
+        write.assert_not_called()
+
+
+@unittest.skipUnless(HAVE_ANALYSIS, "h5py/numpy/pandas/matplotlib not installed")
+class KappaCollectTests(InheritanceFixture):
+    """The convergence table is read back from real kappa hdf5 files."""
+
+    def setUp(self):
+        super().setUp()
+        self.phon3.mkdir()
+
+    def _write_kappa(self, mesh, kappa_300, extras=None):
+        """A kappa file shaped like phono3py's, at 200/300/400 K."""
+        import h5py
+        import numpy as np
+
+        temps = np.array([200.0, 300.0, 400.0])
+        # six components (xx, yy, zz, yz, xz, xy); the off-diagonals stay zero
+        kappa = np.zeros((3, 6))
+        for i, scale in enumerate((1.5, 1.0, 0.75)):
+            kappa[i, :3] = np.array(kappa_300) * scale
+        path = self.phon3 / p3._kappa_filename(mesh)
+        with h5py.File(path, "w") as f:
+            f.create_dataset("temperature", data=temps)
+            f.create_dataset("kappa", data=kappa)
+            f.create_dataset("mesh", data=np.array(mesh))
+            for key, value in (extras or {}).items():
+                f.create_dataset(key, data=value)
+        return path
+
+    def test_meshes_are_ordered_by_q_point_count(self):
+        import pandas as pd
+
+        # written coarsest-last so alphabetical order would get it wrong
+        self._write_kappa([11, 11, 11], [10.0, 10.0, 10.0])
+        self._write_kappa([7, 7, 7], [12.0, 12.0, 12.0])
+        self._write_kappa([9, 9, 9], [10.5, 10.5, 10.5])
+        csv = p3.phono3py_kappa_collect(self.opt, temperature=300.0)
+        self.assertIsNotNone(csv)
+        df = pd.read_csv(csv)
+        self.assertEqual(list(df["mesh"]), ["7x7x7", "9x9x9", "11x11x11"])
+        self.assertEqual(list(df["q_points"]), [343, 729, 1331])
+
+    def test_the_change_column_compares_with_the_coarser_mesh(self):
+        import math
+
+        import pandas as pd
+
+        self._write_kappa([7, 7, 7], [10.0, 10.0, 10.0])
+        self._write_kappa([9, 9, 9], [11.0, 11.0, 11.0])
+        csv = p3.phono3py_kappa_collect(self.opt, temperature=300.0)
+        df = pd.read_csv(csv)
+        # the coarsest mesh has nothing to compare against
+        self.assertTrue(math.isnan(df["change_pct"].iloc[0]))
+        self.assertAlmostEqual(df["change_pct"].iloc[1], 10.0, places=6)
+
+    def test_kappa_is_read_at_the_requested_temperature(self):
+        import pandas as pd
+
+        self._write_kappa([7, 7, 7], [10.0, 10.0, 10.0])
+        csv = p3.phono3py_kappa_collect(self.opt, temperature=400.0)
+        df = pd.read_csv(csv)
+        self.assertEqual(df["temperature_K"].iloc[0], 400.0)
+        # the 400 K row was scaled to 0.75 of the 300 K value
+        self.assertAlmostEqual(df["kappa_avg"].iloc[0], 7.5, places=6)
+
+    def test_anisotropic_components_are_kept_and_averaged(self):
+        import pandas as pd
+
+        self._write_kappa([7, 7, 7], [3.0, 6.0, 9.0])
+        csv = p3.phono3py_kappa_collect(self.opt, temperature=300.0)
+        df = pd.read_csv(csv)
+        self.assertAlmostEqual(df["kappa_xx"].iloc[0], 3.0, places=6)
+        self.assertAlmostEqual(df["kappa_zz"].iloc[0], 9.0, places=6)
+        # trace/3
+        self.assertAlmostEqual(df["kappa_avg"].iloc[0], 6.0, places=6)
+
+    def test_wigner_coherence_terms_are_picked_up(self):
+        import numpy as np
+        import pandas as pd
+
+        # a Wigner run adds its own kappa_* tensors; they are collected as found
+        extra = np.zeros((3, 6))
+        extra[:, :3] = 2.0
+        self._write_kappa([7, 7, 7], [10.0, 10.0, 10.0], extras={"kappa_C": extra})
+        csv = p3.phono3py_kappa_collect(self.opt, temperature=300.0)
+        df = pd.read_csv(csv)
+        self.assertIn("kappa_C_avg", df.columns)
+        self.assertAlmostEqual(df["kappa_C_avg"].iloc[0], 2.0, places=6)
+
+    def test_the_figure_is_written_alongside_the_csv(self):
+        self._write_kappa([7, 7, 7], [10.0, 10.0, 10.0])
+        csv = p3.phono3py_kappa_collect(self.opt, temperature=300.0)
+        self.assertTrue(csv.exists())
+        self.assertTrue((csv.parent / "kappa_convergence.pdf").exists())
+        # results land in the shared analysis folder, not the calculation one
+        self.assertEqual(csv.parent.name, "lattice_thermal")
+        self.assertEqual(csv.parent.parent.name, "analysis")
+
+    def test_no_kappa_files_is_reported(self):
+        self.assertIsNone(p3.phono3py_kappa_collect(self.opt))
+
+    def test_an_unreadable_file_is_skipped_not_fatal(self):
+        import pandas as pd
+
+        self._write_kappa([7, 7, 7], [10.0, 10.0, 10.0])
+        (self.phon3 / "kappa-m999.hdf5").write_text("not hdf5", encoding="utf-8")
+        csv = p3.phono3py_kappa_collect(self.opt, temperature=300.0)
+        self.assertIsNotNone(csv)
+        self.assertEqual(len(pd.read_csv(csv)), 1)
+
+
+class KaccumTests(InheritanceFixture):
+    """kaccum runs against a chosen kappa file and its output is kept verbatim."""
+
+    def setUp(self):
+        super().setUp()
+        self.phon3.mkdir()
+        (self.phon3 / "phono3py_disp.yaml").write_text("x", encoding="utf-8")
+
+    def test_the_densest_mesh_is_used_by_default(self):
+        for mesh in ([7, 7, 7], [11, 11, 11]):
+            (self.phon3 / p3._kappa_filename(mesh)).write_text("x", encoding="utf-8")
+        with mock.patch.object(
+            p3.sp, "run", return_value=mock.Mock(stdout="# data\n")
+        ) as run:
+            out = p3.phono3py_kaccum(self.opt)
+        self.assertIn("kappa-m111111.hdf5", run.call_args[0][0])
+        self.assertIsNotNone(out)
+        self.assertEqual(out.read_text(encoding="utf-8"), "# data\n")
+
+    def test_the_mfp_flag_is_passed_and_named(self):
+        (self.phon3 / p3._kappa_filename([7, 7, 7])).write_text("x", encoding="utf-8")
+        with mock.patch.object(
+            p3.sp, "run", return_value=mock.Mock(stdout="x")
+        ) as run:
+            out = p3.phono3py_kaccum(self.opt, versus_mfp=True)
+        self.assertIn("--mfp", run.call_args[0][0])
+        self.assertIn("mfp", out.name)
+
+    def test_a_named_mesh_without_a_kappa_file_is_reported(self):
+        with mock.patch.object(p3.sp, "run") as run:
+            self.assertIsNone(p3.phono3py_kaccum(self.opt, mesh=[7, 7, 7]))
+        run.assert_not_called()
+
+    def test_no_kappa_files_is_reported(self):
+        with mock.patch.object(p3.sp, "run") as run:
+            self.assertIsNone(p3.phono3py_kaccum(self.opt))
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

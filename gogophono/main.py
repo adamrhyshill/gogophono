@@ -70,6 +70,10 @@ from gogophono.phono3py_calcs.phono3py_process import (
     phono3py_force_sets,
     phono3py_inherit_fc2,
     phono3py_force_constants,
+    phono3py_kappa_submit,
+    phono3py_kappa_collect,
+    phono3py_kaccum,
+    TRANSPORT_NAMES,
 )
 import gogophono.workflow.workflow as workflow
 from gogophono.io_menu.hpc_scripts import prompt_job_resources
@@ -994,6 +998,104 @@ def phono3py_force_menu(opt_path, dry_run=False):
                 pause()
 
 
+def _prompt_mesh_sweep():
+    """Collect the q-point meshes for a convergence sweep.
+
+    Gamma-centred meshes sample the region around Gamma differently for odd and
+    even N, so a sequence that mixes the two looks noisy even when it is
+    converging; the prompt asks for one parity and steps by two.
+    """
+    print(
+        "A sweep runs the same force constants at several meshes - no further "
+        "VASP work, so this is cheap."
+    )
+    start = get_positive_int("Enter the coarsest mesh (e.g. 7 for 7x7x7): ")
+    stop = get_positive_int("Enter the densest mesh (e.g. 15 for 15x15x15): ")
+    if stop < start:
+        print("ERROR: the densest mesh must not be coarser than the coarsest.")
+        return None
+    # step by two to keep every mesh the same parity as the first
+    values = list(range(start, stop + 1, 2))
+    meshes = [[n, n, n] for n in values]
+    labels = ", ".join(f"{n}x{n}x{n}" for n in values)
+    print(f"\n{len(meshes)} mesh(es) to run: {labels}")
+    if not get_confirm("Proceed? (y/n): "):
+        return None
+    return meshes
+
+
+def phono3py_kappa_menu(opt_path, dry_run=False):
+    # Lattice thermal conductivity: the q-point convergence sweep, the single
+    # production runs (RTA / LBTE / Wigner) and the analysis that reads their
+    # kappa-mNNN.hdf5 files back. All of these reuse the same fc2/fc3, so only
+    # the force generation before them costs VASP time. dry_run is inherited.
+    while True:
+        clear_screen()
+        print("\n--- Phono3py: Thermal conductivity ---")
+        print("1. q-point convergence sweep (RTA over several meshes)")
+        print("2. Collect & plot convergence (kappa vs mesh)")
+        print("3. Cumulative kappa vs frequency / mean free path")
+        print("4. Single RTA calculation")
+        print("5. Direct solution of the LBTE")
+        print("6. Wigner transport equation (coherences)")
+        print("q. Back to phono3py menu")
+        if dry_run:
+            print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
+        print(f"\nOptimised calc path = {opt_path}")
+
+        choice = input("\nChoose a conductivity option: ").strip().lower()
+
+        match choice:
+            case "1":
+                print("q-point convergence sweep:")
+                meshes = _prompt_mesh_sweep()
+                if meshes:
+                    resources = prompt_job_resources()
+                    phono3py_kappa_submit(
+                        opt_path, meshes, resources, dry_run, mode="rta"
+                    )
+                pause()
+            case "2":
+                print("Collect & plot the convergence:")
+                # reads every kappa-mNNN.hdf5 written so far and tabulates the
+                # change between successive meshes
+                temp = get_float("Temperature to compare at (K, e.g. 300): ")
+                phono3py_kappa_collect(opt_path, temp)
+                pause()
+            case "3":
+                print("Cumulative kappa:")
+                # the sharper convergence diagnostic: a stepped or still-rising
+                # low-frequency tail means the mesh misses the modes that carry
+                # most of the heat, even when the total looks settled
+                by_mfp = get_confirm(
+                    "Plot against mean free path? n uses frequency (y/n): "
+                )
+                phono3py_kaccum(opt_path, versus_mfp=by_mfp)
+                pause()
+            case "4" | "5" | "6":
+                mode = {"4": "rta", "5": "lbte", "6": "wigner"}[choice]
+                print(f"{TRANSPORT_NAMES[mode]}:")
+                if mode == "lbte":
+                    print(
+                        "NOTE: the direct LBTE solution is far more expensive in "
+                        "time and memory than RTA - converge the mesh under RTA "
+                        "first, then run this once at the chosen mesh."
+                    )
+                na = get_positive_int("Enter sampling mesh (a-axis): ")
+                nb = get_positive_int("Enter sampling mesh (b-axis): ")
+                nc = get_positive_int("Enter sampling mesh (c-axis): ")
+                resources = prompt_job_resources()
+                phono3py_kappa_submit(
+                    opt_path, [[na, nb, nc]], resources, dry_run, mode=mode
+                )
+                pause()
+            case "q":
+                break
+            case _:
+                print("\nERROR: Invalid choice in conductivity menu.")
+                pause()
+
+
 def phono3py_menu():
     # dry-run mode prepares job inputs/scripts without submitting to the queue,
     # so a setup can be validated before committing HPC time
@@ -1013,10 +1115,9 @@ def phono3py_menu():
         print("1. Update path (optimised calc folder, or a working folder)")
         print(f"2. Harmonic inheritance status (what {PHON_DIR_NAME} provides)")
         print("3. Force generation (pair displacements -> fc3)")
-        print("4. Boltzmann Transport Equation (BTE) (WIP)")
-        print("5. Wigner corrections (WIP)")
-        print("6. Lifetime calculations (WIP)")
-        print("7. JDOS and weighted JDOS calculation (WIP)")
+        print("4. Thermal conductivity (convergence, RTA / LBTE / Wigner)")
+        print("5. Lifetime calculations (WIP)")
+        print("6. JDOS and weighted JDOS calculation (WIP)")
         print(f"D. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
         print("q. Return to main menu")
 
@@ -1077,18 +1178,14 @@ def phono3py_menu():
                 # pair displacements -> force calcs -> FORCES_FC3 -> fc3.hdf5
                 phono3py_force_menu(opt_path, dry_run)
             case "4":
-                print("LBTE calcs.")
-                # placeholder - will need to discuss
-                pause()
+                # convergence sweep, RTA / LBTE / Wigner runs, and the analysis
+                # that reads their kappa-mNNN.hdf5 files back
+                phono3py_kappa_menu(opt_path, dry_run)
             case "5":
-                print("Wigner corrections.")
-                # placeholder - will need to discuss
-                pause()
-            case "6":
                 print("Lifetime calculations.")
                 # placeholder - will need to discuss
                 pause()
-            case "7":
+            case "6":
                 print("JDOS / weighted JDOS.")
                 # placeholder - will need to discuss
                 pause()
