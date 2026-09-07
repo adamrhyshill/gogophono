@@ -434,11 +434,16 @@ def phono3py_setup(
 ):
     """Create the pair-displaced supercells the third-order force constants need.
 
-    ``disp_values`` are the ``--dim`` multipliers for the fc3 supercell. ``fc2_dim``
-    is the harmonic supercell to declare with ``--dim-fc2``; passing None reads it
-    from the phonopy run, which is what keeps an inherited fc2 valid. When the two
-    supercells are the same size the flag is omitted entirely - phono3py then uses
-    the one supercell for both orders, and the inherited fc2 still matches it.
+    ``disp_values`` are the ``--dim`` multipliers for the fc3 supercell. Passing
+    None - the default route - inherits the supercell the phonopy run used, which
+    is the case fc3 supercells are usually chosen at or below: the two orders then
+    share one supercell, ``--dim-fc2`` is not needed at all, and the inherited fc2
+    matches by construction. A caller that names its own supercell overrules that,
+    and a larger one than the harmonic run's is flagged rather than refused.
+
+    ``fc2_dim`` is the harmonic supercell to declare with ``--dim-fc2``; passing
+    None reads it from the phonopy run, which is what keeps an inherited fc2
+    valid. When it matches the fc3 supercell the flag is omitted entirely.
 
     ``cutoff_pair_distance`` (A) drops pair displacements whose two atoms sit
     further apart than the cutoff. The displacement count grows steeply with
@@ -447,9 +452,6 @@ def phono3py_setup(
 
     Writes phono3py_disp.yaml and POSCAR-XXXXX into 3_phono3py_calcs.
     """
-    if not _valid_disp_values(disp_values, context="fc3 supercell"):
-        return
-
     phon = _phon_folder(opt_folder_path)
     if not phon.is_dir():
         print(
@@ -458,11 +460,31 @@ def phono3py_setup(
         )
         return
 
+    # the supercell the phonopy run used: the default for the fc3 displacements
+    # and for --dim-fc2 alike
+    harmonic = harmonic_dim(opt_folder_path)
+
+    if disp_values is None:
+        if harmonic is None:
+            print(
+                "ERROR: could not read the harmonic supercell from "
+                f"{phon / 'phonopy_disp.yaml'}, so there is none to inherit. "
+                "Give the fc3 supercell explicitly."
+            )
+            return
+        disp_values = list(harmonic)
+        print(
+            f"Inheriting the harmonic supercell {disp_values[0]}x{disp_values[1]}"
+            f"x{disp_values[2]} for the fc3 displacements."
+        )
+    if not _valid_disp_values(disp_values, context="fc3 supercell"):
+        return
+
     # the harmonic supercell to declare to phono3py. Read from the phonopy run
     # unless the caller pinned one: an fc2 taken over from that run is only valid
     # on the supercell it was computed on.
     if fc2_dim is None:
-        fc2_dim = harmonic_dim(opt_folder_path)
+        fc2_dim = harmonic
         if fc2_dim is None:
             print(
                 "WARNING: could not read the harmonic supercell from "
@@ -472,6 +494,18 @@ def phono3py_setup(
             )
     elif not _valid_disp_values(fc2_dim, context="fc2 supercell"):
         return
+
+    # an fc3 supercell is normally at or below the harmonic one - the pair
+    # displacement count scales far more steeply with size than the harmonic set
+    # does, so a larger one is usually a slip rather than a choice
+    if harmonic and any(n > h for n, h in zip(disp_values, harmonic)):
+        print(
+            f"WARNING: the fc3 supercell {disp_values[0]}x{disp_values[1]}x"
+            f"{disp_values[2]} is larger than the harmonic "
+            f"{harmonic[0]}x{harmonic[1]}x{harmonic[2]} on at least one axis. "
+            "Third-order supercells are normally equal to or smaller than the "
+            "harmonic one - check this is what you intended."
+        )
 
     phon3 = _phon3_folder(opt_folder_path)
     os.makedirs(phon3, exist_ok=True)

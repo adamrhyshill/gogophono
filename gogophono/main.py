@@ -934,18 +934,25 @@ def phono3py_force_menu(opt_path, dry_run=False):
         match choice:
             case "1":
                 print("Create pair-displaced supercells:")
-                # the fc3 supercell is normally SMALLER than the harmonic one -
-                # the displacement count scales with its atom count squared, so
-                # the harmonic size is rarely affordable here
+                # the fc3 supercell defaults to the harmonic one. Both orders
+                # then share a supercell, so the inherited fc2 matches without
+                # --dim-fc2; a smaller one is the usual reason to overrule it,
+                # since the pair displacement count grows steeply with size
                 harmonic = harmonic_dim(opt_path)
+                disp = None
                 if harmonic:
                     print(
                         f"Harmonic supercell was {harmonic[0]}x{harmonic[1]}x"
-                        f"{harmonic[2]}; fc3 is usually smaller (e.g. 2x2x2)."
+                        f"{harmonic[2]}."
                     )
-                na = get_positive_int("Enter value for fc3 supercell (a-axis): ")
-                nb = get_positive_int("Enter value for fc3 supercell (b-axis): ")
-                nc = get_positive_int("Enter value for fc3 supercell (c-axis): ")
+                if not harmonic or not get_confirm(
+                    "Use the same supercell for the fc3 displacements? "
+                    "n lets you enter a smaller one (y/n): "
+                ):
+                    na = get_positive_int("Enter value for fc3 supercell (a-axis): ")
+                    nb = get_positive_int("Enter value for fc3 supercell (b-axis): ")
+                    nc = get_positive_int("Enter value for fc3 supercell (c-axis): ")
+                    disp = [na, nb, nc]
                 # the pair cutoff is what keeps the displacement count feasible;
                 # skipping it keeps every pair, which is often thousands of runs
                 cutoff = None
@@ -954,7 +961,8 @@ def phono3py_force_menu(opt_path, dry_run=False):
                     "(y/n): "
                 ):
                     cutoff = get_float("Enter cutoff pair distance (Angstrom): ")
-                phono3py_setup([na, nb, nc], opt_path, cutoff_pair_distance=cutoff)
+                # disp stays None to inherit the harmonic supercell
+                phono3py_setup(disp, opt_path, cutoff_pair_distance=cutoff)
                 pause()
             case "2":
                 print("Submit force calculations:")

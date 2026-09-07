@@ -154,6 +154,7 @@ class SetupTests(InheritanceFixture):
             harmonic = self.HARMONIC_DIM
         with mock.patch.object(p3, "_run_phono3py_setup") as run, mock.patch.object(
             p3, "_supercell_dim", return_value=harmonic
+        ), mock.patch.object(p3, "harmonic_dim", return_value=harmonic
         ), mock.patch.object(p3.vp, "write_incar"), mock.patch.object(
             p3.vp, "write_k_points"
         ) as write_k:
@@ -167,6 +168,38 @@ class SetupTests(InheritanceFixture):
             p3.phono3py_setup(disp_values, self.opt, **kwargs)
             self.assertTrue(run.called, "phono3py was never invoked")
             return run.call_args[0][1], write_k
+
+    def test_the_harmonic_supercell_is_inherited_by_default(self):
+        # an fc3 supercell is normally at or below the harmonic one, so the
+        # harmonic one is the default rather than something to re-enter
+        args, _ = self._run_setup(None)
+        self.assertIn("--dim=3 3 3", args)
+        # both orders share the supercell, so --dim-fc2 is not needed at all
+        self.assertFalse([a for a in args if a.startswith("--dim-fc2")])
+
+    def test_an_explicit_supercell_overrules_the_default(self):
+        args, _ = self._run_setup([2, 2, 2])
+        self.assertIn("--dim=2 2 2", args)
+
+    def test_inheriting_needs_a_readable_harmonic_supercell(self):
+        with mock.patch.object(p3, "_run_phono3py_setup") as run, mock.patch.object(
+            p3, "harmonic_dim", return_value=None
+        ):
+            p3.phono3py_setup(None, self.opt)
+        run.assert_not_called()
+
+    def test_a_supercell_larger_than_the_harmonic_one_is_flagged(self):
+        # allowed, since the user may mean it - but it inverts the usual relation
+        with mock.patch.object(sys.stdout, "write") as out:
+            self._run_setup([4, 4, 4])
+        printed = "".join(c.args[0] for c in out.call_args_list)
+        self.assertIn("larger than the harmonic", printed)
+
+    def test_no_warning_when_the_supercell_is_smaller(self):
+        with mock.patch.object(sys.stdout, "write") as out:
+            self._run_setup([2, 2, 2])
+        printed = "".join(c.args[0] for c in out.call_args_list)
+        self.assertNotIn("larger than the harmonic", printed)
 
     def test_dim_fc2_matches_the_harmonic_run(self):
         # this is the inheritance: fc2 is only transferable if phono3py is told
