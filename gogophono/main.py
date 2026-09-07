@@ -60,6 +60,16 @@ from gogophono.phonopy_calcs.phonopy_process import (
     phonopy_stability_check,
     report_qha_results,
     phonopy_gruneisen,
+    PHON_DIR_NAME,
+)
+from gogophono.phono3py_calcs.phono3py_process import (
+    harmonic_dim,
+    report_harmonic_inheritance,
+    phono3py_setup,
+    phono3py_forces_submit,
+    phono3py_force_sets,
+    phono3py_inherit_fc2,
+    phono3py_force_constants,
 )
 import gogophono.workflow.workflow as workflow
 from gogophono.io_menu.hpc_scripts import prompt_job_resources
@@ -902,43 +912,181 @@ def phonopy_menu():
                 pause()
 
 
-def phono3py_menu():
+def phono3py_force_menu(opt_path, dry_run=False):
+    # The third-order pipeline (pair displacements -> force calcs -> FORCES_FC3
+    # -> fc3.hdf5), with the harmonic fc2 taken over from the phonopy stage
+    # rather than recomputed. Each step feeds the next; dry_run is inherited.
     while True:
         clear_screen()
-        print("\n--- Phono3py Menu (WIP) ---")
-        print("1. Create displaced supercells.")
-        print("2. Create force sets.")
-        print("3. Boltzmann Transport Equation (BTE).")
-        print("4. Wigner corrections.")
-        print("5. Lifetime calculations.")
-        print("6. JDOS and weighted JDOS calculation.")
+        print("\n--- Phono3py: Force generation ---")
+        print("1. Create pair-displaced supercells (fc3)")
+        print("2. Submit force calculations")
+        print("3. Create force sets (FORCES_FC3)")
+        print(f"4. Inherit harmonic force constants from {PHON_DIR_NAME} (fc2.hdf5)")
+        print("5. Write third-order force constants (fc3.hdf5)")
+        print("q. Back to phono3py menu")
+        if dry_run:
+            print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
+        print(f"\nOptimised calc path = {opt_path}")
+
+        choice = input("\nChoose force-generation option: ").strip().lower()
+
+        match choice:
+            case "1":
+                print("Create pair-displaced supercells:")
+                # the fc3 supercell is normally SMALLER than the harmonic one -
+                # the displacement count scales with its atom count squared, so
+                # the harmonic size is rarely affordable here
+                harmonic = harmonic_dim(opt_path)
+                if harmonic:
+                    print(
+                        f"Harmonic supercell was {harmonic[0]}x{harmonic[1]}x"
+                        f"{harmonic[2]}; fc3 is usually smaller (e.g. 2x2x2)."
+                    )
+                na = get_positive_int("Enter value for fc3 supercell (a-axis): ")
+                nb = get_positive_int("Enter value for fc3 supercell (b-axis): ")
+                nc = get_positive_int("Enter value for fc3 supercell (c-axis): ")
+                # the pair cutoff is what keeps the displacement count feasible;
+                # skipping it keeps every pair, which is often thousands of runs
+                cutoff = None
+                if get_confirm(
+                    "Set a cutoff pair distance to cut the displacement count? "
+                    "(y/n): "
+                ):
+                    cutoff = get_float("Enter cutoff pair distance (Angstrom): ")
+                phono3py_setup([na, nb, nc], opt_path, cutoff_pair_distance=cutoff)
+                pause()
+            case "2":
+                print("Submit force calculations:")
+                # one static VASP run per pair displacement, as a job array
+                resources = prompt_job_resources()
+                phono3py_forces_submit(opt_path, resources, dry_run)
+                pause()
+            case "3":
+                print("Extract 2nd derivative force sets data:")
+                # collect disp-XXXXX/vasprun.xml forces into FORCES_FC3
+                phono3py_force_sets(opt_path)
+                pause()
+            case "4":
+                print("Inherit harmonic force constants:")
+                # copy the phonopy stage's force constants in as fc2.hdf5 rather
+                # than running a second harmonic displacement set here
+                phono3py_inherit_fc2(opt_path)
+                pause()
+            case "5":
+                print("Write third-order force constants (fc3.hdf5):")
+                # symmetrise FORCES_FC3 into fc3.hdf5, alongside the inherited fc2
+                phono3py_force_constants(opt_path)
+                pause()
+            case "q":
+                break
+            case _:
+                print("\nERROR: Invalid choice in force-generation menu.")
+                pause()
+
+
+def phono3py_menu():
+    # dry-run mode prepares job inputs/scripts without submitting to the queue,
+    # so a setup can be validated before committing HPC time
+    dry_run = False
+    # this stage always builds on a completed harmonic run, so the path is
+    # selected the same way as in the phonopy menu: the 3_phono3py_calcs folder
+    # is created alongside 2_phonopy_calcs, next to the optimisation
+    parent_folder = Path("./").resolve()
+    last_opt_path = find_opt_final(parent_folder)
+    while True:
+        clear_screen()
+        if validate_opt_dir(last_opt_path):
+            opt_path = last_opt_path
+        else:
+            opt_path = parent_folder
+        print("\n--- Phono3py Menu ---")
+        print("1. Update path (optimised calc folder, or a working folder)")
+        print(f"2. Harmonic inheritance status (what {PHON_DIR_NAME} provides)")
+        print("3. Force generation (pair displacements -> fc3)")
+        print("4. Boltzmann Transport Equation (BTE) (WIP)")
+        print("5. Wigner corrections (WIP)")
+        print("6. Lifetime calculations (WIP)")
+        print("7. JDOS and weighted JDOS calculation (WIP)")
+        print(f"D. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
         print("q. Return to main menu")
+
+        if dry_run:
+            print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
+
+        print(f"\nOptimised calc path = {opt_path}")
+        # the harmonic supercell is what an inherited fc2 has to match, so show
+        # up front whether there is a readable harmonic run to inherit from
+        harmonic = harmonic_dim(opt_path)
+        if harmonic:
+            print(
+                f"Harmonic run found: {harmonic[0]}x{harmonic[1]}x{harmonic[2]} "
+                "supercell (fc2 can be inherited)."
+            )
+        else:
+            print(
+                f"NO HARMONIC RUN FOUND - the anharmonic stage inherits its "
+                f"inputs and fc2 from {PHON_DIR_NAME}. Check option 2, or run "
+                "the phonopy menu's force generation first."
+            )
+
         choice = input("\nChoose a phono3py option: ").strip().lower()
 
         match choice:
             case "1":
-                print("Create displaced supercells: ")
-                # read displacement size
-                # phono3py produce displaced files
-                # parameters for displaced cells
-                # call job script
+                print("Update path:")
+                new_path = get_file_path("Optimised calculation folder")
+                if validate_opt_dir(new_path, silent=False):
+                    last_opt_path = new_path
+                    parent_folder = Path(new_path).parent
+                    print(f"New optimised calculation folder selected: {new_path}")
+                elif os.path.isdir(new_path):
+                    # not an optimisation, but a real directory: take it as the
+                    # working folder and look for an optimisation inside it
+                    parent_folder = Path(new_path)
+                    found = find_opt_final(parent_folder)
+                    if validate_opt_dir(found):
+                        last_opt_path = found
+                        print(f"Working folder set. Optimisation found: {found}")
+                    else:
+                        last_opt_path = parent_folder
+                        print(
+                            f"Working folder set to {parent_folder}.\n"
+                            "No completed optimisation in it - phono3py folders "
+                            "will be created here."
+                        )
+                else:
+                    print(f"Not a directory: {new_path}")
+                pause()
             case "2":
-                print("Extract 2nd derivative force sets data: ")
-                # Show drifts values to help with symmetry?
-                # parameters for force sets calcs - what params to change?
-                # Run force sets calc command with phonopy
+                print("Harmonic inheritance status:")
+                # one place that says which parts of the harmonic stage are
+                # actually present, since every later step depends on some of it
+                report_harmonic_inheritance(opt_path)
+                pause()
             case "3":
+                # pair displacements -> force calcs -> FORCES_FC3 -> fc3.hdf5
+                phono3py_force_menu(opt_path, dry_run)
+            case "4":
                 print("LBTE calcs.")
                 # placeholder - will need to discuss
-            case "4":
+                pause()
+            case "5":
                 print("Wigner corrections.")
                 # placeholder - will need to discuss
-            case "5":
+                pause()
+            case "6":
                 print("Lifetime calculations.")
                 # placeholder - will need to discuss
-            case "6":
+                pause()
+            case "7":
                 print("JDOS / weighted JDOS.")
                 # placeholder - will need to discuss
+                pause()
+            case "d":
+                dry_run = not dry_run
+                print(f"Dry-run mode {'ON' if dry_run else 'OFF'}.")
+                pause()
             case "q":
                 break
             case _:

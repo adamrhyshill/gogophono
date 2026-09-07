@@ -43,8 +43,10 @@ PHON_DIR_NAME = "2_phonopy_calcs"
 QHA_DIR_NAME = "qha_calcs"
 # QHA folders made before the rename, still read so existing runs are not orphaned
 LEGACY_QHA_DIR_NAME = "3_qha_calcs"
-# reserved for the stages still to be built out (phono3py / amset menus)
+# the anharmonic stage, built by gogophono.phono3py_calcs.phono3py_process - it
+# inherits this folder's structure, VASP inputs and force constants
 PHON3PY_DIR_NAME = "3_phono3py_calcs"
+# reserved for the stage still to be built out (amset menu)
 AMSET_DIR_NAME = "4_amset_calcs"
 
 ANALYSIS_DIR_NAME = "analysis"
