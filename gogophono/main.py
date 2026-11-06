@@ -73,10 +73,15 @@ from gogophono.phono3py_calcs.phono3py_process import (
     phono3py_force_constants,
     phono3py_kappa_submit,
     phono3py_kappa_collect,
+    phono3py_kappa_export,
     phono3py_kaccum,
     phono3py_inherit_born,
+    check_harmonic_stability,
+    kappa_sweep_meshes,
+    DEFAULT_KAPPA_TOLERANCE_PCT,
     TRANSPORT_NAMES,
 )
+from gogophono.phonopy_calcs.phonopy_process import born_status
 import gogophono.workflow.workflow as workflow
 from gogophono.io_menu.hpc_scripts import prompt_job_resources
 from gogophono.io_menu.config import load_workflow_config
@@ -967,8 +972,25 @@ def phono3py_force_menu(opt_path, dry_run=False):
                     "(y/n): "
                 ):
                     cutoff = get_float("Enter cutoff pair distance (Angstrom): ")
+                # imaginary harmonic modes are dropped from kappa by phono3py,
+                # so check before spending VASP time on the pair displacements
+                stable, _ = check_harmonic_stability(opt_path)
+                allow_unstable = False
+                if not stable:
+                    allow_unstable = get_confirm(
+                        "Create the displacements anyway (e.g. a high-symmetry "
+                        "phase studied on purpose)? (y/n): "
+                    )
+                    if not allow_unstable:
+                        pause()
+                        continue
                 # disp stays None to inherit the harmonic supercell
-                phono3py_setup(disp, opt_path, cutoff_pair_distance=cutoff)
+                phono3py_setup(
+                    disp,
+                    opt_path,
+                    cutoff_pair_distance=cutoff,
+                    allow_unstable=allow_unstable,
+                )
                 pause()
             case "2":
                 print("Submit force calculations:")
@@ -977,7 +999,7 @@ def phono3py_force_menu(opt_path, dry_run=False):
                 phono3py_forces_submit(opt_path, resources, dry_run)
                 pause()
             case "3":
-                print("Extract 2nd derivative force sets data:")
+                print("Extract third-order force sets (FORCES_FC3):")
                 # collect disp-XXXXX/vasprun.xml forces into FORCES_FC3
                 phono3py_force_sets(opt_path)
                 pause()
@@ -1000,30 +1022,73 @@ def phono3py_force_menu(opt_path, dry_run=False):
                 pause()
 
 
-def _prompt_mesh_sweep():
+def _prompt_mesh_sweep(opt_path):
     """Collect the q-point meshes for a convergence sweep.
 
     Gamma-centred meshes sample the region around Gamma differently for odd and
     even N, so a sequence that mixes the two looks noisy even when it is
-    converging; the prompt asks for one parity and steps by two.
+    converging; the prompt asks for one parity and steps by two. The numbers
+    entered are for the longest reciprocal axis; the other axes are scaled to
+    keep the q-point spacing even (NxNxN for a cubic cell).
     """
     print(
         "A sweep runs the same force constants at several meshes - no further "
-        "VASP work, so this is cheap."
+        "VASP work, so this is cheap. Sizes are for the longest reciprocal axis; "
+        "the others are scaled to the cell."
     )
-    start = get_positive_int("Enter the coarsest mesh (e.g. 7 for 7x7x7): ")
-    stop = get_positive_int("Enter the densest mesh (e.g. 15 for 15x15x15): ")
+    start = get_positive_int("Enter the coarsest mesh (e.g. 8 for 8x8x8): ")
+    stop = get_positive_int("Enter the densest mesh (e.g. 28 for 28x28x28): ")
     if stop < start:
         print("ERROR: the densest mesh must not be coarser than the coarsest.")
         return None
     # step by two to keep every mesh the same parity as the first
     values = list(range(start, stop + 1, 2))
-    meshes = [[n, n, n] for n in values]
-    labels = ", ".join(f"{n}x{n}x{n}" for n in values)
+    meshes = kappa_sweep_meshes(opt_path, values)
+    labels = ", ".join("x".join(str(n) for n in mesh) for mesh in meshes)
     print(f"\n{len(meshes)} mesh(es) to run: {labels}")
     if not get_confirm("Proceed? (y/n): "):
         return None
     return meshes
+
+
+def _submit_kappa_interactive(opt_path, meshes, mode, dry_run):
+    """Ask the questions a conductivity submission needs, then submit.
+
+    A gapped material with no BORN file is refused by the submission itself;
+    here the user can choose to go ahead without NAC instead.
+    """
+    allow_no_nac = False
+    status, gap = born_status(opt_path)
+    if status == "missing":
+        print(
+            f"*** This material has a {gap:.3f} eV gap but no BORN file, so "
+            "LO-TO splitting (NAC) would be missing from kappa. ***"
+        )
+        allow_no_nac = get_confirm(
+            "Submit WITHOUT NAC anyway? n goes back so you can generate BORN "
+            "(BORN / dielectric menu) (y/n): "
+        )
+        if not allow_no_nac:
+            return
+    temperature_range = None
+    if get_confirm(
+        "Custom temperature range? n keeps phono3py's 0-1000 K in 10 K steps, "
+        "which covers the 200-1000 K zT grid (y/n): "
+    ):
+        tmin = get_float("Minimum temperature (K): ")
+        tmax = get_float("Maximum temperature (K): ")
+        tstep = get_float("Temperature step (K): ")
+        temperature_range = (tmin, tmax, tstep)
+    resources = prompt_job_resources()
+    phono3py_kappa_submit(
+        opt_path,
+        meshes,
+        resources,
+        dry_run,
+        mode=mode,
+        allow_no_nac=allow_no_nac,
+        temperature_range=temperature_range,
+    )
 
 
 def phono3py_kappa_menu(opt_path, dry_run=False):
@@ -1040,6 +1105,7 @@ def phono3py_kappa_menu(opt_path, dry_run=False):
         print("4. Single RTA calculation")
         print("5. Direct solution of the LBTE")
         print("6. Wigner transport equation (coherences)")
+        print("7. Export kappa_lattice vs temperature (selected mesh)")
         print("q. Back to phono3py menu")
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
@@ -1050,19 +1116,40 @@ def phono3py_kappa_menu(opt_path, dry_run=False):
         match choice:
             case "1":
                 print("q-point convergence sweep:")
-                meshes = _prompt_mesh_sweep()
+                meshes = _prompt_mesh_sweep(opt_path)
                 if meshes:
-                    resources = prompt_job_resources()
-                    phono3py_kappa_submit(
-                        opt_path, meshes, resources, dry_run, mode="rta"
-                    )
+                    _submit_kappa_interactive(opt_path, meshes, "rta", dry_run)
                 pause()
             case "2":
                 print("Collect & plot the convergence:")
                 # reads every kappa-mNNN.hdf5 written so far and tabulates the
                 # change between successive meshes
                 temp = get_float("Temperature to compare at (K, e.g. 300): ")
-                phono3py_kappa_collect(opt_path, temp)
+                tolerance = DEFAULT_KAPPA_TOLERANCE_PCT
+                if not get_confirm(
+                    f"Converged = within {tolerance:g}% of every denser mesh. "
+                    "Keep that tolerance? (y/n): "
+                ):
+                    tolerance = get_float("Tolerance (%): ")
+                # kappa converges worst at low T, so the selection can be
+                # checked at several temperatures and the strictest kept
+                extra = input(
+                    "Also require convergence at other temperatures? Enter them "
+                    "comma-separated (e.g. 200,1000), or blank for none: "
+                ).strip()
+                check_temps = [temp]
+                try:
+                    check_temps += [float(v) for v in extra.split(",") if v.strip()]
+                except ValueError:
+                    print(
+                        f"Could not read those temperatures - using only {temp:g} K."
+                    )
+                phono3py_kappa_collect(
+                    opt_path,
+                    temp,
+                    tolerance_pct=tolerance,
+                    check_temperatures=check_temps,
+                )
                 pause()
             case "3":
                 print("Cumulative kappa:")
@@ -1086,10 +1173,13 @@ def phono3py_kappa_menu(opt_path, dry_run=False):
                 na = get_positive_int("Enter sampling mesh (a-axis): ")
                 nb = get_positive_int("Enter sampling mesh (b-axis): ")
                 nc = get_positive_int("Enter sampling mesh (c-axis): ")
-                resources = prompt_job_resources()
-                phono3py_kappa_submit(
-                    opt_path, [[na, nb, nc]], resources, dry_run, mode=mode
-                )
+                _submit_kappa_interactive(opt_path, [[na, nb, nc]], mode, dry_run)
+                pause()
+            case "7":
+                print("Export kappa_lattice vs temperature:")
+                # the lattice thermal conductivity the zT calculation takes, at
+                # the mesh chosen by option 2
+                phono3py_kappa_export(opt_path)
                 pause()
             case "q":
                 break
@@ -2032,6 +2122,7 @@ def workflow_born_menu():
         clear_screen()
         print("\n--- Workflow: Batch BORN / dielectric ---")
         print("1. Batch submit BORN/dielectric calculations")
+        print("2. Batch generate BORN files (after the jobs finish)")
         print("q. Back to workflow menu")
         choice = input("\nChoose an option: ").strip().lower()
 
@@ -2058,6 +2149,18 @@ def workflow_born_menu():
                 )
                 resources = prompt_job_resources()
                 workflow.batch_born_submit(parent_dir, resources, dry_run, method)
+                pause()
+            case "2":
+                print("Batch BORN generation")
+                # one BORN per structure, read by phonopy, phono3py and the POP
+                # frequency alike; phono3py folders are refreshed with a copy
+                parent_dir = get_valid_dir(
+                    "Parent dir containing finished BORN/dielectric calcs"
+                )
+                if parent_dir is None:
+                    pause()
+                    continue
+                workflow.batch_born_generate(parent_dir)
                 pause()
             case "q":
                 break
@@ -2138,21 +2241,216 @@ def workflow_qha_menu():
                 pause()
 
 
+def _prompt_triplet_overrides(what, columns, loader):
+    """Optionally load a structure,i,j,k override CSV; returns a dict or None."""
+    if not get_confirm(f"Provide a CSV of per-structure {what} overrides? (y/n): "):
+        return None
+    csv_path = get_file_path(f"CSV of {what} overrides ({columns})")
+    if validate_file(csv_path, silent=False):
+        overrides = loader(csv_path)
+        print(f"Loaded {len(overrides)} {what} override(s).")
+        return overrides
+    print("CSV not found - no overrides used.")
+    return None
+
+
+def workflow_phono3py_menu():
+    # Branch A of the parallel stage: lattice thermal conductivity for every
+    # structure whose harmonic phonons are done. Each option picks up only the
+    # structures ready for it, so it can be re-run as jobs finish.
+    while True:
+        clear_screen()
+        print("\n--- Workflow: Batch phono3py (lattice thermal conductivity) ---")
+        print("1. Pair displacements + force calcs (needs harmonic FORCE_SETS)")
+        print("2. Force constants (FORCES_FC3 -> fc2 / fc3)")
+        print("3. q-point convergence sweep (RTA)")
+        print("4. Collect sweep, select converged mesh, export kappa(T)")
+        print("5. Production run at the selected mesh (RTA / LBTE / Wigner)")
+        print("q. Back to workflow menu")
+        choice = input("\nChoose an option: ").strip().lower()
+
+        match choice:
+            case "1":
+                print("Batch phono3py setup + pair-displacement force calcs")
+                parent_dir = get_valid_dir(
+                    "Parent dir containing completed phonopy calcs"
+                )
+                if parent_dir is None:
+                    pause()
+                    continue
+                # the fc3 supercell is inherited from the harmonic run unless
+                # overridden; the pair cutoff keeps the displacement count down
+                override_map = _prompt_triplet_overrides(
+                    "fc3 supercell", "structure,na,nb,nc",
+                    workflow.load_supercell_overrides,
+                )
+                cutoff = None
+                if get_confirm(
+                    "Set a cutoff pair distance to cut the displacement count? "
+                    "(y/n): "
+                ):
+                    cutoff = get_float("Enter cutoff pair distance (Angstrom): ")
+                allow_unstable = get_confirm(
+                    "Include structures with imaginary harmonic modes? n skips "
+                    "and lists them (y/n): "
+                )
+                dry_run = get_confirm(
+                    "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                )
+                resources = prompt_job_resources()
+                workflow.batch_phono3py_setup(
+                    parent_dir,
+                    resources,
+                    dry_run,
+                    override_map,
+                    cutoff_pair_distance=cutoff,
+                    allow_unstable=allow_unstable,
+                )
+                pause()
+            case "2":
+                print("Batch phono3py force constants")
+                parent_dir = get_valid_dir("Parent dir containing phono3py calcs")
+                if parent_dir is None:
+                    pause()
+                    continue
+                workflow.batch_phono3py_force_constants(parent_dir)
+                pause()
+            case "3":
+                print("Batch q-point convergence sweep (RTA)")
+                parent_dir = get_valid_dir("Parent dir containing phono3py calcs")
+                if parent_dir is None:
+                    pause()
+                    continue
+                print(
+                    "Sizes are for each structure's longest reciprocal axis; the "
+                    "other axes are scaled to its cell."
+                )
+                start = get_positive_int("Coarsest mesh (e.g. 8): ")
+                stop = get_positive_int("Densest mesh (e.g. 28): ")
+                step = get_positive_int("Step (e.g. 4; keep it even for one parity): ")
+                if stop < start:
+                    print("ERROR: the densest mesh must not be coarser than the coarsest.")
+                    pause()
+                    continue
+                sizes = list(range(start, stop + 1, step))
+                allow_no_nac = get_confirm(
+                    "Run gapped structures that have no BORN file WITHOUT NAC? n "
+                    "skips and lists them (y/n): "
+                )
+                dry_run = get_confirm(
+                    "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                )
+                resources = prompt_job_resources()
+                workflow.batch_kappa_submit(
+                    parent_dir,
+                    resources,
+                    sizes=sizes,
+                    dry_run=dry_run,
+                    mode="rta",
+                    allow_no_nac=allow_no_nac,
+                )
+                pause()
+            case "4":
+                print("Batch collect, select mesh and export kappa(T)")
+                parent_dir = get_valid_dir("Parent dir containing phono3py calcs")
+                if parent_dir is None:
+                    pause()
+                    continue
+                temp = get_float("Temperature to compare at (K, e.g. 300): ")
+                tolerance = DEFAULT_KAPPA_TOLERANCE_PCT
+                if not get_confirm(
+                    f"Converged = within {tolerance:g}% of every denser mesh. "
+                    "Keep that tolerance? (y/n): "
+                ):
+                    tolerance = get_float("Tolerance (%): ")
+                extra = input(
+                    "Also require convergence at other temperatures? Enter them "
+                    "comma-separated (e.g. 200,1000), or blank for none: "
+                ).strip()
+                check_temps = [temp]
+                try:
+                    check_temps += [float(v) for v in extra.split(",") if v.strip()]
+                except ValueError:
+                    print(f"Could not read those temperatures - using only {temp:g} K.")
+                workflow.batch_kappa_collect(
+                    parent_dir,
+                    temp,
+                    tolerance_pct=tolerance,
+                    check_temperatures=check_temps,
+                )
+                pause()
+            case "5":
+                print("Batch production conductivity run")
+                parent_dir = get_valid_dir("Parent dir containing phono3py calcs")
+                if parent_dir is None:
+                    pause()
+                    continue
+                mode_choice = input(
+                    "Treatment: 1 RTA, 2 LBTE, 3 Wigner [1]: "
+                ).strip() or "1"
+                mode = {"1": "rta", "2": "lbte", "3": "wigner"}.get(mode_choice)
+                if mode is None:
+                    print("ERROR: choose 1, 2 or 3.")
+                    pause()
+                    continue
+                if mode == "rta":
+                    print(
+                        "NOTE: the RTA sweep already contains the selected mesh - "
+                        "this only re-runs it (skipped where the file exists)."
+                    )
+                mesh_overrides = _prompt_triplet_overrides(
+                    "q-mesh", "structure,qa,qb,qc", workflow.load_mesh_overrides
+                )
+                allow_no_nac = get_confirm(
+                    "Run gapped structures that have no BORN file WITHOUT NAC? n "
+                    "skips and lists them (y/n): "
+                )
+                dry_run = get_confirm(
+                    "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                )
+                resources = prompt_job_resources()
+                workflow.batch_kappa_submit(
+                    parent_dir,
+                    resources,
+                    sizes=None,
+                    dry_run=dry_run,
+                    mode=mode,
+                    allow_no_nac=allow_no_nac,
+                    mesh_overrides=mesh_overrides,
+                )
+                pause()
+            case "q":
+                break
+            case _:
+                print("\nERROR: Invalid choice in workflow phono3py menu.")
+                pause()
+
+
 def workflow_menu():
-    # the batch pipeline is staged (each stage waits on the HPC jobs from the
-    # one before), so the sub-menus follow the pipeline order
+    # The zT pipeline: convergence -> optimisation -> harmonic phonons (+ the
+    # dielectric run) must go in series, each waiting on the HPC jobs of the one
+    # before. After that it branches: phono3py (kappa_lattice) and the tensor
+    # stage need nothing from each other and run in parallel. AMSET then takes
+    # the values from both branches.
     while True:
         clear_screen()
         print("\n--- Workflow Menu (high-throughput) ---")
+        print(" In series (each waits on the one before):")
         print("1. Batch convergence (CIFs / POSCARs / thresholds)")
         print("2. Batch optimisation (optimise / reoptimise / gas)")
         print("3. Batch phonons (displacements + forces / force constants)")
-        print("4. Batch BORN / dielectric submission")
-        print("5. Batch quasi-harmonic approximation (QHA)")
-        print("6. Batch analysis & plotting")
-        print("7. Batch results summary (CSV)")
-        print("8. Batch cleanup (reclaim disk)")
-        print("9. Check calculation progress")
+        print("4. Batch BORN / dielectric (submit / generate BORN)")
+        print(" In parallel (after 3 and 4):")
+        print("5. Branch A: batch phono3py (lattice thermal conductivity)")
+        print("6. Branch B: batch tensors (band gap, deformation, elastic) (WIP)")
+        print(" Final (needs both branches):")
+        print("7. AMSET transport + zT (WIP)")
+        print(" Other:")
+        print("8. Batch quasi-harmonic approximation (QHA)")
+        print("9. Batch analysis & plotting")
+        print("s. Batch results summary (CSV)")
+        print("c. Batch cleanup (reclaim disk)")
+        print("p. Check calculation progress")
         print("q. Return to main menu")
         choice = input("\nChoose a workflow menu option: ").strip().lower()
 
@@ -2166,10 +2464,18 @@ def workflow_menu():
             case "4":
                 workflow_born_menu()
             case "5":
-                workflow_qha_menu()
+                workflow_phono3py_menu()
             case "6":
-                workflow_analysis_menu()
+                print("Batch tensor stage - not implemented yet (next step).")
+                pause()
             case "7":
+                print("AMSET stage - not implemented yet.")
+                pause()
+            case "8":
+                workflow_qha_menu()
+            case "9":
+                workflow_analysis_menu()
+            case "s":
                 print("Batch results summary (CSV)")
                 parent_dir = get_valid_dir("Parent dir containing calculations")
                 if parent_dir is None:
@@ -2183,7 +2489,7 @@ def workflow_menu():
                 )
                 workflow.batch_results_summary(parent_dir, check_stability)
                 pause()
-            case "8":
+            case "c":
                 print("Batch cleanup (reclaim disk)")
                 print(
                     "\n*** WARNING: this permanently deletes VASP scratch files "
@@ -2208,7 +2514,7 @@ def workflow_menu():
                 else:
                     print("Nothing deleted.")
                 pause()
-            case "9":
+            case "p":
                 print("Check calculation progress")
                 parent_dir = get_valid_dir("Parent dir containing calculations")
                 if parent_dir is None:

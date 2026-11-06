@@ -725,6 +725,44 @@ class BornSubmitTests(unittest.TestCase):
         self.assertEqual(incar["LCALCEPS"], ".TRUE.")
         self.assertEqual(incar["LEPSILON"], ".FALSE.")
 
+    def test_dfpt_moves_the_ions_too(self):
+        # IBRION=8 adds the ionic dielectric contribution AMSET's
+        # static_dielectric needs; an IBRION=-1 run only gives epsilon_inf
+        self._submit()
+        incar = vasp_parse.parse_incar(self.born_dir / "INCAR")
+        self.assertEqual(str(incar["IBRION"]), "8")
+        self.assertEqual(str(incar["NSW"]), "1")
+        # ISIF=2: fixed cell - ISIF>=3 would turn it into an elastic run
+        self.assertEqual(str(incar["ISIF"]), "2")
+        self.assertNotIn("POTIM", incar)
+
+    def test_finite_field_uses_finite_differences_for_the_ions(self):
+        self._submit(method="lcalceps")
+        incar = vasp_parse.parse_incar(self.born_dir / "INCAR")
+        self.assertEqual(str(incar["IBRION"]), "6")
+        self.assertEqual(str(incar["NFREE"]), "2")
+        self.assertEqual(float(incar["POTIM"]), 0.015)
+
+    def test_vdw_corrections_rule_out_dfpt_for_the_ions(self):
+        # VASP does not support IBRION 7/8 with IVDW (the molecular template)
+        _write(
+            self.phon / "INCAR",
+            "ENCUT=520\nIVDW=11\nLEPSILON=.FALSE.\nLCALCEPS=.FALSE.\n"
+            "IBRION=-1\nNSW=0\nISIF=2\n",
+        )
+        self._submit()
+        incar = vasp_parse.parse_incar(self.born_dir / "INCAR")
+        self.assertEqual(incar["LEPSILON"], ".TRUE.")
+        self.assertEqual(str(incar["IBRION"]), "6")
+
+    def test_hybrids_rule_out_dfpt_for_the_ions(self):
+        self.assertEqual(
+            phonopy_process.born_ibrion("lepsilon", {"LHFCALC": ".TRUE."})[0], 6
+        )
+        self.assertEqual(
+            phonopy_process.born_ibrion("lepsilon", {"LHFCALC": ".FALSE."})[0], 8
+        )
+
     def test_unknown_method_is_refused(self):
         self._submit(method="nonsense")
 
@@ -751,6 +789,44 @@ class BornSubmitTests(unittest.TestCase):
             (self.born_dir / "KPOINTS").read_text(),
             (self.phon / "KPOINTS").read_text(),
         )
+
+
+class BornGenerateTests(unittest.TestCase):
+    """phonopy-vasp-born only takes a NUMERIC primitive matrix ('--pa=auto'
+    crashes it), so the one phonopy recorded for the displacements is passed."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        struct = self.tmp / "a"
+        self.opt_dir = _make_opt(struct)
+        self.phon = struct / "2_phonopy_calcs"
+        _write(self.phon / "born_calc" / "vasprun.xml")
+        _write(self.phon / "born_calc" / "OUTCAR")
+
+    def _generate(self):
+        with mock.patch.object(
+            phonopy_process.vp, "check_complete", return_value=0
+        ), mock.patch.object(
+            phonopy_process.sp, "run", return_value=mock.Mock(stdout="# born\n")
+        ) as run:
+            phonopy_process.phonopy_born_generate(self.opt_dir)
+        return run.call_args[0][0]
+
+    @unittest.skipIf(isinstance(sys.modules.get("yaml"), mock.MagicMock), "no PyYAML")
+    def test_the_recorded_primitive_matrix_is_passed(self):
+        _write(
+            self.phon / "phonopy_disp.yaml",
+            "primitive_matrix:\n- [ 0.0, 0.5, 0.5 ]\n- [ 0.5, 0.0, 0.5 ]\n"
+            "- [ 0.5, 0.5, 0.0 ]\n",
+        )
+        args = self._generate()
+        self.assertIn("--pa=0 0.5 0.5 0.5 0 0.5 0.5 0.5 0", args)
+        self.assertNotIn("--pa=auto", args)
+
+    def test_no_recorded_matrix_leaves_phonopys_default(self):
+        args = self._generate()
+        self.assertFalse(any(a.startswith("--pa") for a in args))
 
 
 @unittest.skipUnless(_numpy_available(), "numpy not installed")

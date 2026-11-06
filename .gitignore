@@ -5,3 +5,6 @@ __pycache__/
 build/
 dist/
 *.egg
+
+# Full manual example run (SrTiO3) - several GB of VASP/phono3py output
+gogophono/examples/full_manual_example/

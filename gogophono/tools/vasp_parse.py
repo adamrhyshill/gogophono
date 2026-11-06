@@ -132,13 +132,17 @@ def format_incar_value(value):
     return str(value)
 
 
-def incar_change(incar_path, incar_tags_change, incar_values_change):
+def incar_change(incar_path, incar_tags_change, incar_values_change, add_missing=False):
     """Set (or remove) INCAR tags in-place.
 
     A value of ``None`` removes the tag from the INCAR (a no-op if it is
     absent). This is used to strip a conflicting ``NPAR`` whenever ``NCORE`` is
     set: VASP honours only one of the two, so leaving both aborts the run with
     ``M_divide: can not subdivide N nodes by M`` when they disagree.
+
+    By default only tags already in the INCAR are replaced. ``add_missing``
+    appends absent ones instead - for tags a run genuinely needs that the
+    templates do not carry (e.g. POTIM / NFREE for finite differences).
     """
     incar_dict = parse_incar(incar_path)
     changed = False
@@ -147,7 +151,7 @@ def incar_change(incar_path, incar_tags_change, incar_values_change):
             # delete the tag if present; silently ignore an absent tag
             if incar_dict.pop(tag, None) is not None:
                 changed = True
-        elif tag in incar_dict:
+        elif tag in incar_dict or add_missing:
             incar_dict[tag] = value
             changed = True
         else:
@@ -804,7 +808,7 @@ def check_magnetic_output(sim_dir=".", tol=0.1, silent=False, require_complete=T
 
 def get_default_cutoffs_from_potcar(file_path=r"POTCAR"):
     default_cutoff_regex = re.compile(
-        "ENMAX  =  (?P<enmax>\d+\.\d+); ENMIN  =  (?P<enmin>\d+\.\d+) eV"
+        r"ENMAX  =  (?P<enmax>\d+\.\d+); ENMIN  =  (?P<enmin>\d+\.\d+) eV"
     )
     max_enmin, max_enmax = 0.0, 0.0
 

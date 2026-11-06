@@ -358,6 +358,58 @@ def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5):
     return pposcar_path
 
 
+def _submit_array_jobs(
+    folder, script, job_name, sub_stem, resources, n_tasks, throttle, dry_run
+):
+    """Write and submit a job array, split into parts if it is too big for one.
+
+    ``script`` is the python driver (it must accept ``--offset=N``, as
+    run_phon_sp.py does). When ``n_tasks`` fits in one array (see
+    :func:`gogophono.io_menu.hpc_scripts.max_array_size`) this writes the single
+    ``<sub_stem>.sub`` it always did; otherwise ``<sub_stem>_partKofN.sub``
+    files, each covering its own slice of the tasks and sharing the
+    concurrency cap. Returns the list of job-script paths, or None if a script
+    could not be written.
+    """
+    limit = hpc.max_array_size()
+    chunks = hpc.array_chunks(n_tasks, limit, throttle)
+    n_parts = len(chunks)
+    paths = []
+    for part, (offset, size, chunk_throttle) in enumerate(chunks, 1):
+        job_type = script if offset == 0 else f"{script} --offset={offset}"
+        name = (
+            f"{sub_stem}.sub" if n_parts == 1 else f"{sub_stem}_part{part}of{n_parts}.sub"
+        )
+        contents = hpc.write_job_script(
+            job_type,
+            job_name,
+            resources.cores,
+            resources.time,
+            resources.nodes,
+            array_size=size,
+            array_throttle=chunk_throttle,
+        )
+        if contents is None:
+            # write_job_script already reported why; never submit a "None" script
+            return None
+        path = Path(folder) / name
+        with open(path, "w") as jobscript:
+            jobscript.write(contents)
+        paths.append(path)
+
+    if n_parts > 1:
+        print(
+            f"NOTE: {n_tasks} tasks exceed the {limit}-task array limit, so they "
+            f"are split into {n_parts} arrays of ~{chunks[0][1]} (each capped at "
+            f"{chunks[0][2]} running, {n_parts * (chunks[0][2] or 0)} in total). "
+            "Raise hpc.max_array_size in workflow_config.yaml if this cluster "
+            "allows bigger arrays."
+        )
+    for path in paths:
+        _submit_or_dry(path, dry_run)
+    return paths
+
+
 def _submit_or_dry(sub_job_path, dry_run):
     """Submit a job script, or in dry-run mode report it without submitting.
 
@@ -461,25 +513,23 @@ def phonopy_forces_submit(
     # displacement) rather than looping serially in a single allocation: they
     # run concurrently, each needing only a single-displacement walltime, with
     # concurrency capped by PHON_ARRAY_MAX_CONCURRENT.
+    # A set larger than the scheduler's array limit is split into several arrays
+    # (see _submit_array_jobs).
     n_disp = len(disp_files)
-    sub_job_path = Path(phon_folder_path / "phonopy_forces_VASP.sub")
-    script_contents = hpc.write_job_script(
-        "run_phon_sp.py",
-        "VASP_phon_sp",
-        resources.cores,
-        resources.time,
-        resources.nodes,
-        array_size=n_disp,
-        array_throttle=PHON_ARRAY_MAX_CONCURRENT,
-    )
-    with open(sub_job_path, "w") as jobscript:
-        jobscript.write(script_contents)
-
     print(
         f"Submitting {n_disp} displacement single-point calculation(s) as a job "
         f"array (max {PHON_ARRAY_MAX_CONCURRENT} running concurrently)."
     )
-    _submit_or_dry(sub_job_path, dry_run)
+    _submit_array_jobs(
+        phon_folder_path,
+        "run_phon_sp.py",
+        "VASP_phon_sp",
+        "phonopy_forces_VASP",
+        resources,
+        n_disp,
+        PHON_ARRAY_MAX_CONCURRENT,
+        dry_run,
+    )
 
 
 def phonopy_force_sets(opt_folder_path):
@@ -908,6 +958,59 @@ def _band_yaml_to_csv(yaml_path):
         return None
 
 
+# Below this (THz) a mode is called imaginary. The three acoustic branches sit at
+# ~0 at Gamma and dip marginally negative purely from numerics, so zero itself
+# would flag every structure.
+IMAGINARY_TOL_THZ = 0.05
+
+
+def harmonic_stability(opt_folder_path, mesh=(20, 20, 20)):
+    """Sample the harmonic phonons on ``mesh`` and count the imaginary modes.
+
+    The quiet half of :func:`phonopy_stability_check`, for callers that act on
+    the answer rather than print it - the phono3py stage, which should not spend
+    hundreds of pair-displacement single points on a structure whose harmonic
+    spectrum is already unstable. Rebuilds the force constants from
+    ``phonopy_disp.yaml`` + ``FORCE_SETS`` with the phonopy API (NAC switched on
+    when a BORN file is present, as phonopy-load does).
+
+    Returns ``{"min_freq", "n_imaginary", "n_modes", "mesh"}`` (frequencies in
+    THz), or None when the harmonic data is not there yet or phonopy fails - the
+    caller decides whether "could not check" is fatal.
+    """
+    phon = _phon_folder(opt_folder_path)
+    if not (
+        (phon / "phonopy_disp.yaml").exists() and (phon / "FORCE_SETS").exists()
+    ):
+        return None
+
+    try:
+        import numpy as np
+        import phonopy
+    except ImportError as exc:
+        print(f"ERROR: phonopy/numpy required for the stability check ({exc}).")
+        return None
+
+    try:
+        ph = phonopy.load(
+            str(phon / "phonopy_disp.yaml"),
+            force_sets_filename=str(phon / "FORCE_SETS"),
+            is_nac=(phon / "BORN").exists(),
+        )
+        ph.run_mesh(list(mesh))
+        frequencies = np.asarray(ph.get_mesh_dict()["frequencies"])
+    except Exception as exc:
+        print(f"ERROR: could not compute the phonon mesh ({exc}).")
+        return None
+
+    return {
+        "min_freq": float(frequencies.min()),
+        "n_imaginary": int((frequencies < -IMAGINARY_TOL_THZ).sum()),
+        "n_modes": int(frequencies.size),
+        "mesh": [int(n) for n in mesh],
+    }
+
+
 def phonopy_stability_check(opt_folder_path, mesh=(20, 20, 20)):
     """Check the phonon spectrum for imaginary (unstable) modes.
 
@@ -923,31 +1026,13 @@ def phonopy_stability_check(opt_folder_path, mesh=(20, 20, 20)):
     if not _require_postprocess_inputs(phon):
         return None
 
-    try:
-        import numpy as np
-        import phonopy
-    except ImportError as exc:
-        print(f"ERROR: phonopy/numpy required for the stability check ({exc}).")
+    result = harmonic_stability(opt_folder_path, mesh)
+    if result is None:
         return None
 
-    try:
-        # phonopy.load reads phonopy_disp.yaml + FORCE_SETS from the folder and,
-        # when a BORN file is present, switches on the non-analytical correction
-        ph = phonopy.load(
-            str(phon / "phonopy_disp.yaml"),
-            force_sets_filename=str(phon / "FORCE_SETS"),
-            is_nac=(phon / "BORN").exists(),
-        )
-        ph.run_mesh(list(mesh))
-        frequencies = np.asarray(ph.get_mesh_dict()["frequencies"])
-    except Exception as exc:
-        print(f"ERROR: could not compute the phonon mesh ({exc}).")
-        return None
-
-    min_freq = float(frequencies.min())
-    # tolerance: acoustic modes at Gamma are ~0 and can be marginally negative
-    tol = 0.05  # THz
-    n_imag = int((frequencies < -tol).sum())
+    min_freq = result["min_freq"]
+    n_imag = result["n_imaginary"]
+    tol = IMAGINARY_TOL_THZ
 
     print(f"Minimum frequency on the {mesh} mesh: {min_freq:.4f} THz")
     if n_imag == 0:
@@ -1544,6 +1629,46 @@ def phonopy_irreps(opt_folder_path, qpoint=(0, 0, 0)):
 # and the other forced to .FALSE.
 BORN_METHODS = ("lepsilon", "lcalceps")
 
+# This one run is the structure's ONLY dielectric calculation, so the ions are
+# moved as well (IBRION 5-8): that adds the ionic contribution to the dielectric
+# tensor (and the ionic piezoelectric tensor), which AMSET's static_dielectric
+# needs and an IBRION = -1 run does not produce. The BORN file is unaffected -
+# phonopy-vasp-born reads only the electronic epsilon and the Born charges.
+#
+#   IBRION 8  DFPT for the ions too - the default with LEPSILON
+#   IBRION 6  finite differences - the route for LCALCEPS, and for LEPSILON
+#             whenever DFPT's ionic response is unavailable: VASP does not
+#             support IBRION 7/8 with van der Waals corrections (IVDW) or
+#             hybrid functionals (LHFCALC)
+BORN_IBRION_DFPT = 8
+BORN_IBRION_FINITE_DIFF = 6
+# finite-difference settings for IBRION 6: central differences, 0.015 A steps
+BORN_FINITE_DIFF_TAGS = {"NFREE": 2, "POTIM": 0.015}
+
+
+def born_ibrion(method, incar):
+    """The IBRION for the dielectric run, and why (for the log).
+
+    ``incar`` is the parsed INCAR the run will use; it decides whether DFPT's
+    ionic response is available (see the notes above).
+    """
+    if method == "lcalceps":
+        return BORN_IBRION_FINITE_DIFF, "finite differences (LCALCEPS)"
+    ivdw = str(incar.get("IVDW", "0")).strip()
+    if ivdw not in ("0", ""):
+        return (
+            BORN_IBRION_FINITE_DIFF,
+            f"finite differences - DFPT ionic response is not available with "
+            f"IVDW = {ivdw}",
+        )
+    if str(incar.get("LHFCALC", ".FALSE.")).upper().strip(".") in ("TRUE", "T"):
+        return (
+            BORN_IBRION_FINITE_DIFF,
+            "finite differences - DFPT ionic response is not available for "
+            "hybrid functionals",
+        )
+    return BORN_IBRION_DFPT, "DFPT"
+
 # Gaps (eV) that decide whether Born charges are meaningful at all. Both the
 # dielectric tensor and the Born charges are defined for an insulator; in a metal
 # the electrons screen the field completely and neither quantity exists. A small
@@ -1551,6 +1676,32 @@ BORN_METHODS = ("lepsilon", "lcalceps")
 # k-mesh that was fine for the total energy usually is not.
 METALLIC_GAP = 0.05
 NEAR_METALLIC_GAP = 0.5
+
+
+def born_status(opt_folder_path):
+    """Whether this structure has the BORN file its later stages need.
+
+    There is ONE dielectric/Born-charge calculation per structure
+    (2_phonopy_calcs/born_calc) and ONE BORN file built from it
+    (2_phonopy_calcs/BORN). The phonopy NAC, the phono3py NAC and the POP
+    frequency all read that file - the phono3py folder only ever holds a copy -
+    so this is the single place the "is it there, and does it need to be" answer
+    comes from. Returns ``(status, gap_eV)`` with status one of:
+
+        "present"  BORN exists in the harmonic folder
+        "metal"    no BORN, and none is defined (gap <= METALLIC_GAP)
+        "missing"  no BORN, but the material is gapped - NAC would be skipped
+        "unknown"  no BORN, and the band gap could not be read to judge
+
+    ``gap_eV`` is None when the gap was not read (it is not needed when present).
+    """
+    if (_phon_folder(opt_folder_path) / "BORN").exists():
+        return "present", None
+    gap_result = vp.get_band_gap_from_dir(opt_folder_path)
+    if gap_result is None:
+        return "unknown", None
+    gap = gap_result[0]
+    return ("metal" if gap <= METALLIC_GAP else "missing"), gap
 
 
 def report_band_gap(opt_folder_path):
@@ -1604,10 +1755,14 @@ def phonopy_born_submit(
 ):
     """Submit the calculation that yields the dielectric tensor and Born charges.
 
-    Sets up a ``born_calc`` subfolder with the phonon unit cell and a static INCAR
-    (IBRION=-1, NSW=0, LREAL=.FALSE.) that makes VASP compute the macroscopic
-    dielectric tensor and Born effective charges, by DFPT or by finite electric
-    field depending on ``method`` (see :data:`BORN_METHODS`). The BORN file is
+    Sets up a ``born_calc`` subfolder with the phonon unit cell and an INCAR that
+    makes VASP compute the macroscopic dielectric tensor and Born effective
+    charges, by DFPT or by finite electric field depending on ``method`` (see
+    :data:`BORN_METHODS`), with the ions moved (IBRION 8, or 6 - see
+    :func:`born_ibrion`) so the same run also gives the ionic dielectric and
+    piezoelectric contributions AMSET needs. This is the structure's only
+    dielectric calculation: BORN, the POP frequency and the AMSET dielectric
+    settings all come from it. The BORN file is
     generated from the result afterwards (BORN menu, option 3). Only needed for
     polar/insulating systems where LO-TO splitting matters - the band gap is
     reported first, since neither quantity exists for a metal.
@@ -1677,19 +1832,34 @@ def phonopy_born_submit(
             "so this run will not give a usable BORN file. ***"
         )
 
-    # switch the INCAR to a static dielectric + Born-charge calculation, by the
-    # chosen method. Both need LREAL=.FALSE.; IBRION=-1/NSW=0 keep it a single
-    # static step. The method not chosen is forced off - VASP refuses both at once.
+    # switch the INCAR to a dielectric + Born-charge calculation, by the chosen
+    # method, with the ions moved too so the ionic dielectric contribution comes
+    # out of the same run (see born_ibrion). NSW = 1 is what VASP expects for
+    # IBRION 5-8; ISIF = 2 keeps the cell fixed (ISIF >= 3 would add strained
+    # cells, i.e. an elastic calculation). LREAL = .FALSE. for the response.
+    # The method not chosen is forced off - VASP refuses both at once.
     chosen, other = (
         ("LEPSILON", "LCALCEPS")
         if method == "lepsilon"
         else ("LCALCEPS", "LEPSILON")
     )
+    ibrion, ibrion_reason = born_ibrion(method, vp.parse_incar(born_incar_path))
     vp.incar_change(
         born_incar_path,
-        [chosen, other, "IBRION", "NSW", "LREAL"],
-        [".TRUE.", ".FALSE.", -1, 0, ".FALSE."],
+        [chosen, other, "LREAL"],
+        [".TRUE.", ".FALSE.", ".FALSE."],
     )
+    vp.incar_change(
+        born_incar_path, ["IBRION", "NSW", "ISIF"], [ibrion, 1, 2], add_missing=True
+    )
+    if ibrion == BORN_IBRION_FINITE_DIFF:
+        vp.incar_change(
+            born_incar_path,
+            list(BORN_FINITE_DIFF_TAGS),
+            list(BORN_FINITE_DIFF_TAGS.values()),
+            add_missing=True,
+        )
+    print(f"Ionic contribution by {ibrion_reason} (IBRION = {ibrion}).")
 
     # size cores/nodes from the unit cell (no-op unless auto mode)
     resources = hpc.resolve_resources_for_poscar(
@@ -1742,11 +1912,32 @@ def phonopy_born_submit(
     _submit_or_dry(sub_job_path, dry_run)
 
 
+def _primitive_matrix(disp_yaml_path):
+    """The 3x3 primitive matrix phonopy recorded in phonopy_disp.yaml, or None.
+
+    None (no key - the displacements used the unit cell as the primitive cell -
+    or an unreadable file) means phonopy-vasp-born's own default, the identity.
+    """
+    import yaml
+
+    try:
+        with open(disp_yaml_path, "r", encoding="utf-8") as handle:
+            data = yaml.safe_load(handle)
+        matrix = data.get("primitive_matrix")
+        rows = [[float(v) for v in row] for row in matrix]
+    except Exception:
+        return None
+    if len(rows) != 3 or any(len(row) != 3 for row in rows):
+        return None
+    return rows
+
+
 def phonopy_born_generate(opt_folder_path):
     """Generate the BORN file from a completed dielectric/Born-charge calculation.
 
-    Runs ``phonopy-vasp-born`` on born_calc/vasprun.xml (with --pa=auto to match
-    the primitive cell used for the displacements) and writes the result to a
+    Runs ``phonopy-vasp-born`` on born_calc/vasprun.xml (with the primitive
+    matrix recorded in phonopy_disp.yaml, to match the primitive cell used for
+    the displacements) and writes the result to a
     BORN file in the phonopy folder, where phonopy-load picks it up for the
     non-analytical term correction. Works for either method the run was set up
     with (LEPSILON or LCALCEPS). Returns the BORN path, or None on failure.
@@ -1770,10 +1961,19 @@ def phonopy_born_generate(opt_folder_path):
         )
         return None
 
-    # phonopy-vasp-born reads vasprun.xml and prints the BORN file to stdout
+    # phonopy-vasp-born reads vasprun.xml and prints the BORN file to stdout.
+    # The Born charges it lists are those of the independent atoms of the
+    # PRIMITIVE cell, so it must be told the primitive matrix the displacements
+    # were built with. It only accepts numbers ('--pa=auto' makes it crash), so
+    # the matrix phonopy recorded in phonopy_disp.yaml is passed explicitly.
+    born_args = ["phonopy-vasp-born"]
+    primitive = _primitive_matrix(phon_folder_path / "phonopy_disp.yaml")
+    if primitive is not None:
+        born_args.append("--pa=" + " ".join(f"{v:.12g}" for row in primitive for v in row))
+    born_args.append("vasprun.xml")
     try:
         result = sp.run(
-            ["phonopy-vasp-born", "--pa=auto", "vasprun.xml"],
+            born_args,
             cwd=born_folder_path,
             check=True,
             capture_output=True,
@@ -1800,6 +2000,14 @@ def phonopy_born_generate(opt_folder_path):
         f"BORN file written to {born_path}. It will be used automatically for "
         "LO-TO splitting in the band/DOS steps."
     )
+
+    # this is the single source of BORN: the phono3py folder only holds a copy,
+    # so refresh that copy now rather than leave a stale (or absent) one for the
+    # conductivity runs to pick up
+    phon3_folder_path = Path(opt_folder_path).parent / PHON3PY_DIR_NAME
+    if phon3_folder_path.is_dir():
+        shutil.copy(born_path, phon3_folder_path / "BORN")
+        print(f"  ...and copied to {phon3_folder_path} for the phono3py stage.")
     return born_path
 
 

@@ -341,6 +341,102 @@ def prompt_job_resources():
     return JobResources(cores, walltime, nodes, auto=False)
 
 
+# Largest array a scheduler accepts if it can't be asked and the system config
+# does not say. SLURM's stock MaxArraySize is 1001, and an index must be BELOW
+# it, so 1-1000 is the most one array can hold; SGE's stock max_aj_tasks is
+# 75000.
+DEFAULT_MAX_ARRAY_SIZE = {"SLURM": 1000, "SGE": 75000}
+
+# scheduler query -> pattern for the limit in its output
+_ARRAY_LIMIT_QUERIES = {
+    "SLURM": (["scontrol", "show", "config"], r"^\s*MaxArraySize\s*=\s*(\d+)"),
+    "SGE": (["qconf", "-sconf"], r"^\s*max_aj_tasks\s+(\d+)"),
+}
+
+_detected_array_limit = {}
+
+
+def detect_max_array_size(scheduler):
+    """Ask the scheduler for its job-array limit; None if it can't be asked.
+
+    Works on the login node, where the workflow submits from. The answer is
+    cached for the session. SLURM reports MaxArraySize, which the highest index
+    must stay below, so an array 1..N holds at most MaxArraySize - 1 tasks. SGE
+    reports max_aj_tasks directly, where 0 means no limit.
+    """
+    if scheduler in _detected_array_limit:
+        return _detected_array_limit[scheduler]
+    limit = None
+    query = _ARRAY_LIMIT_QUERIES.get(scheduler)
+    if query is not None:
+        cmd, pattern = query
+        try:
+            out = sp.run(cmd, capture_output=True, text=True, timeout=15).stdout
+        except (OSError, sp.SubprocessError):
+            out = ""
+        match = re.search(pattern, out or "", re.MULTILINE)
+        if match:
+            value = int(match.group(1))
+            if scheduler == "SLURM":
+                limit = value - 1 if value > 1 else None
+            elif scheduler == "SGE":
+                limit = value if value > 0 else sys.maxsize
+    _detected_array_limit[scheduler] = limit
+    return limit
+
+
+def max_array_size():
+    """The most tasks one job array may hold on the configured system.
+
+    In order: hpc.max_array_size in workflow_config.yaml (an explicit override),
+    then what the scheduler itself reports, then the scheduler's stock default.
+    """
+    try:
+        config = get_config() or {}
+    except Exception:
+        config = {}
+    value = (config.get("hpc") or {}).get("max_array_size")
+    try:
+        if value and int(value) > 0:
+            return int(value)
+    except (TypeError, ValueError):
+        pass
+    scheduler = config.get("type", "SLURM")
+    detected = detect_max_array_size(scheduler)
+    if detected:
+        return detected
+    return DEFAULT_MAX_ARRAY_SIZE.get(scheduler, 1000)
+
+
+def array_chunks(n_tasks, max_size, throttle=None):
+    """Split ``n_tasks`` array tasks into arrays the scheduler will accept.
+
+    Returns ``[(offset, size, chunk_throttle), ...]``: each part is submitted as
+    its own array 1..size, and its task i handles item ``offset + i``. A pair-
+    displacement set easily runs past SLURM's stock 1000-task limit, and an
+    over-sized array is rejected outright at submission.
+
+    The parts queue side by side, so the concurrency cap is shared between them
+    (rounded down, at least 1 each) - otherwise splitting would multiply how many
+    single points run at once.
+    """
+    if n_tasks <= 0:
+        return []
+    max_size = max(1, int(max_size))
+    n_parts = -(-n_tasks // max_size)  # ceiling division
+    # spread the tasks evenly rather than leaving a small final part
+    base, extra = divmod(n_tasks, n_parts)
+    chunk_throttle = None
+    if throttle and throttle > 0:
+        chunk_throttle = max(1, throttle // n_parts)
+    chunks, offset = [], 0
+    for i in range(n_parts):
+        size = base + (1 if i < extra else 0)
+        chunks.append((offset, size, chunk_throttle))
+        offset += size
+    return chunks
+
+
 def write_job_script(
     job_type, job_name, cores, walltime, nodes, array_size=None, array_throttle=None
 ):

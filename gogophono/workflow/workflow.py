@@ -4,6 +4,7 @@ from gogophono.tools.file_search import find_files
 from gogophono.convergence import conv_process
 from gogophono.optimisation import opt_process
 from gogophono.phonopy_calcs import phonopy_process
+from gogophono.phono3py_calcs import phono3py_process
 from gogophono.io_menu.file_validation import (
     validate_conv_dir,
     validate_opt_dir,
@@ -13,6 +14,7 @@ from gogophono.io_menu.output import say, progress
 from gogophono.tools import housekeeping
 import gogophono.tools.vasp_parse as vp
 import csv
+import json
 import os
 import shutil
 
@@ -24,6 +26,8 @@ GAS_DIR_NAME = "Gas_mols"
 
 # the phonopy calculation folder that sits alongside each optimisation folder
 PHON_DIR_NAME = "2_phonopy_calcs"
+# the phono3py folder, alongside it
+PHON3PY_DIR_NAME = phonopy_process.PHON3PY_DIR_NAME
 
 # find_files is re-exported here so existing ``workflow.find_files`` references
 # keep working; it lives in tools.file_search to avoid a circular import with
@@ -605,9 +609,10 @@ def batch_born_submit(parent_dir, resources, dry_run=False, method="lepsilon"):
     the BORN file and POP frequency are built from) for each optimised structure
     under ``parent_dir`` that has a phonopy folder. Only meaningful for
     polar/insulating systems; a structure's band gap is reported first so metals
-    are easy to spot and skip afterwards. The BORN file itself is generated, and
-    POP frequencies computed, by the batch analysis stage once these jobs finish.
-    In dry-run mode the inputs are prepared but nothing is submitted.
+    are easy to spot and skip afterwards. Once these jobs finish, the BORN files
+    are built by :func:`batch_born_generate`, and POP frequencies computed by the
+    batch analysis stage. In dry-run mode the inputs are prepared but nothing is
+    submitted.
     """
     say("Running batch BORN/dielectric submission")
     struct_dirs = _optimised_structure_dirs(parent_dir)
@@ -641,6 +646,408 @@ def batch_born_submit(parent_dir, resources, dry_run=False, method="lepsilon"):
         f"Batch BORN submission complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+
+
+def batch_born_generate(parent_dir):
+    """Batch BORN generation from the completed dielectric calculations.
+
+    For every structure whose ``2_phonopy_calcs/born_calc`` run has finished,
+    builds the BORN file with phonopy-vasp-born (see
+    :func:`phonopy_process.phonopy_born_generate`). That one file is the single
+    source of the Born charges: the phonopy NAC, the phono3py NAC (its folder is
+    refreshed with a copy) and the POP frequency all read it.
+
+    Structures with no born_calc folder are skipped - for a metal that is
+    correct, since Born charges are not defined - and a gapped structure without
+    one is named in the log, because its phono3py conductivity runs will refuse
+    to start until it has a BORN file.
+    """
+    say("Running batch BORN generation")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed, skipped = 0, 0, 0
+    still_needed = []
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        opt_path = find_opt_final(struct_dir)
+        born_calc = struct_dir / PHON_DIR_NAME / "born_calc"
+        if not (born_calc / "vasprun.xml").exists():
+            skipped += 1
+            status, gap = phonopy_process.born_status(opt_path)
+            if status == "missing":
+                still_needed.append((struct_dir.name, gap))
+            continue
+        try:
+            if phonopy_process.phonopy_born_generate(opt_path) is None:
+                failed += 1
+            else:
+                success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {exc}")
+    print(
+        f"Batch BORN generation complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+    if still_needed:
+        print(
+            "\nGapped structures with no finished dielectric calculation (their "
+            "conductivity runs will refuse to start without a BORN file):"
+        )
+        for name, gap in still_needed:
+            print(f"  {name}  (gap {gap:.3f} eV)")
+
+
+# ---------------------------------------------------------------------------
+# Batch phono3py (lattice thermal conductivity)
+#
+# The workflow runs in series up to the harmonic phonons - convergence ->
+# optimisation -> phonopy displacements/FORCE_SETS (+ the dielectric/BORN run) -
+# and then branches: this phono3py stage and the tensor stage need nothing from
+# each other and run in parallel. AMSET then takes kappa_lattice from here and
+# the tensors from the other branch. Each step below picks up only the
+# structures that are ready for it and reports the rest, so a batch can be
+# re-run as its jobs finish.
+# ---------------------------------------------------------------------------
+
+
+def batch_phono3py_setup(
+    parent_dir,
+    resources,
+    dry_run=False,
+    override_map=None,
+    cutoff_pair_distance=None,
+    allow_unstable=False,
+    skip_existing=True,
+):
+    """Batch phono3py stage 1: pair displacements + force-calc submission.
+
+    For every structure whose harmonic stage has reached FORCE_SETS, checks the
+    harmonic spectrum for imaginary modes, creates the pair-displaced supercells
+    and submits their single points as a job array.
+
+    - The fc3 supercell is inherited from the harmonic run unless the structure's
+      folder name is in ``override_map`` (``{name: [na, nb, nc]}``, loaded with
+      :func:`load_supercell_overrides`).
+    - FORCE_SETS is required (not just the displacements): without it the
+      imaginary-mode check cannot run, and the check is the point of gating here.
+    - Unstable structures are skipped and listed unless ``allow_unstable``.
+    - With ``skip_existing`` a structure already set up (phono3py_disp.yaml
+      present) is left alone, so re-running the batch never resubmits hundreds of
+      finished single points.
+    """
+    override_map = override_map or {}
+    say("Running batch phono3py setup + pair-displacement force submission")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed, skipped = 0, 0, 0
+    unstable = []
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        opt_path = find_opt_final(struct_dir)
+        phon = struct_dir / PHON_DIR_NAME
+        phon3 = struct_dir / PHON3PY_DIR_NAME
+        if not (phon / "FORCE_SETS").exists():
+            skipped += 1
+            print(
+                f"NO HARMONIC FORCE_SETS FOR {struct_dir}! Run 'Batch force "
+                "constants' after the phonopy force calcs finish. SKIPPING"
+            )
+            continue
+        if skip_existing and (phon3 / "phono3py_disp.yaml").exists():
+            skipped += 1
+            print(f"{struct_dir.name}: phono3py already set up - SKIPPING")
+            continue
+        try:
+            go_ahead, stability = phono3py_process.check_harmonic_stability(
+                opt_path, allow_unstable
+            )
+            if not go_ahead:
+                skipped += 1
+                unstable.append((struct_dir.name, stability))
+                continue
+            disp = override_map.get(struct_dir.name)
+            if disp is not None:
+                say(f"{struct_dir.name}: fc3 supercell {disp} (override)")
+            ok = phono3py_process.phono3py_setup(
+                disp,
+                opt_path,
+                cutoff_pair_distance=cutoff_pair_distance,
+                allow_unstable=True,
+                stability_result=stability,
+            )
+            if ok and phono3py_process.phono3py_forces_submit(
+                opt_path, resources, dry_run
+            ):
+                success += 1
+            else:
+                failed += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {exc}")
+    print(
+        f"Phono3py setup complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+    if unstable:
+        print(
+            "\nSkipped as dynamically unstable (imaginary harmonic modes - phono3py "
+            "would drop them from kappa). Re-run with allow_unstable to include:"
+        )
+        for name, stability in unstable:
+            print(
+                f"  {name}  ({stability['n_imaginary']} imaginary, min "
+                f"{stability['min_freq']:.3f} THz)"
+            )
+
+
+def batch_phono3py_force_constants(parent_dir):
+    """Batch phono3py stage 2: FORCES_FC3 -> fc2.hdf5 (inherited) -> fc3.hdf5.
+
+    Local post-processing once the pair-displacement jobs have finished.
+    Structures whose single points are not all complete are skipped as "not
+    ready" (phono3py reports which), and ones that already have fc3.hdf5 are
+    skipped as done, so this can be re-run as jobs come in.
+    """
+    say("Running batch phono3py force constants")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed, skipped = 0, 0, 0
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        phon3 = struct_dir / PHON3PY_DIR_NAME
+        if not (phon3 / "phono3py_disp.yaml").exists():
+            skipped += 1
+            print(f"NO PHONO3PY SETUP FOR {struct_dir}! SKIPPING")
+            continue
+        if (phon3 / "fc3.hdf5").exists():
+            skipped += 1
+            print(f"{struct_dir.name}: fc3.hdf5 already built - SKIPPING")
+            continue
+        opt_path = find_opt_final(struct_dir)
+        try:
+            if phono3py_process.phono3py_force_sets(opt_path) is None:
+                skipped += 1
+                continue
+            if phono3py_process.phono3py_inherit_fc2(opt_path) is None:
+                failed += 1
+                continue
+            if phono3py_process.phono3py_force_constants(opt_path) is None:
+                failed += 1
+                continue
+            success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {exc}")
+    print(
+        f"Phono3py force constants complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+
+
+def batch_kappa_submit(
+    parent_dir,
+    resources,
+    sizes=None,
+    dry_run=False,
+    mode="rta",
+    allow_no_nac=False,
+    temperature_range=None,
+    mesh_overrides=None,
+):
+    """Batch phono3py stage 3: submit conductivity runs for every ready structure.
+
+    Two uses, chosen by ``sizes``:
+
+    - a list of sizes (e.g. ``range(8, 29, 4)``) submits the q-point
+      convergence SWEEP; each structure's meshes are scaled to its own
+      reciprocal lattice (see :func:`phono3py_process.kappa_sweep_meshes`).
+    - ``None`` submits one PRODUCTION run per structure at the mesh its RTA
+      sweep selected (:func:`batch_kappa_collect`) - the route for LBTE/Wigner,
+      which are too expensive to sweep.
+
+    ``mesh_overrides`` (``{name: [qa, qb, qc]}``) pins a single mesh for a
+    structure in either case. Gapped structures with no BORN file are skipped
+    and listed unless ``allow_no_nac``.
+    """
+    mesh_overrides = mesh_overrides or {}
+    say(f"Running batch {phono3py_process.TRANSPORT_NAMES.get(mode, mode)} submission")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed, skipped = 0, 0, 0
+    no_born, no_selection = [], []
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        phon3 = struct_dir / PHON3PY_DIR_NAME
+        if not (phon3 / "fc3.hdf5").exists():
+            skipped += 1
+            print(f"NO fc3.hdf5 FOR {struct_dir}! SKIPPING")
+            continue
+        opt_path = find_opt_final(struct_dir)
+
+        status, gap = phonopy_process.born_status(opt_path)
+        if status == "missing" and not allow_no_nac:
+            skipped += 1
+            no_born.append((struct_dir.name, gap))
+            continue
+
+        if struct_dir.name in mesh_overrides:
+            meshes = [mesh_overrides[struct_dir.name]]
+        elif sizes is not None:
+            meshes = phono3py_process.kappa_sweep_meshes(opt_path, sizes)
+        else:
+            selection = phono3py_process.read_kappa_selection(opt_path, "rta")
+            if not selection or not selection.get("mesh"):
+                skipped += 1
+                no_selection.append(struct_dir.name)
+                continue
+            meshes = [selection["mesh"]]
+
+        try:
+            if phono3py_process.phono3py_kappa_submit(
+                opt_path,
+                meshes,
+                resources,
+                dry_run,
+                mode=mode,
+                allow_no_nac=allow_no_nac,
+                temperature_range=temperature_range,
+            ):
+                success += 1
+            else:
+                failed += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {exc}")
+    print(
+        f"Conductivity submission complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+    if no_born:
+        print(
+            "\nSkipped - gapped but no BORN file (generate it: Workflow -> BORN "
+            "-> option 2, or pass allow_no_nac):"
+        )
+        for name, gap in no_born:
+            print(f"  {name}  (gap {gap:.3f} eV)")
+    if no_selection:
+        print(
+            "\nSkipped - no converged RTA mesh selected yet (collect the RTA sweep "
+            "first):"
+        )
+        for name in no_selection:
+            print(f"  {name}")
+
+
+def batch_kappa_collect(
+    parent_dir,
+    temperature=300.0,
+    mode="rta",
+    tolerance_pct=phono3py_process.DEFAULT_KAPPA_TOLERANCE_PCT,
+    check_temperatures=None,
+    export=True,
+):
+    """Batch phono3py stage 4: convergence table, mesh choice and kappa(T) export.
+
+    For every structure with kappa files of this treatment: collects the
+    convergence table and selects the mesh (see
+    :func:`phono3py_process.phono3py_kappa_collect`), then - with ``export`` -
+    writes kappa_lattice against temperature at that mesh, which is what the
+    AMSET/zT stage takes. One summary row per structure goes into
+    ``kappa_summary.csv`` (``kappa_summary_<mode>.csv`` for LBTE/Wigner) under
+    ``parent_dir``, so unconverged or unstable structures stand out.
+    """
+    say(f"Running batch kappa collection ({mode})")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    rows = []
+    success, failed, skipped = 0, 0, 0
+    for struct_dir in progress(struct_dirs):
+        phon3 = struct_dir / PHON3PY_DIR_NAME
+        if not phono3py_process._kappa_files(phon3, mode):
+            skipped += 1
+            continue
+        say(f"Running path {struct_dir}")
+        opt_path = find_opt_final(struct_dir)
+        try:
+            if (
+                phono3py_process.phono3py_kappa_collect(
+                    opt_path,
+                    temperature,
+                    mode=mode,
+                    tolerance_pct=tolerance_pct,
+                    check_temperatures=check_temperatures,
+                )
+                is None
+            ):
+                failed += 1
+                continue
+            selection = phono3py_process.read_kappa_selection(opt_path, mode) or {}
+            kappa_at_t = None
+            if export:
+                csv_path = phono3py_process.phono3py_kappa_export(opt_path, mode=mode)
+                kappa_at_t = _kappa_at(csv_path, temperature)
+            n_imaginary = None
+            record = phon3 / phono3py_process.STABILITY_RECORD
+            if record.exists():
+                with open(record) as handle:
+                    n_imaginary = json.load(handle).get("n_imaginary")
+            rows.append(
+                {
+                    "structure": struct_dir.name,
+                    "mesh": "x".join(str(n) for n in selection.get("mesh") or []),
+                    "converged": selection.get("converged"),
+                    f"kappa_iso_{temperature:g}K": kappa_at_t,
+                    "n_imaginary_harmonic": n_imaginary,
+                    "born": phonopy_process.born_status(opt_path)[0],
+                }
+            )
+            success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {exc}")
+
+    if rows:
+        label = phono3py_process._kappa_label(mode)
+        summary = Path(parent_dir) / f"kappa_summary{label}.csv"
+        with open(summary, "w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"\nSummary written to {summary}.")
+        unconverged = [r["structure"] for r in rows if not r["converged"]]
+        if unconverged:
+            print(
+                "NOT converged (extend the sweep before using their kappa): "
+                + ", ".join(unconverged)
+            )
+    print(
+        f"Kappa collection complete: {success} succeeded, "
+        f"{skipped} skipped (no kappa files), {failed} failed."
+    )
+
+
+def _kappa_at(csv_path, temperature):
+    """k_iso at the temperature nearest ``temperature`` in an export CSV, or None."""
+    if csv_path is None:
+        return None
+    try:
+        with open(csv_path, newline="") as handle:
+            reader = csv.DictReader(handle)
+            best = min(reader, key=lambda r: abs(float(r["T [K]"]) - temperature))
+        return float(best["k_iso [W/m.K]"])
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 def batch_qha_setup(parent_dir, strains, relax, resources, dry_run=False):

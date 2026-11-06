@@ -411,8 +411,8 @@ class ForcesSubmitTests(InheritanceFixture):
             p3.hpc, "write_job_script", return_value="#!/bin/bash\n"
         ) as write, mock.patch.object(
             p3.shutil, "copy"
-        ), mock.patch.object(
-            p3, "_submit_or_dry"
+        ), mock.patch(  # the shared array helper (phonopy stage) submits
+            "gogophono.phonopy_calcs.phonopy_process._submit_or_dry"
         ) as submit:
             p3.phono3py_forces_submit(self.opt, dry_run=dry_run)
         return write, submit
@@ -716,8 +716,8 @@ class KappaSubmitTests(InheritanceFixture):
             )
         return write, submit
 
-    def _config(self):
-        with open(self.phon3 / "kappa_job.json") as handle:
+    def _config(self, mode="rta"):
+        with open(self.phon3 / p3._kappa_config_name(mode)) as handle:
             return json.load(handle)
 
     def test_the_array_has_one_task_per_mesh(self):
@@ -746,7 +746,7 @@ class KappaSubmitTests(InheritanceFixture):
 
     def test_lbte_mode_is_passed_through(self):
         self._submit([[7, 7, 7]], mode="lbte")
-        self.assertEqual(self._config()["mode_args"], ["--lbte"])
+        self.assertEqual(self._config("lbte")["mode_args"], ["--lbte"])
 
     def test_dry_run_is_passed_through(self):
         _, submit = self._submit([[7, 7, 7]], dry_run=True)
@@ -1017,6 +1017,957 @@ class BornInheritanceTests(InheritanceFixture):
         self.assertEqual(
             (self.phon3 / "BORN").read_text(encoding="utf-8"), "born-data"
         )
+
+
+
+# ---------------------------------------------------------------------------
+# Transport treatments keep their own files and job configs
+# ---------------------------------------------------------------------------
+
+
+class KappaModeSeparationTests(InheritanceFixture):
+    """RTA, LBTE and Wigner runs at the same mesh must not collide."""
+
+    def setUp(self):
+        super().setUp()
+        self.phon3.mkdir()
+
+    def test_non_rta_treatments_get_their_own_file_name(self):
+        # phono3py appends '-o NAME' as '.NAME' before the extension
+        self.assertEqual(
+            p3._kappa_filename([11, 11, 11], "lbte"), "kappa-m111111.lbte.hdf5"
+        )
+        self.assertEqual(
+            p3._kappa_filename([11, 11, 11], "wigner"), "kappa-m111111.wigner.hdf5"
+        )
+        # RTA keeps phono3py's plain name, so existing sweeps are still found
+        self.assertEqual(p3._kappa_filename([11, 11, 11], "rta"), "kappa-m111111.hdf5")
+
+    def test_each_treatment_only_sees_its_own_files(self):
+        for name in ("kappa-m777.hdf5", "kappa-m999.hdf5", "kappa-m777.lbte.hdf5"):
+            (self.phon3 / name).write_text("x", encoding="utf-8")
+        rta = [p.name for p in p3._kappa_files(self.phon3, "rta")]
+        lbte = [p.name for p in p3._kappa_files(self.phon3, "lbte")]
+        self.assertEqual(rta, ["kappa-m777.hdf5", "kappa-m999.hdf5"])
+        self.assertEqual(lbte, ["kappa-m777.lbte.hdf5"])
+
+    def test_each_treatment_has_its_own_job_config(self):
+        # one shared config would be rewritten under a still-queued array
+        self.assertNotEqual(p3._kappa_config_name("rta"), p3._kappa_config_name("lbte"))
+
+
+class MeshOfKappaFileTests(unittest.TestCase):
+    def test_even_names_are_split_into_three(self):
+        self.assertEqual(
+            p3._mesh_of_kappa_file(Path("kappa-m121212.hdf5")), [12, 12, 12]
+        )
+        self.assertEqual(p3._mesh_of_kappa_file(Path("kappa-m777.lbte.hdf5")), [7, 7, 7])
+
+    def test_an_ambiguous_name_is_not_guessed(self):
+        # 9x9x11 runs together as 9911 - it could equally be 9x91x1
+        self.assertIsNone(p3._mesh_of_kappa_file(Path("kappa-m9911.hdf5")))
+
+
+class KaccumDensestMeshTests(InheritanceFixture):
+    def setUp(self):
+        super().setUp()
+        self.phon3.mkdir()
+        (self.phon3 / "phono3py_disp.yaml").write_text("x", encoding="utf-8")
+
+    def test_densest_is_judged_by_q_points_not_name_length(self):
+        # 11, 13 and 15 all give six-digit names; length alone picked the first
+        for mesh in ([11, 11, 11], [15, 15, 15], [13, 13, 13]):
+            (self.phon3 / p3._kappa_filename(mesh)).write_text("x", encoding="utf-8")
+        with mock.patch.object(
+            p3.sp, "run", return_value=mock.Mock(stdout="x")
+        ) as run:
+            p3.phono3py_kaccum(self.opt)
+        self.assertIn("kappa-m151515.hdf5", run.call_args[0][0])
+
+
+# ---------------------------------------------------------------------------
+# Converged-mesh selection
+# ---------------------------------------------------------------------------
+
+# kappa_L at 300 K from the cubic SrTiO3 reference run, meshes 4, 8, 12 ... 28
+STO_300K = [4.986, 4.388, 4.679, 4.219, 5.245, 5.218, 5.033, 5.359]
+
+
+class SelectConvergedMeshTests(unittest.TestCase):
+    def test_the_reference_run_selects_20x20x20(self):
+        # index 4 is 20x20x20: within 5% of 24, 26 and 28
+        self.assertEqual(p3.select_converged_mesh(STO_300K, 5.0), 4)
+
+    def test_agreement_with_only_the_next_mesh_is_not_enough(self):
+        # 8 and 12 agree to 6.6%, but 12 is 10% off the densest - a
+        # successive-change rule at 7% would have stopped at 12
+        self.assertEqual(p3.select_converged_mesh(STO_300K, 7.0), 4)
+
+    def test_a_tighter_tolerance_can_leave_it_unconverged(self):
+        self.assertIsNone(p3.select_converged_mesh(STO_300K, 1.0))
+
+    def test_the_densest_mesh_is_never_selected_on_its_own(self):
+        self.assertIsNone(p3.select_converged_mesh([5.0], 5.0))
+        self.assertEqual(p3.select_converged_mesh([5.0, 5.01], 5.0), 0)
+
+    def test_an_unreadable_point_blocks_convergence_past_it(self):
+        self.assertIsNone(p3.select_converged_mesh([5.0, None, 5.0], 5.0))
+
+
+@unittest.skipUnless(HAVE_ANALYSIS, "h5py/numpy/pandas/matplotlib not installed")
+class KappaSelectionAndExportTests(InheritanceFixture):
+    """collect picks and records a mesh; export writes kappa(T) at that mesh."""
+
+    def setUp(self):
+        super().setUp()
+        self.phon3.mkdir()
+
+    def _write_kappa(self, mesh, kappa_by_temp, mode="rta"):
+        import h5py
+        import numpy as np
+
+        temps = np.array(sorted(kappa_by_temp), dtype=float)
+        kappa = np.zeros((len(temps), 6))
+        for i, temp in enumerate(temps):
+            kappa[i, :3] = kappa_by_temp[temp]
+        with h5py.File(self.phon3 / p3._kappa_filename(mesh, mode), "w") as f:
+            f.create_dataset("temperature", data=temps)
+            f.create_dataset("kappa", data=kappa)
+            f.create_dataset("mesh", data=np.array(mesh))
+
+    def _sweep(self, values_300, values_200=None):
+        for i, k300 in enumerate(values_300):
+            n = 4 * (i + 1)
+            temps = {300.0: k300}
+            temps[200.0] = values_200[i] if values_200 else 1.5 * k300
+            self._write_kappa([n, n, n], temps)
+
+    def test_the_selection_is_recorded(self):
+        self._sweep(STO_300K)
+        p3.phono3py_kappa_collect(self.opt, 300.0)
+        selection = p3.read_kappa_selection(self.opt)
+        self.assertEqual(selection["mesh"], [20, 20, 20])
+        self.assertTrue(selection["converged"])
+
+    def test_the_selected_row_is_flagged_in_the_table(self):
+        import pandas as pd
+
+        self._sweep(STO_300K)
+        csv = p3.phono3py_kappa_collect(self.opt, 300.0)
+        df = pd.read_csv(csv)
+        self.assertEqual(list(df.loc[df["selected"], "mesh"]), ["20x20x20"])
+
+    def test_the_strictest_temperature_decides(self):
+        # converged by 4x4x4 at 300 K, but 200 K keeps drifting until 16x16x16
+        self._sweep([5.0, 5.0, 5.0, 5.0, 5.0], [9.0, 8.0, 7.0, 6.2, 6.2])
+        p3.phono3py_kappa_collect(self.opt, 300.0, check_temperatures=[200.0, 300.0])
+        self.assertEqual(p3.read_kappa_selection(self.opt)["mesh"], [16, 16, 16])
+
+    def test_an_unconverged_sweep_records_the_densest_mesh_as_such(self):
+        self._sweep([3.0, 4.0, 5.0])
+        p3.phono3py_kappa_collect(self.opt, 300.0)
+        selection = p3.read_kappa_selection(self.opt)
+        self.assertEqual(selection["mesh"], [12, 12, 12])
+        self.assertFalse(selection["converged"])
+
+    def test_every_mesh_gets_a_kappa_vs_temperature_csv(self):
+        self._sweep([5.0, 5.0])
+        csv = p3.phono3py_kappa_collect(self.opt, 300.0)
+        by_mesh = sorted(p.name for p in (csv.parent / "kappa_by_mesh").glob("*.csv"))
+        self.assertEqual(by_mesh, ["kappa-m444.csv", "kappa-m888.csv"])
+
+    def test_export_writes_kappa_against_temperature_at_the_selected_mesh(self):
+        import pandas as pd
+
+        self._sweep(STO_300K)
+        p3.phono3py_kappa_collect(self.opt, 300.0)
+        csv = p3.phono3py_kappa_export(self.opt)
+        df = pd.read_csv(csv)
+        self.assertEqual(list(df.columns), p3.KAPPA_T_COLUMNS)
+        self.assertEqual(list(df["T [K]"]), [200.0, 300.0])
+        row = df[df["T [K]"] == 300.0].iloc[0]
+        self.assertAlmostEqual(row["k_iso [W/m.K]"], 5.245, places=6)
+
+    def test_export_without_a_selection_is_refused(self):
+        self._sweep([5.0, 5.0])
+        self.assertIsNone(p3.phono3py_kappa_export(self.opt))
+
+    def test_collect_ignores_other_treatments(self):
+        import pandas as pd
+
+        self._sweep([5.0, 5.0])
+        self._write_kappa([8, 8, 8], {200.0: 99.0, 300.0: 99.0}, mode="lbte")
+        csv = p3.phono3py_kappa_collect(self.opt, 300.0)
+        self.assertEqual(pd.read_csv(csv)["kappa_avg"].max(), 5.0)
+
+    def test_an_unstable_harmonic_spectrum_is_mentioned(self):
+        self._sweep([5.0, 5.0])
+        (self.phon3 / p3.STABILITY_RECORD).write_text(
+            json.dumps({"n_imaginary": 12, "min_freq": -2.8}), encoding="utf-8"
+        )
+        with mock.patch.object(sys.stdout, "write") as out:
+            p3.phono3py_kappa_collect(self.opt, 300.0)
+        printed = "".join(c.args[0] for c in out.call_args_list)
+        self.assertIn("imaginary", printed)
+
+
+# ---------------------------------------------------------------------------
+# Submission gates: BORN, nodes, temperature range
+# ---------------------------------------------------------------------------
+
+
+def _patch_gap(value):
+    """Patch the band-gap reader where born_status looks it up."""
+    gap_value = None if value is None else (value, 0.0, value)
+    return mock.patch(
+        "gogophono.phonopy_calcs.phonopy_process.vp.get_band_gap_from_dir",
+        return_value=gap_value,
+    )
+
+
+class KappaSubmitGateTests(InheritanceFixture):
+    def setUp(self):
+        super().setUp()
+        self.phon3.mkdir()
+        _write_disp_yaml(self.phon3 / "phono3py_disp.yaml", _diag([2, 2, 2]))
+        for name in ("fc2.hdf5", "fc3.hdf5"):
+            (self.phon3 / name).write_text("x", encoding="utf-8")
+
+    def _submit(self, gap=None, resources=None, **kwargs):
+        if resources is None:
+            resources = p3.hpc.JobResources(12, "1-0", 1)
+        with mock.patch.object(
+            p3.hpc, "write_job_script", return_value="#!/bin/bash\n"
+        ) as write, mock.patch.object(p3.shutil, "copy"), mock.patch.object(
+            p3, "_submit_or_dry"
+        ), _patch_gap(gap):
+            result = p3.phono3py_kappa_submit(
+                self.opt, [[7, 7, 7]], resources, **kwargs
+            )
+        return result, write
+
+    def _config(self, mode="rta"):
+        with open(self.phon3 / p3._kappa_config_name(mode)) as handle:
+            return json.load(handle)
+
+    def test_a_gapped_material_without_born_is_refused(self):
+        result, write = self._submit(gap=3.2)
+        self.assertFalse(result)
+        write.assert_not_called()
+
+    def test_the_refusal_can_be_overridden(self):
+        result, write = self._submit(gap=3.2, allow_no_nac=True)
+        self.assertTrue(result)
+        write.assert_called_once()
+
+    def test_a_metal_needs_no_born(self):
+        result, _ = self._submit(gap=0.0)
+        self.assertTrue(result)
+
+    def test_an_unreadable_gap_does_not_block(self):
+        result, _ = self._submit(gap=None)
+        self.assertTrue(result)
+
+    def test_a_multi_node_request_is_reduced_to_one_node(self):
+        # phono3py is one OpenMP process; extra nodes would sit idle
+        _, write = self._submit(resources=p3.hpc.JobResources(64, "1-0", 4))
+        args = write.call_args[0]
+        self.assertEqual(args[2], 64)  # cores
+        self.assertEqual(args[4], 1)  # nodes
+
+    def test_the_job_script_names_its_own_config(self):
+        _, write = self._submit(mode="lbte")
+        self.assertEqual(
+            write.call_args[0][0], "run_phon3_kappa.py " + p3._kappa_config_name("lbte")
+        )
+        self.assertEqual(self._config("lbte")["output_suffix"], "lbte")
+
+    def test_rta_writes_phono3pys_plain_name(self):
+        self._submit()
+        self.assertIsNone(self._config()["output_suffix"])
+
+    def test_a_temperature_range_is_passed_through(self):
+        self._submit(temperature_range=(0, 1200, 20))
+        self.assertEqual(
+            self._config()["temperature_args"],
+            ["--tmin", "0", "--tmax", "1200", "--tstep", "20"],
+        )
+
+    def test_an_invalid_temperature_range_is_refused(self):
+        result, write = self._submit(temperature_range=(500, 100, 10))
+        self.assertFalse(result)
+        write.assert_not_called()
+
+
+class BornSingleSourceTests(InheritanceFixture):
+    def setUp(self):
+        super().setUp()
+        self.phon3.mkdir()
+
+    def test_a_copy_with_no_source_is_reported_not_hidden(self):
+        # phono3py WILL apply NAC from it, so it must not read as "no BORN"
+        (self.phon3 / "BORN").write_text("hand-made", encoding="utf-8")
+        with _patch_gap(3.0), mock.patch.object(sys.stdout, "write") as out:
+            result = p3.phono3py_inherit_born(self.opt)
+        self.assertEqual(result, self.phon3 / "BORN")
+        printed = "".join(c.args[0] for c in out.call_args_list)
+        self.assertIn("no BORN in", printed)
+
+    def test_generating_born_refreshes_the_phono3py_copy(self):
+        from gogophono.phonopy_calcs import phonopy_process as pp
+
+        born_calc = self.phon / "born_calc"
+        born_calc.mkdir()
+        (born_calc / "vasprun.xml").write_text("x", encoding="utf-8")
+        (born_calc / "OUTCAR").write_text("x", encoding="utf-8")
+        (self.phon3 / "BORN").write_text("stale", encoding="utf-8")
+        with mock.patch.object(
+            pp.vp, "check_complete", return_value=0
+        ), mock.patch.object(pp.sp, "run", return_value=mock.Mock(stdout="fresh\n")):
+            pp.phonopy_born_generate(self.opt)
+        self.assertEqual((self.phon / "BORN").read_text(encoding="utf-8"), "fresh\n")
+        self.assertEqual((self.phon3 / "BORN").read_text(encoding="utf-8"), "fresh\n")
+
+
+# ---------------------------------------------------------------------------
+# Imaginary-mode gate on the (expensive) pair-displacement setup
+# ---------------------------------------------------------------------------
+
+
+class StabilityGateTests(InheritanceFixture):
+    UNSTABLE = {
+        "min_freq": -2.8, "n_imaginary": 310, "n_modes": 9000, "mesh": [20, 20, 20]
+    }
+    STABLE = {"min_freq": -0.01, "n_imaginary": 0, "n_modes": 9000, "mesh": [20, 20, 20]}
+
+    def _setup(self, stability, **kwargs):
+        def _fake_run(cwd, args, action):
+            (Path(cwd) / "POSCAR-00001").write_text("x", encoding="utf-8")
+            return mock.Mock(stdout="")
+
+        with mock.patch.object(
+            p3, "harmonic_stability", return_value=stability
+        ), mock.patch.object(
+            p3, "_run_phono3py_setup", side_effect=_fake_run
+        ) as run, mock.patch.object(
+            p3, "_supercell_dim", return_value=self.HARMONIC_DIM
+        ), mock.patch.object(
+            p3, "harmonic_dim", return_value=self.HARMONIC_DIM
+        ), mock.patch.object(p3.vp, "write_incar"), mock.patch.object(
+            p3.vp, "write_k_points"
+        ):
+            result = p3.phono3py_setup(None, self.opt, **kwargs)
+        return result, run
+
+    def test_an_unstable_structure_is_refused_before_any_displacements(self):
+        result, run = self._setup(self.UNSTABLE)
+        self.assertFalse(result)
+        run.assert_not_called()
+
+    def test_the_refusal_can_be_overridden(self):
+        result, run = self._setup(self.UNSTABLE, allow_unstable=True)
+        self.assertTrue(result)
+        run.assert_called_once()
+
+    def test_a_stable_structure_goes_ahead_and_is_recorded(self):
+        result, _ = self._setup(self.STABLE)
+        self.assertTrue(result)
+        record = json.loads(
+            (self.phon3 / p3.STABILITY_RECORD).read_text(encoding="utf-8")
+        )
+        self.assertEqual(record["n_imaginary"], 0)
+
+    def test_no_harmonic_force_sets_is_not_fatal(self):
+        result, _ = self._setup(None)
+        self.assertTrue(result)
+
+
+# ---------------------------------------------------------------------------
+# Sweep meshes scaled to the reciprocal lattice
+# ---------------------------------------------------------------------------
+
+
+@unittest.skipUnless(HAVE_YAML and _importable("numpy"), "PyYAML/numpy not installed")
+class SweepMeshTests(InheritanceFixture):
+    def _primitive(self, a, b, c):
+        self.phon3.mkdir(exist_ok=True)
+        (self.phon3 / "phono3py_disp.yaml").write_text(
+            "primitive_cell:\n  lattice:\n"
+            f"  - [ {a}, 0.0, 0.0 ]\n  - [ 0.0, {b}, 0.0 ]\n  - [ 0.0, 0.0, {c} ]\n",
+            encoding="utf-8",
+        )
+
+    def test_a_cubic_cell_gets_n_n_n(self):
+        self._primitive(3.9, 3.9, 3.9)
+        self.assertEqual(
+            p3.kappa_sweep_meshes(self.opt, [8, 12]), [[8, 8, 8], [12, 12, 12]]
+        )
+
+    def test_a_long_axis_gets_proportionally_fewer_points(self):
+        # c twice as long -> half the reciprocal length -> half the subdivisions
+        self._primitive(4.0, 4.0, 8.0)
+        self.assertEqual(p3.kappa_sweep_meshes(self.opt, [12]), [[12, 12, 6]])
+
+    def test_an_unreadable_cell_falls_back_to_n_n_n(self):
+        self.assertEqual(p3.kappa_sweep_meshes(self.opt, [10]), [[10, 10, 10]])
+
+
+# ---------------------------------------------------------------------------
+# The job-side runner
+# ---------------------------------------------------------------------------
+
+
+def _load_runner():
+    import importlib.util
+
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "gogophono"
+        / "templates"
+        / "python_jobs"
+        / "run_phon3_kappa.py"
+    )
+    spec = importlib.util.spec_from_file_location("run_phon3_kappa", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class KappaRunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.runner = _load_runner()
+
+    def test_config_and_threads_are_read_from_the_command_line(self):
+        self.assertEqual(
+            self.runner.parse_args(["x", "kappa_job_lbte.json", "168"]),
+            ("kappa_job_lbte.json", 168),
+        )
+        # ARCHER passes no core count
+        self.assertEqual(
+            self.runner.parse_args(["x", "kappa_job_rta.json"]),
+            ("kappa_job_rta.json", None),
+        )
+
+    def test_threads_fall_back_to_the_scheduler_allocation(self):
+        with mock.patch.dict(
+            os.environ, {"SLURM_NTASKS_PER_NODE": "128", "SLURM_CPUS_ON_NODE": "256"}
+        ):
+            # tasks-per-node wins: CPUS_ON_NODE counts hyperthreads on ARCHER2
+            self.assertEqual(self.runner.thread_count(None), 128)
+
+    def test_the_runner_matches_the_module_naming(self):
+        for mode in ("rta", "lbte", "wigner"):
+            self.assertEqual(
+                self.runner.kappa_filename([9, 9, 9], p3._kappa_suffix(mode)),
+                p3._kappa_filename([9, 9, 9], mode),
+            )
+
+    def test_omp_threads_are_handed_to_phono3py(self):
+        config = {"primary": ["phono3py"], "mode_args": ["--br"], "output_suffix": None}
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            self.runner.subprocess, "run", return_value=mock.Mock(returncode=1)
+        ) as run:
+            os.chdir(tmp)
+            try:
+                self.runner.run_mesh([4, 4, 4], config, {"OMP_NUM_THREADS": "168"})
+            finally:
+                os.chdir(cwd)
+        self.assertEqual(run.call_args.kwargs["env"]["OMP_NUM_THREADS"], "168")
+
+
+class BatchBornGenerateTests(unittest.TestCase):
+    """The batch step builds BORN where the dielectric run finished, and names
+    the gapped structures that still have none."""
+
+    def setUp(self):
+        from gogophono.workflow import workflow as wf
+
+        self.wf = wf
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.done = self.tmp / "done"
+        self.todo = self.tmp / "todo"
+        for struct in (self.done, self.todo):
+            (struct / "1_structure_optimisation").mkdir(parents=True)
+            (struct / p3.PHON_DIR_NAME).mkdir()
+        born_calc = self.done / p3.PHON_DIR_NAME / "born_calc"
+        born_calc.mkdir()
+        (born_calc / "vasprun.xml").write_text("x", encoding="utf-8")
+
+    def _run(self):
+        wf = self.wf
+        with mock.patch.object(
+            wf, "_optimised_structure_dirs", return_value=[self.done, self.todo]
+        ), mock.patch.object(
+            wf, "find_opt_final", side_effect=lambda s: s / "1_structure_optimisation"
+        ), mock.patch.object(
+            wf.phonopy_process, "phonopy_born_generate", return_value=Path("BORN")
+        ) as generate, mock.patch.object(
+            wf.phonopy_process, "born_status", return_value=("missing", 3.2)
+        ), mock.patch.object(sys.stdout, "write") as out:
+            wf.batch_born_generate(self.tmp)
+        printed = "".join(c.args[0] for c in out.call_args_list)
+        return generate, printed
+
+    def test_only_finished_dielectric_runs_are_processed(self):
+        generate, _ = self._run()
+        generate.assert_called_once_with(self.done / "1_structure_optimisation")
+
+    def test_gapped_structures_without_a_run_are_named(self):
+        _, printed = self._run()
+        self.assertIn("todo", printed)
+        self.assertIn("3.200 eV", printed)
+
+
+# ---------------------------------------------------------------------------
+# Batch phono3py (workflow branch A)
+# ---------------------------------------------------------------------------
+
+
+class BatchPhono3pyFixture(unittest.TestCase):
+    """Two structures under one parent; each test decides how far each got."""
+
+    def setUp(self):
+        from gogophono.workflow import workflow as wf
+
+        self.wf = wf
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.structs = []
+        for name in ("alpha", "beta"):
+            struct = self.tmp / name
+            (struct / "1_structure_optimisation").mkdir(parents=True)
+            (struct / p3.PHON_DIR_NAME).mkdir()
+            self.structs.append(struct)
+        patches = [
+            mock.patch.object(
+                wf, "_optimised_structure_dirs", return_value=self.structs
+            ),
+            mock.patch.object(
+                wf, "find_opt_final",
+                side_effect=lambda s: Path(s) / "1_structure_optimisation",
+            ),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def opt(self, struct):
+        return struct / "1_structure_optimisation"
+
+    def phon3(self, struct):
+        path = struct / p3.PHON3PY_DIR_NAME
+        path.mkdir(exist_ok=True)
+        return path
+
+    def printed(self, out):
+        return "".join(c.args[0] for c in out.call_args_list)
+
+
+class BatchPhono3pySetupTests(BatchPhono3pyFixture):
+    STABLE = {"min_freq": 0.0, "n_imaginary": 0, "n_modes": 9, "mesh": [20, 20, 20]}
+    UNSTABLE = {"min_freq": -2.8, "n_imaginary": 5, "n_modes": 9, "mesh": [20, 20, 20]}
+
+    def _run(self, stability_by_name, **kwargs):
+        def _check(opt, allow_unstable):
+            stab = stability_by_name[opt.parent.name]
+            return (stab["n_imaginary"] == 0 or allow_unstable), stab
+
+        with mock.patch.object(
+            p3, "check_harmonic_stability", side_effect=_check
+        ), mock.patch.object(
+            p3, "phono3py_setup", return_value=True
+        ) as setup, mock.patch.object(
+            p3, "phono3py_forces_submit", return_value=True
+        ) as submit, mock.patch.object(sys.stdout, "write") as out:
+            self.wf.batch_phono3py_setup(
+                self.tmp, p3.hpc.JobResources(12, "1-0", 1), **kwargs
+            )
+        return setup, submit, self.printed(out)
+
+    def _force_sets(self, *structs):
+        for struct in structs:
+            (struct / p3.PHON_DIR_NAME / "FORCE_SETS").write_text("x", encoding="utf-8")
+
+    def test_structures_without_harmonic_force_sets_wait(self):
+        # the imaginary-mode gate needs FORCE_SETS, so it is required here
+        self._force_sets(self.structs[0])
+        setup, _, _ = self._run({"alpha": self.STABLE, "beta": self.STABLE})
+        self.assertEqual(setup.call_count, 1)
+        self.assertEqual(setup.call_args[0][1], self.opt(self.structs[0]))
+
+    def test_unstable_structures_are_skipped_and_listed(self):
+        self._force_sets(*self.structs)
+        setup, submit, printed = self._run(
+            {"alpha": self.STABLE, "beta": self.UNSTABLE}
+        )
+        self.assertEqual(setup.call_count, 1)
+        self.assertEqual(submit.call_count, 1)
+        self.assertIn("beta", printed.split("dynamically unstable")[1])
+
+    def test_unstable_structures_can_be_included(self):
+        self._force_sets(*self.structs)
+        setup, _, _ = self._run(
+            {"alpha": self.STABLE, "beta": self.UNSTABLE}, allow_unstable=True
+        )
+        self.assertEqual(setup.call_count, 2)
+
+    def test_the_stability_result_is_not_recomputed(self):
+        self._force_sets(self.structs[0])
+        setup, _, _ = self._run({"alpha": self.STABLE, "beta": self.STABLE})
+        self.assertIs(setup.call_args.kwargs["stability_result"], self.STABLE)
+
+    def test_an_existing_setup_is_not_resubmitted(self):
+        self._force_sets(*self.structs)
+        (self.phon3(self.structs[1]) / "phono3py_disp.yaml").write_text(
+            "x", encoding="utf-8"
+        )
+        _, submit, _ = self._run({"alpha": self.STABLE, "beta": self.STABLE})
+        self.assertEqual(submit.call_count, 1)
+
+    def test_supercell_overrides_reach_the_setup(self):
+        self._force_sets(self.structs[0])
+        setup, _, _ = self._run(
+            {"alpha": self.STABLE, "beta": self.STABLE},
+            override_map={"alpha": [1, 1, 2]},
+        )
+        self.assertEqual(setup.call_args[0][0], [1, 1, 2])
+
+
+class BatchPhono3pyForceConstantsTests(BatchPhono3pyFixture):
+    def test_only_complete_structures_go_through_the_chain(self):
+        for struct in self.structs:
+            (self.phon3(struct) / "phono3py_disp.yaml").write_text("x", encoding="utf-8")
+        # alpha's single points are done; beta's are not
+        forces = {"alpha": Path("FORCES_FC3"), "beta": None}
+        with mock.patch.object(
+            p3, "phono3py_force_sets", side_effect=lambda o: forces[o.parent.name]
+        ), mock.patch.object(
+            p3, "phono3py_inherit_fc2", return_value=Path("fc2.hdf5")
+        ) as fc2, mock.patch.object(
+            p3, "phono3py_force_constants", return_value=("fc3", "fc2")
+        ) as fc3:
+            self.wf.batch_phono3py_force_constants(self.tmp)
+        fc2.assert_called_once_with(self.opt(self.structs[0]))
+        fc3.assert_called_once_with(self.opt(self.structs[0]))
+
+    def test_structures_with_fc3_are_left_alone(self):
+        for struct in self.structs:
+            phon3 = self.phon3(struct)
+            (phon3 / "phono3py_disp.yaml").write_text("x", encoding="utf-8")
+            (phon3 / "fc3.hdf5").write_text("x", encoding="utf-8")
+        with mock.patch.object(p3, "phono3py_force_sets") as sets:
+            self.wf.batch_phono3py_force_constants(self.tmp)
+        sets.assert_not_called()
+
+
+class BatchKappaSubmitTests(BatchPhono3pyFixture):
+    def setUp(self):
+        super().setUp()
+        for struct in self.structs:
+            (self.phon3(struct) / "fc3.hdf5").write_text("x", encoding="utf-8")
+
+    def _run(self, born=("present", None), selection=None, **kwargs):
+        with mock.patch.object(
+            self.wf.phonopy_process, "born_status", return_value=born
+        ), mock.patch.object(
+            p3, "kappa_sweep_meshes", side_effect=lambda opt, sizes: [[n] * 3 for n in sizes]
+        ), mock.patch.object(
+            p3, "read_kappa_selection", return_value=selection
+        ), mock.patch.object(
+            p3, "phono3py_kappa_submit", return_value=True
+        ) as submit, mock.patch.object(sys.stdout, "write") as out:
+            self.wf.batch_kappa_submit(
+                self.tmp, p3.hpc.JobResources(12, "1-0", 1), **kwargs
+            )
+        return submit, self.printed(out)
+
+    def test_a_sweep_gets_each_structures_scaled_meshes(self):
+        submit, _ = self._run(sizes=[8, 12])
+        self.assertEqual(submit.call_count, 2)
+        self.assertEqual(submit.call_args[0][1], [[8, 8, 8], [12, 12, 12]])
+
+    def test_a_production_run_uses_the_selected_mesh(self):
+        submit, _ = self._run(
+            selection={"mesh": [20, 20, 20], "converged": True}, mode="lbte"
+        )
+        self.assertEqual(submit.call_args[0][1], [[20, 20, 20]])
+        self.assertEqual(submit.call_args.kwargs["mode"], "lbte")
+
+    def test_a_production_run_without_a_selection_is_listed(self):
+        submit, printed = self._run(selection=None, mode="lbte")
+        submit.assert_not_called()
+        self.assertIn("no converged RTA mesh", printed)
+
+    def test_gapped_structures_without_born_are_skipped_and_listed(self):
+        submit, printed = self._run(born=("missing", 3.2), sizes=[8])
+        submit.assert_not_called()
+        self.assertIn("3.200 eV", printed)
+
+    def test_a_mesh_override_wins(self):
+        submit, _ = self._run(sizes=[8], mesh_overrides={"alpha": [9, 9, 4]})
+        meshes = [c.args[1] for c in submit.call_args_list]
+        self.assertIn([[9, 9, 4]], meshes)
+        self.assertIn([[8, 8, 8]], meshes)
+
+
+class BatchKappaCollectTests(BatchPhono3pyFixture):
+    def test_a_summary_row_per_structure(self):
+        import csv
+
+        (self.phon3(self.structs[0]) / "kappa-m888.hdf5").write_text("x", encoding="utf-8")
+        export = self.tmp / "kappa_lattice_vs_T.csv"
+        export.write_text(
+            "T [K],k_iso [W/m.K]\n200.0,7.3\n300.0,5.2\n", encoding="utf-8"
+        )
+        with mock.patch.object(
+            p3, "phono3py_kappa_collect", return_value=Path("x.csv")
+        ), mock.patch.object(
+            p3, "read_kappa_selection",
+            return_value={"mesh": [20, 20, 20], "converged": False},
+        ), mock.patch.object(
+            p3, "phono3py_kappa_export", return_value=export
+        ), mock.patch.object(
+            self.wf.phonopy_process, "born_status", return_value=("present", None)
+        ), mock.patch.object(sys.stdout, "write") as out:
+            self.wf.batch_kappa_collect(self.tmp, 300.0)
+        with open(self.tmp / "kappa_summary.csv", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        # beta has no kappa files, so only alpha is summarised
+        self.assertEqual([r["structure"] for r in rows], ["alpha"])
+        self.assertEqual(rows[0]["mesh"], "20x20x20")
+        self.assertEqual(float(rows[0]["kappa_iso_300K"]), 5.2)
+        self.assertIn("NOT converged", self.printed(out))
+
+
+class Phono3pyStatusTests(BatchPhono3pyFixture):
+    def test_progress_is_read_from_the_files_left_behind(self):
+        from gogophono.workflow import status_report
+
+        struct = self.structs[0]
+        phon3 = self.phon3(struct)
+        (phon3 / "phono3py_disp.yaml").write_text("x", encoding="utf-8")
+        for i in (1, 2):
+            (phon3 / f"POSCAR-0000{i}").write_text("x", encoding="utf-8")
+        (phon3 / "FORCES_FC3").write_text("x", encoding="utf-8")
+        (phon3 / "kappa-m888.hdf5").write_text("x", encoding="utf-8")
+        (phon3 / "kappa-m888.lbte.hdf5").write_text("x", encoding="utf-8")
+        (phon3 / p3.STABILITY_RECORD).write_text(
+            json.dumps({"n_imaginary": 3, "min_freq": -1.5}), encoding="utf-8"
+        )
+        with mock.patch.object(
+            status_report, "find_opt_final", return_value=self.opt(struct)
+        ):
+            status = status_report.phono3py_status(struct)
+        self.assertTrue(status["started"])
+        self.assertIn("UNSTABLE", status["stability_text"])
+        self.assertIn("2 pair displacement", status["disp_text"])
+        self.assertEqual(status["forces_fc3_text"], "DONE")
+        self.assertIn("fc3 pending", status["fc_text"])
+        self.assertIn("RTA 1", status["kappa_text"])
+        self.assertIn("LBTE 1", status["kappa_text"])
+        self.assertEqual(status["selection_text"], "pending")
+
+    def test_no_phono3py_folder_reads_as_not_started(self):
+        from gogophono.workflow import status_report
+
+        self.assertFalse(status_report.phono3py_status(self.structs[1])["started"])
+
+
+# ---------------------------------------------------------------------------
+# Job arrays larger than the scheduler allows are split into parts
+# ---------------------------------------------------------------------------
+
+
+class ArrayChunkTests(unittest.TestCase):
+    def test_a_set_within_the_limit_is_one_array(self):
+        self.assertEqual(p3.hpc.array_chunks(220, 1000, 20), [(0, 220, 20)])
+
+    def test_a_large_set_is_split_evenly_with_offsets(self):
+        chunks = p3.hpc.array_chunks(2500, 1000, 20)
+        self.assertEqual([c[1] for c in chunks], [834, 833, 833])
+        self.assertEqual([c[0] for c in chunks], [0, 834, 1667])
+        # every task covered exactly once
+        self.assertEqual(sum(c[1] for c in chunks), 2500)
+
+    def test_the_concurrency_cap_is_shared_not_multiplied(self):
+        chunks = p3.hpc.array_chunks(2500, 1000, 20)
+        self.assertTrue(all(c[2] == 6 for c in chunks))
+        self.assertLessEqual(sum(c[2] for c in chunks), 20)
+
+    def test_the_cap_never_drops_to_zero(self):
+        chunks = p3.hpc.array_chunks(50, 10, 3)
+        self.assertTrue(all(c[2] == 1 for c in chunks))
+
+    def test_no_tasks_is_no_arrays(self):
+        self.assertEqual(p3.hpc.array_chunks(0, 1000, 20), [])
+
+
+class MaxArraySizeTests(unittest.TestCase):
+    def setUp(self):
+        p3.hpc._detected_array_limit.clear()
+        self.addCleanup(p3.hpc._detected_array_limit.clear)
+
+    def _with_config(self, config):
+        return mock.patch.object(p3.hpc, "get_config", return_value=config)
+
+    def _scheduler_says(self, stdout=None, error=None):
+        if error is not None:
+            return mock.patch.object(p3.hpc.sp, "run", side_effect=error)
+        result = mock.Mock(stdout=stdout)
+        return mock.patch.object(p3.hpc.sp, "run", return_value=result)
+
+    def test_the_system_config_wins(self):
+        with self._with_config(
+            {"type": "SLURM", "hpc": {"max_array_size": 4000}}
+        ), self._scheduler_says("MaxArraySize = 50001\n") as run:
+            self.assertEqual(p3.hpc.max_array_size(), 4000)
+        run.assert_not_called()
+
+    def test_slurm_limit_is_read_from_scontrol(self):
+        out = "ClusterName = archer2\nMaxArraySize            = 10001\nMaxJobCount = 1\n"
+        with self._with_config({"type": "SLURM", "hpc": {}}), self._scheduler_says(out) as run:
+            # an array 1..N must stay below MaxArraySize
+            self.assertEqual(p3.hpc.max_array_size(), 10000)
+        self.assertEqual(run.call_args.args[0], ["scontrol", "show", "config"])
+
+    def test_sge_limit_is_read_from_qconf(self):
+        out = "execd_spool_dir   /var/spool\nmax_aj_tasks                 20000\n"
+        with self._with_config({"type": "SGE", "hpc": {}}), self._scheduler_says(out):
+            self.assertEqual(p3.hpc.max_array_size(), 20000)
+
+    def test_sge_zero_means_unlimited(self):
+        with self._with_config({"type": "SGE", "hpc": {}}), self._scheduler_says(
+            "max_aj_tasks 0\n"
+        ):
+            self.assertEqual(p3.hpc.max_array_size(), sys.maxsize)
+
+    def test_the_answer_is_cached(self):
+        with self._with_config({"type": "SLURM", "hpc": {}}), self._scheduler_says(
+            "MaxArraySize = 2001\n"
+        ) as run:
+            p3.hpc.max_array_size()
+            p3.hpc.max_array_size()
+        run.assert_called_once()
+
+    def test_defaults_follow_the_scheduler_when_it_cannot_be_asked(self):
+        with self._scheduler_says(error=FileNotFoundError("scontrol")):
+            with self._with_config({"type": "SLURM", "hpc": {}}):
+                self.assertEqual(p3.hpc.max_array_size(), 1000)
+            with self._with_config({"type": "SGE", "hpc": {}}):
+                self.assertEqual(p3.hpc.max_array_size(), 75000)
+
+    def test_unparseable_output_falls_back_to_the_default(self):
+        with self._with_config({"type": "SLURM", "hpc": {}}), self._scheduler_says(
+            "slurm_load_ctl_conf error: Unable to contact slurm controller\n"
+        ):
+            self.assertEqual(p3.hpc.max_array_size(), 1000)
+
+    def test_an_unreadable_config_falls_back_to_slurms_default(self):
+        with mock.patch.object(
+            p3.hpc, "get_config", side_effect=RuntimeError("x")
+        ), self._scheduler_says(error=FileNotFoundError("scontrol")):
+            self.assertEqual(p3.hpc.max_array_size(), 1000)
+
+
+class SplitForcesSubmitTests(InheritanceFixture):
+    """A pair-displacement set past the array limit goes out as several arrays."""
+
+    N_DISP = 25
+
+    def setUp(self):
+        super().setUp()
+        self.phon3.mkdir()
+        for name in ("INCAR", "POTCAR", "KPOINTS"):
+            (self.phon3 / name).write_text("x\n", encoding="utf-8")
+        for i in range(1, self.N_DISP + 1):
+            (self.phon3 / f"POSCAR-{i:05d}").write_text("x", encoding="utf-8")
+
+    def _submit(self, limit):
+        with mock.patch.object(p3.vp, "incar_change"), mock.patch.object(
+            p3.vp, "parse_incar", return_value={}
+        ), mock.patch.object(
+            p3.hpc, "resolve_resources_for_poscar", side_effect=lambda r, p: r
+        ), mock.patch.object(
+            p3.hpc, "compute_ncore", return_value=4
+        ), mock.patch.object(
+            p3.hpc, "max_array_size", return_value=limit
+        ), mock.patch.object(
+            p3.hpc, "write_job_script", return_value="#!/bin/bash\n"
+        ) as write, mock.patch.object(p3.shutil, "copy"), mock.patch(
+            "gogophono.phonopy_calcs.phonopy_process._submit_or_dry"
+        ) as submit:
+            ok = p3.phono3py_forces_submit(self.opt)
+        return ok, write, submit
+
+    def test_each_part_is_its_own_array_with_an_offset(self):
+        ok, write, submit = self._submit(limit=10)
+        self.assertTrue(ok)
+        job_types = [c.args[0] for c in write.call_args_list]
+        self.assertEqual(
+            job_types,
+            [
+                "run_phon_sp.py",
+                "run_phon_sp.py --offset=9",
+                "run_phon_sp.py --offset=17",
+            ],
+        )
+        self.assertEqual(
+            [c.kwargs["array_size"] for c in write.call_args_list], [9, 8, 8]
+        )
+        self.assertEqual(submit.call_count, 3)
+        names = sorted(p.name for p in self.phon3.glob("phono3py_forces_VASP*.sub"))
+        self.assertEqual(
+            names,
+            [
+                "phono3py_forces_VASP_part1of3.sub",
+                "phono3py_forces_VASP_part2of3.sub",
+                "phono3py_forces_VASP_part3of3.sub",
+            ],
+        )
+
+    def test_within_the_limit_the_single_script_keeps_its_name(self):
+        _, write, submit = self._submit(limit=1000)
+        self.assertEqual(write.call_count, 1)
+        self.assertTrue((self.phon3 / "phono3py_forces_VASP.sub").exists())
+        submit.assert_called_once()
+
+
+def _load_force_runner():
+    """Import run_phon_sp.py with the cluster config it reads stubbed out."""
+    import importlib.util
+
+    fake_config = types.ModuleType("gogophono.io_menu.config")
+    fake_config.config = {
+        "software": {"vasp_std": {"executable_cmd": "mpirun -n", "executable_name": "vasp_std"}}
+    }
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "gogophono"
+        / "templates"
+        / "python_jobs"
+        / "run_phon_sp.py"
+    )
+    spec = importlib.util.spec_from_file_location("run_phon_sp", path)
+    module = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(sys.modules, {"gogophono.io_menu.config": fake_config}), \
+            mock.patch.object(sys, "argv", ["run_phon_sp.py", "--offset=1000", "168"]):
+        spec.loader.exec_module(module)
+    return module
+
+
+class ForceRunnerOffsetTests(unittest.TestCase):
+    def setUp(self):
+        self.runner = _load_force_runner()
+
+    def test_offset_and_cores_are_both_read(self):
+        self.assertEqual(self.runner.parse_args(["x", "--offset=1000", "168"]), (1000, "168"))
+        # ARCHER passes no core count; the first part no offset
+        self.assertEqual(self.runner.parse_args(["x"]), (0, None))
+
+    def test_the_offset_does_not_leak_into_the_mpi_command(self):
+        self.assertEqual(self.runner.RunVASP, "mpirun -n 168 vasp_std")
 
 
 if __name__ == "__main__":

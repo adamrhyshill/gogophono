@@ -44,6 +44,7 @@ from gogophono.io_menu.file_validation import (
 CONV_DIR_NAME = "0_convergence_test"
 OPT_DIR_NAME = "1_structure_optimisation"
 PHON_DIR_NAME = "2_phonopy_calcs"
+PHON3PY_DIR_NAME = "3_phono3py_calcs"
 GAS_DIR_NAME = "Gas_mols"
 CONV_CSV_NAME = "convergence_test.csv"
 
@@ -415,6 +416,101 @@ def phonopy_status(struct_dir):
     }
 
 
+def phono3py_status(struct_dir):
+    """How far the phono3py (lattice thermal conductivity) branch has got.
+
+    Read-only, like the rest of this module - it never recomputes anything, so
+    the harmonic stability shown is the verdict recorded at setup time:
+
+    * stability      -- imaginary harmonic modes found by the setup gate
+    * displacements  -- POSCAR-XXXXX + phono3py_disp.yaml
+    * force calcs    -- completed disp-XXXXX single points (+ any that failed)
+    * FORCES_FC3 / fc2.hdf5 / fc3.hdf5
+    * kappa          -- meshes run per treatment, and the selected mesh
+    * export         -- kappa_lattice_vs_T.csv, the input to the AMSET/zT stage
+
+    ``started`` is False when there is no 3_phono3py_calcs folder.
+    """
+    import json
+
+    from gogophono.phono3py_calcs import phono3py_process as p3
+
+    phon3 = Path(struct_dir) / PHON3PY_DIR_NAME
+    if not phon3.is_dir():
+        return {"started": False}
+
+    stability_text = "not recorded"
+    record = phon3 / p3.STABILITY_RECORD
+    if record.is_file():
+        try:
+            with open(record) as handle:
+                stability = json.load(handle)
+            n_imag = stability.get("n_imaginary", 0)
+            stability_text = (
+                "stable"
+                if n_imag == 0
+                else f"UNSTABLE ({n_imag} imaginary, min "
+                f"{stability.get('min_freq', float('nan')):.2f} THz)"
+            )
+        except (OSError, ValueError):
+            pass
+
+    n_disp = _count_displacements(phon3)
+    displaced = bool(n_disp and (phon3 / "phono3py_disp.yaml").is_file())
+    disp_text = f"COMPLETE ({n_disp} pair displacement(s))" if displaced else (
+        "not generated"
+    )
+
+    n_forces, n_failed, _ = _force_run_tally(phon3)
+    if not displaced:
+        force_text = "pending"
+    elif n_forces >= n_disp:
+        force_text = f"COMPLETE ({n_forces}/{n_disp})"
+    elif n_failed:
+        force_text = f"FAILED ({n_failed} failed, {n_forces}/{n_disp} complete)"
+    elif n_forces:
+        force_text = f"running ({n_forces}/{n_disp} completed)"
+    else:
+        force_text = "queued / no output yet"
+
+    def _done(name):
+        return "DONE" if (phon3 / name).is_file() else "pending"
+
+    kappa_parts = []
+    for mode in p3.TRANSPORT_MODES:
+        n_mode = len(p3._kappa_files(phon3, mode))
+        if n_mode:
+            kappa_parts.append(f"{mode.upper()} {n_mode} mesh(es)")
+    kappa_text = ", ".join(kappa_parts) if kappa_parts else "none run"
+
+    opt_dir = find_opt_final(Path(struct_dir))
+    selection = p3.read_kappa_selection(opt_dir, "rta")
+    if selection and selection.get("mesh"):
+        mesh = "x".join(str(n) for n in selection["mesh"])
+        selection_text = mesh + (
+            " (converged)" if selection.get("converged") else " (NOT converged)"
+        )
+    else:
+        selection_text = "pending"
+    analysis = Path(struct_dir) / "analysis" / "lattice_thermal"
+    export_text = "DONE" if (analysis / "kappa_lattice_vs_T.csv").is_file() else (
+        "pending"
+    )
+
+    return {
+        "started": True,
+        "stability_text": stability_text,
+        "disp_text": disp_text,
+        "force_text": force_text,
+        "forces_fc3_text": _done("FORCES_FC3"),
+        "fc_text": f"fc2 {_done('fc2.hdf5')}, fc3 {_done('fc3.hdf5')}",
+        "kappa_text": kappa_text,
+        "selection_text": selection_text,
+        "export_text": export_text,
+        "failed": bool(n_failed),
+    }
+
+
 def find_gas_optimisations(parent_dir):
     """Return gas-phase optimisation folders (``Gas_mols/1_<mol>_optimisation``)
     under ``parent_dir``, sorted by name. These have no convergence stage."""
@@ -436,6 +532,7 @@ def structure_status(struct_dir):
     proc_text = processing_status(conv_dir)
     opt = optimisation_report(struct_dir)
     phonopy = phonopy_status(struct_dir)
+    phono3py = phono3py_status(struct_dir)
     return {
         "name": Path(struct_dir).name,
         "conv_text": conv_text,
@@ -447,9 +544,11 @@ def structure_status(struct_dir):
         "optimised": opt["optimised"],
         "opt_failed": opt["failed"],
         "phonopy": phonopy,
+        "phono3py": phono3py,
         "failed": _is_failed_text(conv_text)
         or opt["failed"]
-        or (phonopy.get("started") and phonopy.get("failed")),
+        or (phonopy.get("started") and phonopy.get("failed"))
+        or (phono3py.get("started") and phono3py.get("failed")),
     }
 
 
@@ -511,8 +610,19 @@ def report_progress(parent_dir):
                 print(f"      Displacements   : {phonopy['disp_text']}")
                 print(f"      Force calcs     : {phonopy['force_text']}")
                 print(f"      Force sets      : {phonopy['force_sets_text']}")
-                print(f"      Born calc       : {phonopy['born_calc_text']}")
+                print(f"      Dielectric calc : {phonopy['born_calc_text']}")
                 print(f"      Born file       : {phonopy['born_file_text']}")
+            phono3py = status["phono3py"]
+            if phono3py["started"]:
+                print("    Phono3py (lattice thermal conductivity):")
+                print(f"      Harmonic        : {phono3py['stability_text']}")
+                print(f"      Displacements   : {phono3py['disp_text']}")
+                print(f"      Force calcs     : {phono3py['force_text']}")
+                print(f"      FORCES_FC3      : {phono3py['forces_fc3_text']}")
+                print(f"      Force consts    : {phono3py['fc_text']}")
+                print(f"      Kappa runs      : {phono3py['kappa_text']}")
+                print(f"      Selected mesh   : {phono3py['selection_text']}")
+                print(f"      kappa(T) export : {phono3py['export_text']}")
             print()
         total = len(structures)
         print(

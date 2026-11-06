@@ -7,6 +7,11 @@ csf3:
   hpc:
     parallel_environments: "multicore"
     qos: ""
+    # optional: the most tasks one job array may hold. Normally read from the
+    # scheduler ('scontrol show config' MaxArraySize, minus one), falling back
+    # to 1000; set this only to override it. Bigger force sets are split into
+    # several arrays automatically.
+    # max_array_size: 1000
 
   # optional: auto-sizing of cores/nodes from the number of atoms. Cores are
   # requested so the allocated memory covers
@@ -51,6 +56,11 @@ csf4:
     # used automatically when a job is auto-sized onto more than one node
     parallel_environments_multinode: "multinode"
     qos: ""
+    # optional: the most tasks one job array may hold. Normally read from the
+    # scheduler ('scontrol show config' MaxArraySize, minus one), falling back
+    # to 1000; set this only to override it. Bigger force sets are split into
+    # several arrays automatically.
+    # max_array_size: 1000
 
   # CSF4 nodes: 40 cores + 192 GB RAM (~4.8 GB/core). Jobs needing more than one
   # node's memory may span up to 5 nodes.
@@ -87,6 +97,11 @@ ARCHER:
   hpc:
     parallel_environments: "ARCHER_QUEUE_NAME"
     qos: "short"
+    # optional: the most tasks one job array may hold. Normally read from the
+    # scheduler ('scontrol show config' MaxArraySize, minus one), falling back
+    # to 1000; set this only to override it. Bigger force sets are split into
+    # several arrays automatically.
+    # max_array_size: 1000
 
   # ARCHER2 standard nodes: 128 cores + 256 GB RAM (~2.0 GB/core). Nodes are
   # allocated whole (exclusive_nodes), so every job takes at least one full node
@@ -128,6 +143,11 @@ GENERIC_SLURM:
     parallel_environments: "SLURM_QUEUE_NAME"
     # leave empty to omit the #SBATCH --qos line entirely
     qos: ""
+    # optional: the most tasks one job array may hold. Normally read from the
+    # scheduler ('scontrol show config' MaxArraySize, minus one), falling back
+    # to 1000; set this only to override it. Bigger force sets are split into
+    # several arrays automatically.
+    # max_array_size: 1000
 
   # no resources block: cores/nodes auto-sizing falls back to the built-in
   # defaults in gogophono.io_menu.hpc_scripts.DEFAULT_RESOURCE_MODEL. Add one
@@ -154,6 +174,10 @@ GENERIC_SGE:
   hpc:
     # the SGE parallel environment to request with '#$ -pe <pe> <slots>'
     parallel_environments: "SGE_QUEUE_NAME"
+    # optional: the most tasks one job array may hold. Normally read from the
+    # scheduler ('qconf -sconf' max_aj_tasks), falling back to 75000; set this
+    # only to override it. Bigger force sets are split into several arrays.
+    # max_array_size: 75000
 
   # no resources block: see the note under GENERIC_SLURM above.
 

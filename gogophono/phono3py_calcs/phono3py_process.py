@@ -22,6 +22,7 @@ are read back out of 2_phonopy_calcs/phonopy_disp.yaml rather than re-entered.
 
 import json
 import os
+import re
 import shutil
 
 from pathlib import Path
@@ -35,15 +36,18 @@ import gogophono.tools.vasp_parse as vp
 import pandas as pd
 from gogophono.phonopy_calcs.phonopy_process import (
     ANALYSIS_SUBDIRS,
-    METALLIC_GAP,
+    IMAGINARY_TOL_THZ,
     PHON_DIR_NAME,
     PHON3PY_DIR_NAME,
     _analysis_folder,
     _phon_folder,
     _require_postprocess_inputs,
     _run_phonopy_load,
+    _submit_array_jobs,
     _submit_or_dry,
     _valid_disp_values,
+    born_status,
+    harmonic_stability,
 )
 
 # Cap on how many pair-displacement array tasks run concurrently. An fc3
@@ -367,20 +371,35 @@ def report_harmonic_inheritance(opt_folder_path):
     # without the non-analytical term correction - so say what that means here
     # rather than leaving a silently un-corrected polar material to be spotted
     born = phon / "BORN"
-    if born.exists():
+    status, gap = born_status(opt_folder_path)
+    if status == "present":
         print("  BORN             found - LO-TO splitting (NAC) will be applied")
+    elif status == "missing":
+        print(
+            f"  BORN             MISSING - this material has a {gap:.3f} eV gap, "
+            "so the conductivity runs will refuse to start without it. Run the "
+            "BORN / dielectric menu."
+        )
+    elif status == "metal":
+        print("  BORN             absent - correct for a metal (no LO-TO)")
     else:
-        gap_result = vp.get_band_gap_from_dir(opt_folder_path)
-        if gap_result is not None and gap_result[0] > METALLIC_GAP:
-            print(
-                f"  BORN             MISSING - this material has a "
-                f"{gap_result[0]:.3f} eV gap, so conductivity would be computed "
-                "without LO-TO splitting. Run the BORN / dielectric menu."
-            )
-        elif gap_result is not None:
-            print("  BORN             absent - correct for a metal (no LO-TO)")
-        else:
-            print("  BORN             absent - no band gap read to judge if needed")
+        print("  BORN             absent - no band gap read to judge if needed")
+
+    # imaginary harmonic modes: phono3py drops them from kappa, so an unstable
+    # structure gives a kappa that is incomplete and slow to converge in mesh
+    stability = harmonic_stability(opt_folder_path)
+    if stability is None:
+        print("  stability        not checked (needs FORCE_SETS)")
+    elif stability["n_imaginary"] == 0:
+        print(
+            "  stability        no imaginary modes "
+            f"(min {stability['min_freq']:.3f} THz)"
+        )
+    else:
+        print(
+            f"  stability        UNSTABLE - {stability['n_imaginary']} imaginary "
+            f"mode(s), min {stability['min_freq']:.3f} THz"
+        )
 
     return {
         "folder": phon,
@@ -389,6 +408,7 @@ def report_harmonic_inheritance(opt_folder_path):
         "fc_hdf5": fc_hdf5 if fc_hdf5.exists() else None,
         "fc_text": fc_text if fc_text.exists() else None,
         "born": born if born.exists() else None,
+        "stability": stability,
     }
 
 
@@ -462,8 +482,66 @@ def _inherit_vasp_inputs(phon_folder_path, phon3_folder_path, disp_values):
     return True
 
 
+# Where the harmonic stability verdict is recorded at setup time, so the
+# convergence step can explain a noisy kappa-vs-mesh curve without rerunning it.
+STABILITY_RECORD = "harmonic_stability.json"
+
+
+def check_harmonic_stability(opt_folder_path, allow_unstable=False):
+    """Gate the anharmonic stage on the harmonic spectrum having no imaginary modes.
+
+    phono3py leaves imaginary modes out of the conductivity sum altogether, so
+    for an unstable structure kappa is missing part of its phase space and the
+    mesh convergence is erratic - the cubic SrTiO3 reference run (imaginary down
+    to -2.8 THz) wanders by 4-6% between successive meshes even at 28x28x28.
+    The pair-displacement set is the expensive part of this stage, so this is
+    checked before any of it is created.
+
+    Returns ``(go_ahead, stability)``. ``go_ahead`` is True when the structure is
+    stable, when the check could not be made (no FORCE_SETS yet - reported, not
+    fatal), or when ``allow_unstable`` is set (e.g. a high-symmetry phase studied
+    deliberately); False otherwise. ``stability`` is the
+    :func:`harmonic_stability` dict, or None when there was no check.
+    """
+    stability = harmonic_stability(opt_folder_path)
+    if stability is None:
+        print(
+            "NOTE: the harmonic spectrum could not be checked for imaginary modes "
+            f"(no FORCE_SETS in {_phon_folder(opt_folder_path)} yet). Run the "
+            "phonopy stability check before trusting the conductivity."
+        )
+        return True, None
+
+    if stability["n_imaginary"] == 0:
+        print(
+            "Harmonic spectrum: no imaginary modes (minimum "
+            f"{stability['min_freq']:.3f} THz on a "
+            f"{'x'.join(str(n) for n in stability['mesh'])} mesh)."
+        )
+        return True, stability
+
+    print(
+        f"*** {stability['n_imaginary']} of {stability['n_modes']} harmonic mode(s) "
+        f"are imaginary (below -{IMAGINARY_TOL_THZ} THz; minimum "
+        f"{stability['min_freq']:.3f} THz). ***\n"
+        "    phono3py drops imaginary modes from kappa, so the result is "
+        "incomplete and its mesh convergence erratic. Usually the structure "
+        "should be followed down the soft mode to its stable phase first."
+    )
+    if allow_unstable:
+        print("    Continuing anyway, as requested.")
+        return True, stability
+    print("    Not continuing. Pass allow_unstable to override.")
+    return False, stability
+
+
 def phono3py_setup(
-    disp_values, opt_folder_path, fc2_dim=None, cutoff_pair_distance=None
+    disp_values,
+    opt_folder_path,
+    fc2_dim=None,
+    cutoff_pair_distance=None,
+    allow_unstable=False,
+    stability_result=None,
 ):
     """Create the pair-displaced supercells the third-order force constants need.
 
@@ -483,7 +561,14 @@ def phono3py_setup(
     supercell size, so this is usually the difference between a feasible and an
     unaffordable set; leaving it None keeps every pair.
 
-    Writes phono3py_disp.yaml and POSCAR-XXXXX into 3_phono3py_calcs.
+    The harmonic spectrum is checked for imaginary modes first (see
+    :func:`check_harmonic_stability`); an unstable structure is refused unless
+    ``allow_unstable`` is set. A caller that has already run that check (the
+    batch stage, which sorts structures on the answer) passes its result as
+    ``stability_result`` so the phonon mesh is not computed twice.
+
+    Writes phono3py_disp.yaml and POSCAR-XXXXX into 3_phono3py_calcs. Returns
+    True on success, False on any failure or refusal.
     """
     phon = _phon_folder(opt_folder_path)
     if not phon.is_dir():
@@ -491,7 +576,19 @@ def phono3py_setup(
             f"ERROR: harmonic folder {phon} not found. The anharmonic stage "
             "inherits its inputs from the phonopy stage - run that first."
         )
-        return
+        return False
+
+    if stability_result is not None:
+        stability = stability_result
+        if stability["n_imaginary"] > 0 and not allow_unstable:
+            print("Not continuing: the harmonic spectrum has imaginary modes.")
+            return False
+    else:
+        go_ahead, stability = check_harmonic_stability(
+            opt_folder_path, allow_unstable
+        )
+        if not go_ahead:
+            return False
 
     # the supercell the phonopy run used: the default for the fc3 displacements
     # and for --dim-fc2 alike
@@ -504,14 +601,14 @@ def phono3py_setup(
                 f"{phon / 'phonopy_disp.yaml'}, so there is none to inherit. "
                 "Give the fc3 supercell explicitly."
             )
-            return
+            return False
         disp_values = list(harmonic)
         print(
             f"Inheriting the harmonic supercell {disp_values[0]}x{disp_values[1]}"
             f"x{disp_values[2]} for the fc3 displacements."
         )
     if not _valid_disp_values(disp_values, context="fc3 supercell"):
-        return
+        return False
 
     # the harmonic supercell to declare to phono3py. Read from the phonopy run
     # unless the caller pinned one: an fc2 taken over from that run is only valid
@@ -526,7 +623,7 @@ def phono3py_setup(
                 "inherited from the phonopy run."
             )
     elif not _valid_disp_values(fc2_dim, context="fc2 supercell"):
-        return
+        return False
 
     # an fc3 supercell is normally at or below the harmonic one - the pair
     # displacement count scales far more steeply with size than the harmonic set
@@ -544,7 +641,7 @@ def phono3py_setup(
     os.makedirs(phon3, exist_ok=True)
 
     if not _inherit_vasp_inputs(phon, phon3, disp_values):
-        return
+        return False
 
     dim_str = " ".join(str(n) for n in disp_values)
     args = ["-d", f"--dim={dim_str}", "--pa=auto", "-c", "POSCAR"]
@@ -558,7 +655,7 @@ def phono3py_setup(
 
     result = _run_phono3py_setup(phon3, args, "create pair-displaced supercells")
     if result is None:
-        return
+        return False
     # phono3py prints the supercell / displacement summary to stdout
     print(result.stdout)
 
@@ -567,7 +664,7 @@ def phono3py_setup(
     )
     if not disp_files:
         print("ERROR: phono3py did not produce any pair-displaced supercell files.")
-        return
+        return False
     print(f"Created {len(disp_files)} pair-displaced supercell(s) in {phon3}.")
     if separate_fc2:
         # these exist because --dim-fc2 was declared, but the harmonic forces
@@ -578,8 +675,14 @@ def phono3py_setup(
             f"run - the harmonic force constants are inherited from "
             f"{PHON_DIR_NAME} (Force generation, option 4)."
         )
+    # keep the stability verdict next to the displacements, so the convergence
+    # step can say why a kappa-vs-mesh curve is noisy without recomputing it
+    if stability is not None:
+        with open(phon3 / STABILITY_RECORD, "w") as handle:
+            json.dump(stability, handle, indent=2)
     # next: a VASP single point per pair displacement (option 2), collected into
     # FORCES_FC3 (option 3)
+    return True
 
 
 def phono3py_forces_submit(
@@ -600,7 +703,7 @@ def phono3py_forces_submit(
             f"ERROR: phono3py folder {phon3} not found. Create pair-displaced "
             "supercells first (Force generation, option 1)."
         )
-        return
+        return False
 
     disp_files = sorted(
         p for p in phon3.glob("POSCAR-*") if p.name.split("-")[-1].isdigit()
@@ -610,7 +713,7 @@ def phono3py_forces_submit(
             f"ERROR: no pair displacements (POSCAR-XXXXX) in {phon3}. Create "
             "them first (Force generation, option 1)."
         )
-        return
+        return False
 
     missing = [
         name for name in ("INCAR", "POTCAR", "KPOINTS") if not (phon3 / name).exists()
@@ -620,7 +723,7 @@ def phono3py_forces_submit(
             f"ERROR: missing VASP input(s) {missing} in {phon3}. "
             "Add them before submitting force calculations."
         )
-        return
+        return False
 
     # force a static single point at the displaced geometry - a relaxation would
     # move the atoms off the displacement the force constants are defined by
@@ -643,29 +746,24 @@ def phono3py_forces_submit(
 
     shutil.copy(Path(python_template_dir / "run_phon_sp.py"), phon3)
 
+    # Pair-displacement sets routinely exceed SLURM's stock 1000-task array
+    # limit, so a large set is split into several arrays (_submit_array_jobs).
     n_disp = len(disp_files)
-    sub_job_path = phon3 / "phono3py_forces_VASP.sub"
-    script_contents = hpc.write_job_script(
-        "run_phon_sp.py",
-        "VASP_phon3_sp",
-        resources.cores,
-        resources.time,
-        resources.nodes,
-        array_size=n_disp,
-        array_throttle=PHON3_ARRAY_MAX_CONCURRENT,
-    )
-    if script_contents is None:
-        # write_job_script already reported the unrecognised scheduler; writing
-        # the literal "None" into a .sub and submitting it would be worse
-        return
-    with open(sub_job_path, "w") as jobscript:
-        jobscript.write(script_contents)
-
     print(
         f"Submitting {n_disp} pair-displacement single-point calculation(s) as a "
         f"job array (max {PHON3_ARRAY_MAX_CONCURRENT} running concurrently)."
     )
-    _submit_or_dry(sub_job_path, dry_run)
+    paths = _submit_array_jobs(
+        phon3,
+        "run_phon_sp.py",
+        "VASP_phon3_sp",
+        "phono3py_forces_VASP",
+        resources,
+        n_disp,
+        PHON3_ARRAY_MAX_CONCURRENT,
+        dry_run,
+    )
+    return paths is not None
 
 
 def phono3py_force_sets(opt_folder_path):
@@ -753,11 +851,17 @@ def phono3py_inherit_born(opt_folder_path):
 
     The band gap decides how loudly that is said: Born charges are not defined
     for a metal, so a missing BORN is correct there and only worth a note.
-    Returns the copied path, or None when there was nothing to copy.
+
+    The harmonic folder is the single source (see
+    :func:`gogophono.phonopy_calcs.phonopy_process.born_status`): a BORN found
+    only in the phono3py folder has no dielectric calculation behind it that
+    this workflow knows of, so it is reported as such rather than silently used.
+    Returns the BORN path in the phono3py folder, or None when there is none.
     """
     phon = _phon_folder(opt_folder_path)
     phon3 = _phon3_folder(opt_folder_path)
     source = phon / "BORN"
+    target = phon3 / "BORN"
 
     if not phon3.is_dir():
         print(
@@ -766,8 +870,8 @@ def phono3py_inherit_born(opt_folder_path):
         )
         return None
 
-    if source.exists():
-        target = phon3 / "BORN"
+    status, gap = born_status(opt_folder_path)
+    if status == "present":
         shutil.copy(source, target)
         print(
             f"Inherited Born effective charges: {source} -> {target}\n"
@@ -775,25 +879,35 @@ def phono3py_inherit_born(opt_folder_path):
         )
         return target
 
+    # a copy with no source: phono3py WILL apply NAC from it, so say where it
+    # did not come from instead of pretending there is no BORN at all
+    if target.exists():
+        print(
+            f"WARNING: {target} exists but there is no BORN in {phon} to match it "
+            "against. phono3py will apply NAC from this copy. If it was placed by "
+            "hand that is fine; otherwise regenerate the BORN file from the "
+            "dielectric calculation (BORN menu, option 3) so both stages agree."
+        )
+        return target
+
     # no BORN to inherit - whether that matters depends on the material
-    gap_result = vp.get_band_gap_from_dir(opt_folder_path)
-    if gap_result is None:
+    if status == "unknown":
         print(
             f"NOTE: no BORN file in {phon}, and the band gap could not be read "
             "to judge whether one is needed. Conductivity runs will be computed "
             "without LO-TO splitting."
         )
-    elif gap_result[0] <= METALLIC_GAP:
+    elif status == "metal":
         print(
             f"No BORN file in {phon} - correct for a metal (gap "
-            f"{gap_result[0]:.3f} eV): Born charges are not defined and there is "
+            f"{gap:.3f} eV): Born charges are not defined and there is "
             "no LO-TO splitting to correct for."
         )
     else:
         print(
             f"*** WARNING: no BORN file in {phon}, but this material has a "
-            f"{gap_result[0]:.3f} eV gap. ***\n"
-            "    Conductivity will be computed WITHOUT the non-analytical term "
+            f"{gap:.3f} eV gap. ***\n"
+            "    Conductivity would be computed WITHOUT the non-analytical term "
             "correction, so the optical branches near Gamma - and the lattice "
             "thermal conductivity that depends on them - will be wrong for a "
             "polar material.\n"
@@ -966,13 +1080,134 @@ def _phono3py_is_v4():
     return shutil.which("phono3py-init") is not None
 
 
-def _kappa_filename(mesh):
-    """phono3py's output name for a mesh, e.g. (11, 11, 11) -> kappa-m111111.hdf5.
+def _kappa_suffix(mode):
+    """The phono3py '-o' name a transport treatment writes under, or None.
 
-    phono3py builds the suffix as '-m%d%d%d' from the three mesh numbers, so each
-    mesh writes its own file and a sweep does not overwrite itself.
+    phono3py names its output after the mesh alone (kappa-m111111.hdf5), so an
+    RTA sweep and an LBTE run at the same mesh would write the SAME file - and
+    the job runner skips a mesh whose file is already there, so the second
+    treatment would silently never run (and the convergence table would mix the
+    two). '-o NAME' makes phono3py append '.NAME' before the extension
+    (kappa-m111111.lbte.hdf5), which keeps them apart. RTA, the convergence
+    workhorse, keeps phono3py's plain name.
     """
-    return "kappa-m%d%d%d.hdf5" % tuple(mesh)
+    return None if mode == "rta" else mode
+
+
+def _kappa_filename(mesh, mode="rta"):
+    """phono3py's output name for a mesh and treatment.
+
+    phono3py builds the suffix as '-m%d%d%d' from the three mesh numbers, then
+    '.NAME' for an '-o NAME' (see :func:`_kappa_suffix`):
+    (11, 11, 11) -> kappa-m111111.hdf5 under RTA, kappa-m111111.lbte.hdf5 under
+    LBTE.
+    """
+    base = "kappa-m%d%d%d" % tuple(mesh)
+    suffix = _kappa_suffix(mode)
+    return f"{base}.{suffix}.hdf5" if suffix else f"{base}.hdf5"
+
+
+def _kappa_label(mode):
+    """Filename tag for a treatment's analysis outputs ('' for RTA)."""
+    suffix = _kappa_suffix(mode)
+    return f"_{suffix}" if suffix else ""
+
+
+def _kappa_config_name(mode):
+    """The job config a treatment's array reads its meshes from.
+
+    One per treatment: a single shared kappa_job.json would be rewritten by the
+    next submission while an earlier array was still queued, and that array's
+    remaining tasks would then run the new meshes / flags instead of their own.
+    """
+    return f"kappa_job_{mode}.json"
+
+
+# kappa-m<digits>[.<name>].hdf5 - phono3py's naming, with the optional '-o' name
+_KAPPA_NAME = re.compile(r"^kappa-m(\d+)(?:\.([A-Za-z0-9_]+))?\.hdf5$")
+
+
+def _kappa_files(phon3_folder_path, mode="rta"):
+    """The kappa files one treatment wrote, and only those."""
+    suffix = _kappa_suffix(mode)
+    found = []
+    for path in sorted(Path(phon3_folder_path).glob("kappa-m*.hdf5")):
+        match = _KAPPA_NAME.match(path.name)
+        if match and match.group(2) == suffix:
+            found.append(path)
+    return found
+
+
+def _mesh_of_kappa_file(path):
+    """The mesh a kappa file was computed on, or None.
+
+    The file's own 'mesh' dataset is authoritative. Failing that the name is
+    parsed, which only works when the digits split evenly into three
+    (kappa-m121212 -> 12x12x12): phono3py runs the numbers together, so a name
+    such as kappa-m9911 could be 9x9x11 or 9x91x1 and is left unresolved.
+    """
+    try:
+        import h5py
+
+        with h5py.File(path, "r") as handle:
+            if "mesh" in handle:
+                return [int(n) for n in handle["mesh"][:]]
+    except Exception:
+        pass
+    match = _KAPPA_NAME.match(Path(path).name)
+    digits = match.group(1) if match else ""
+    if digits and len(digits) % 3 == 0:
+        width = len(digits) // 3
+        return [int(digits[i * width : (i + 1) * width]) for i in range(3)]
+    return None
+
+
+def _primitive_reciprocal_lengths(phon3_folder_path):
+    """|b1|, |b2|, |b3| (1/A, no 2pi) of the primitive cell phono3py samples.
+
+    phono3py's --mesh divides the reciprocal lattice of the PRIMITIVE cell, which
+    phono3py_disp.yaml records. Returns None when that cannot be read.
+    """
+    import numpy as np
+    import yaml
+
+    try:
+        with open(
+            Path(phon3_folder_path) / "phono3py_disp.yaml", "r", encoding="utf-8"
+        ) as handle:
+            data = yaml.safe_load(handle)
+        lattice = np.array(data["primitive_cell"]["lattice"], dtype=float)
+        reciprocal = np.linalg.inv(lattice).T
+        lengths = [float(np.linalg.norm(row)) for row in reciprocal]
+    except Exception:
+        return None
+    if len(lengths) != 3 or min(lengths) <= 0:
+        return None
+    return lengths
+
+
+def kappa_sweep_meshes(opt_folder_path, sizes):
+    """Meshes for a convergence sweep, scaled to the cell's reciprocal lattice.
+
+    ``sizes`` are the subdivisions along the LONGEST reciprocal axis (the
+    shortest real-space one); the other two axes get proportionally fewer, so the
+    q-point spacing is the same in every direction. For a cubic cell this is just
+    NxNxN; for an elongated one it stops the long real axis being oversampled at
+    the cost of the short one. Falls back to NxNxN when the primitive cell cannot
+    be read. Duplicate meshes (possible for strongly anisotropic cells at small
+    N) are dropped.
+    """
+    lengths = _primitive_reciprocal_lengths(_phon3_folder(opt_folder_path))
+    meshes = []
+    for n in sizes:
+        if lengths is None:
+            mesh = [int(n)] * 3
+        else:
+            longest = max(lengths)
+            mesh = [max(1, int(round(n * length / longest))) for length in lengths]
+        if mesh not in meshes:
+            meshes.append(mesh)
+    return meshes
 
 
 def _transport_args(mode):
@@ -1032,16 +1267,32 @@ def phono3py_kappa_submit(
     resources=hpc.JobResources(12, "1-0", 1),
     dry_run=False,
     mode="rta",
+    allow_no_nac=False,
+    temperature_range=None,
 ):
     """Submit lattice thermal conductivity runs for one or more q-point meshes.
 
     ``meshes`` is a list of ``[na, nb, nc]`` triples. Passing several is the
     q-point convergence sweep: each mesh reads the same force constants and
-    writes its own kappa-mNNN.hdf5, which :func:`phono3py_kappa_collect` then
-    reads back as a kappa-vs-mesh curve. Passing one is a single production run.
+    writes its own kappa file, which :func:`phono3py_kappa_collect` then reads
+    back as a kappa-vs-mesh curve. Passing one is a single production run.
 
-    ``mode`` selects the transport treatment (see :data:`TRANSPORT_MODES`). The
-    meshes are independent, so they are submitted as a job array.
+    ``mode`` selects the transport treatment (see :data:`TRANSPORT_MODES`); each
+    writes under its own file name and job config, so treatments never overwrite
+    one another. The meshes are independent, so they are submitted as a job array.
+
+    A gapped material with no BORN file is refused unless ``allow_no_nac`` is set:
+    phono3py would run happily without the non-analytical correction and return a
+    wrong kappa for a polar material, and nothing downstream would notice.
+
+    ``temperature_range`` is an optional ``(tmin, tmax, tstep)`` in K. phono3py's
+    default (0-1000 K in 10 K steps) already contains the 200-1000 K / 20 K grid
+    used for the electronic transport; set this only to go beyond it.
+
+    phono3py parallelises with OpenMP threads inside ONE process, so each task
+    runs on a single node with every requested core as a thread; a multi-node
+    request is reduced to one node. Returns True when submitted (or prepared, in
+    a dry run), False otherwise.
     """
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
     phon3 = _phon3_folder(opt_folder_path)
@@ -1051,18 +1302,31 @@ def phono3py_kappa_submit(
             f"ERROR: phono3py folder {phon3} not found. Create pair-displaced "
             "supercells first (Force generation, option 1)."
         )
-        return
+        return False
 
     if not meshes:
         print("ERROR: no q-point meshes given.")
-        return
+        return False
     for mesh in meshes:
         if not _valid_disp_values(mesh, context="q-point mesh"):
-            return
+            return False
 
     mode_args = _transport_args(mode)
     if mode_args is None:
-        return
+        return False
+
+    temperature_args = []
+    if temperature_range is not None:
+        tmin, tmax, tstep = temperature_range
+        if not (0 <= tmin < tmax and tstep > 0):
+            print(
+                f"ERROR: invalid temperature range {temperature_range}; expected "
+                "(tmin, tmax, tstep) with 0 <= tmin < tmax and tstep > 0."
+            )
+            return False
+        temperature_args = [
+            "--tmin", f"{tmin:g}", "--tmax", f"{tmax:g}", "--tstep", f"{tstep:g}"
+        ]
 
     # the force constants are what every mesh reads; without them there is
     # nothing to do and the job would fail once per array task
@@ -1075,31 +1339,57 @@ def phono3py_kappa_submit(
             "       Build fc2.hdf5 from the harmonic force constants and "
             "fc3.hdf5 from FORCES_FC3 first (Force generation, options 4 and 5)."
         )
-        return
+        return False
 
     # refresh the Born charges from the harmonic stage before submitting. NAC is
     # switched on by the BORN file simply being in the folder, and the harmonic
     # stage may well have produced one after these displacements were set up, so
     # this is the last point at which it can still be picked up.
     phono3py_inherit_born(opt_folder_path)
+    status, _ = born_status(opt_folder_path)
+    if status == "missing" and not (phon3 / "BORN").exists():
+        if not allow_no_nac:
+            print(
+                "Not submitting: a gapped material needs its BORN file for the "
+                "non-analytical correction. Generate it first, or pass "
+                "allow_no_nac to run without LO-TO splitting deliberately."
+            )
+            return False
+        print("Continuing WITHOUT NAC, as requested.")
+
+    if resources.nodes > 1:
+        print(
+            f"NOTE: phono3py runs as one multi-threaded process, which cannot span "
+            f"nodes - using 1 node with {resources.cores} threads instead of "
+            f"{resources.nodes} nodes."
+        )
+        resources = hpc.JobResources(
+            resources.cores, resources.time, 1, resources.auto
+        )
 
     primary, fallback = _kappa_command_forms(phon3)
     config = {
         "meshes": [list(mesh) for mesh in meshes],
+        "mode": mode,
         "mode_args": mode_args,
+        "output_suffix": _kappa_suffix(mode),
+        "temperature_args": temperature_args,
         "primary": primary,
     }
     if fallback:
         config["fallback"] = fallback
-    with open(phon3 / "kappa_job.json", "w") as handle:
+    config_name = _kappa_config_name(mode)
+    with open(phon3 / config_name, "w") as handle:
         json.dump(config, handle, indent=2)
 
     shutil.copy(Path(python_template_dir / "run_phon3_kappa.py"), phon3)
 
     n_mesh = len(meshes)
-    sub_job_path = phon3 / "phono3py_kappa.sub"
+    sub_job_path = phon3 / f"phono3py_kappa_{mode}.sub"
+    # the config name rides along as the script's first argument, so each
+    # treatment's array reads its own meshes
     script_contents = hpc.write_job_script(
-        "run_phon3_kappa.py",
+        f"run_phon3_kappa.py {config_name}",
         f"phon3_{mode}",
         resources.cores,
         resources.time,
@@ -1108,7 +1398,7 @@ def phono3py_kappa_submit(
         array_throttle=KAPPA_ARRAY_MAX_CONCURRENT,
     )
     if script_contents is None:
-        return
+        return False
     with open(sub_job_path, "w") as jobscript:
         jobscript.write(script_contents)
 
@@ -1119,10 +1409,11 @@ def phono3py_kappa_submit(
         f"  meshes: {mesh_list}"
     )
     _submit_or_dry(sub_job_path, dry_run)
+    return True
 
 
 def _read_kappa_file(path, temperature):
-    """Read one kappa-mNNN.hdf5 at the temperature nearest ``temperature``.
+    """Read one kappa file at the temperature nearest ``temperature``.
 
     Returns a dict of the mesh, the temperature actually used and the six kappa
     components, plus any additional 'kappa_*' tensors the file carries - a Wigner
@@ -1170,14 +1461,114 @@ def _read_kappa_file(path, temperature):
     return row
 
 
-def phono3py_kappa_collect(opt_folder_path, temperature=300.0):
-    """Collect every kappa-mNNN.hdf5 into a kappa-vs-mesh convergence table.
+# Column names for kappa against temperature. They match what the manual
+# workflow's phono3py-get-kappa produced (and its Kappa-Plot.py reads), in
+# phono3py's own component order: xx, yy, zz, yz, xz, xy. k_iso is trace/3.
+KAPPA_T_COLUMNS = [
+    "T [K]",
+    "k_xx [W/m.K]",
+    "k_yy [W/m.K]",
+    "k_zz [W/m.K]",
+    "k_yz [W/m.K]",
+    "k_xz [W/m.K]",
+    "k_xy [W/m.K]",
+    "k_iso [W/m.K]",
+]
+
+
+def _write_kappa_vs_temperature(kappa_path, csv_path):
+    """Write every temperature in a kappa file to a CSV; returns the path or None."""
+    import h5py
+    import numpy as np
+
+    try:
+        with h5py.File(kappa_path, "r") as handle:
+            temps = np.array(handle["temperature"][:], dtype=float)
+            kappa = np.array(handle["kappa"][:], dtype=float)
+    except (OSError, KeyError, ValueError) as e:
+        print(f"WARNING: could not read {Path(kappa_path).name} ({e}).")
+        return None
+    if kappa.ndim != 2 or kappa.shape != (temps.size, 6):
+        print(f"WARNING: {Path(kappa_path).name} holds no usable kappa tensor.")
+        return None
+
+    table = np.column_stack([temps, kappa, kappa[:, :3].mean(axis=1)])
+    Path(csv_path).parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(table, columns=KAPPA_T_COLUMNS).to_csv(csv_path, index=False)
+    return Path(csv_path)
+
+
+# How close (%) a mesh's kappa must be to every denser mesh's to be called
+# converged. A few percent is the usual target for kappa_L.
+DEFAULT_KAPPA_TOLERANCE_PCT = 5.0
+
+
+def select_converged_mesh(kappas, tolerance_pct=DEFAULT_KAPPA_TOLERANCE_PCT):
+    """Index of the coarsest converged mesh in a coarse-to-dense kappa series.
+
+    A mesh counts as converged when its kappa lies within ``tolerance_pct`` of
+    EVERY denser mesh's, not merely the next one: kappa-vs-mesh curves are often
+    non-monotonic (odd/even meshes, imaginary modes dropped from the sum), and a
+    single neighbouring pair can agree by chance. For the cubic SrTiO3 reference
+    run (300 K: 4.99, 4.39, 4.68, 4.22, 5.25, 5.22, 5.03, 5.36 W/m/K on meshes
+    4..28) a 5% tolerance selects 20x20x20 - a successive-change test would have
+    either stopped too early or never stopped.
+
+    The densest mesh has nothing to be compared against, so it is never selected
+    by itself. Returns None when no mesh qualifies (not converged).
+    """
+    for i, kappa in enumerate(kappas[:-1]):
+        if kappa is None or kappa <= 0:
+            continue
+        denser = kappas[i + 1 :]
+        if all(
+            other is not None and abs(other - kappa) / kappa * 100.0 <= tolerance_pct
+            for other in denser
+        ):
+            return i
+    return None
+
+
+def _selection_path(opt_folder_path, mode):
+    analysis_dir = _analysis_folder(
+        opt_folder_path, ANALYSIS_SUBDIRS[PHON3PY_DIR_NAME]
+    )
+    return analysis_dir / f"kappa_selection{_kappa_label(mode)}.json"
+
+
+def read_kappa_selection(opt_folder_path, mode="rta"):
+    """The mesh choice written by :func:`phono3py_kappa_collect`, or None."""
+    path = _selection_path(opt_folder_path, mode)
+    try:
+        with open(path) as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+
+
+def phono3py_kappa_collect(
+    opt_folder_path,
+    temperature=300.0,
+    mode="rta",
+    tolerance_pct=DEFAULT_KAPPA_TOLERANCE_PCT,
+    check_temperatures=None,
+):
+    """Collect one treatment's kappa files into a convergence table and pick a mesh.
 
     This is the q-point convergence check: each file is one mesh, read at the
     temperature nearest ``temperature``, ordered by q-point count so the trend is
-    readable. The reported change is against the previous (coarser) mesh, which
-    is the number to judge convergence on - a few percent between successive
-    meshes is the usual target.
+    readable. The change column is against the previous (coarser) mesh.
+
+    The converged mesh is then chosen by :func:`select_converged_mesh` at every
+    temperature in ``check_temperatures`` (default: just ``temperature``) and the
+    most demanding answer kept - kappa converges worst at low temperature, where
+    long-wavelength modes near Gamma dominate, so include the lowest temperature
+    the zT map needs. The choice is written to kappa_selection.json, which
+    :func:`phono3py_kappa_export` reads. When nothing converges the densest mesh
+    is recorded with ``"converged": false``.
+
+    Every mesh's full kappa(T) is also written to kappa_by_mesh/kappa-mNNN.csv,
+    in the column layout the manual workflow's plotting script reads.
 
     kappa is stored as the six independent tensor components in phono3py's order
     (xx, yy, zz, yz, xz, xy); the isotropic average quoted here is the trace/3.
@@ -1189,11 +1580,11 @@ def phono3py_kappa_collect(opt_folder_path, temperature=300.0):
         print(f"ERROR: phono3py folder {phon3} not found.")
         return None
 
-    kappa_files = sorted(phon3.glob("kappa-m*.hdf5"))
+    kappa_files = _kappa_files(phon3, mode)
     if not kappa_files:
         print(
-            f"ERROR: no kappa-m*.hdf5 files in {phon3}. Run a conductivity "
-            "calculation first (Thermal conductivity menu)."
+            f"ERROR: no {TRANSPORT_NAMES.get(mode, mode)} kappa files in {phon3}. "
+            "Run a conductivity calculation first (Thermal conductivity menu)."
         )
         return None
 
@@ -1226,6 +1617,8 @@ def phono3py_kappa_collect(opt_folder_path, temperature=300.0):
         for key in row:
             if key.startswith("kappa_") and key != "kappa":
                 record[f"{key}_avg"] = float(np.mean(row[key][:3]))
+        record["_file"] = row["file"]
+        record["_mesh"] = mesh
         records.append(record)
 
     # order by q-point count so the change column compares each mesh with the
@@ -1239,12 +1632,57 @@ def phono3py_kappa_collect(opt_folder_path, temperature=300.0):
             record["change_pct"] = 100.0 * (record["kappa_avg"] - previous) / previous
         previous = record["kappa_avg"]
 
+    # --- choose the converged mesh, at every temperature asked for -----------
+    temps = sorted(set(check_temperatures or [temperature]))
+    chosen_index = 0
+    converged = len(records) >= 2
+    for temp in temps:
+        if temp == temperature:
+            series = [r["kappa_avg"] for r in records]
+        else:
+            series = []
+            for r in records:
+                at_t = _read_kappa_file(phon3 / r["_file"], temp)
+                series.append(float(np.mean(at_t["kappa"][:3])) if at_t else None)
+        index = select_converged_mesh(series, tolerance_pct)
+        if index is None:
+            converged = False
+            break
+        chosen_index = max(chosen_index, index)
+    if not converged:
+        chosen_index = len(records) - 1
+    chosen = records[chosen_index]
+    for i, record in enumerate(records):
+        record["selected"] = i == chosen_index
+
     analysis_dir = _analysis_folder(
         opt_folder_path, ANALYSIS_SUBDIRS[PHON3PY_DIR_NAME]
     )
     analysis_dir.mkdir(parents=True, exist_ok=True)
-    df = pd.DataFrame(records)
-    csv_path = analysis_dir / "kappa_convergence.csv"
+    label = _kappa_label(mode)
+
+    selection = {
+        "mode": mode,
+        "mesh": chosen["_mesh"],
+        "file": chosen["_file"],
+        "converged": converged,
+        "tolerance_pct": tolerance_pct,
+        "checked_temperatures_K": temps,
+    }
+    with open(_selection_path(opt_folder_path, mode), "w") as handle:
+        json.dump(selection, handle, indent=2)
+
+    # every mesh's kappa(T), for plotting the convergence across temperature
+    for record in records:
+        _write_kappa_vs_temperature(
+            phon3 / record["_file"],
+            analysis_dir / "kappa_by_mesh" / f"{Path(record['_file']).stem}.csv",
+        )
+
+    df = pd.DataFrame(
+        [{k: v for k, v in r.items() if not k.startswith("_")} for r in records]
+    )
+    csv_path = analysis_dir / f"kappa_convergence{label}.csv"
     df.to_csv(csv_path, index=False)
 
     import matplotlib
@@ -1254,6 +1692,11 @@ def phono3py_kappa_collect(opt_folder_path, temperature=300.0):
 
     fig, ax = plt.subplots(figsize=(7, 5))
     ax.plot(df["q_points"], df["kappa_avg"], "o-", color="C0")
+    ax.plot(
+        [chosen["q_points"]], [chosen["kappa_avg"]], "s", color="C3",
+        markersize=10, fillstyle="none",
+        label="selected" + ("" if converged else " (NOT converged)"),
+    )
     for _, r in df.iterrows():
         ax.annotate(
             r["mesh"],
@@ -1269,9 +1712,10 @@ def phono3py_kappa_collect(opt_folder_path, temperature=300.0):
         f"q-point convergence at {records[0]['temperature_K']:.0f} K: "
         f"{Path(opt_folder_path).parent.name}"
     )
+    ax.legend(loc="best", fontsize=8)
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
-    pdf_path = analysis_dir / "kappa_convergence.pdf"
+    pdf_path = analysis_dir / f"kappa_convergence{label}.pdf"
     fig.savefig(pdf_path)
     plt.close(fig)
 
@@ -1281,20 +1725,99 @@ def phono3py_kappa_collect(opt_folder_path, temperature=300.0):
         change = record["change_pct"]
         # NaN on the coarsest mesh, which has nothing to be compared against
         change_str = "-" if change != change else f"{change:+.2f}%"
+        marker = "  <- selected" if record["selected"] else ""
         print(
             f"  {record['mesh']:<12}{record['q_points']:>10}"
-            f"{record['kappa_avg']:>12.3f}{change_str:>11}"
+            f"{record['kappa_avg']:>12.3f}{change_str:>11}{marker}"
         )
+    temps_str = ", ".join(f"{t:g}" for t in temps)
     if len(records) < 2:
         print(
             "\nOnly one mesh present - run at least two more to see a trend "
             "(the sweep needs no further VASP work)."
         )
+    elif converged:
+        print(
+            f"\nConverged: {chosen['mesh']} is within {tolerance_pct:g}% of every "
+            f"denser mesh at {temps_str} K."
+        )
+    else:
+        print(
+            f"\n*** NOT converged to {tolerance_pct:g}% at {temps_str} K - the "
+            f"densest mesh ({chosen['mesh']}) is recorded, but extend the sweep "
+            "(or loosen the tolerance) before relying on it. ***"
+        )
+
+    # an unstable harmonic spectrum is the usual reason a sweep will not settle
+    record_path = phon3 / STABILITY_RECORD
+    if record_path.exists():
+        try:
+            with open(record_path) as handle:
+                stability = json.load(handle)
+            if stability.get("n_imaginary", 0) > 0:
+                print(
+                    f"NOTE: the harmonic spectrum has {stability['n_imaginary']} "
+                    "imaginary mode(s), which phono3py leaves out of kappa - "
+                    "expect erratic convergence and an incomplete kappa."
+                )
+        except (OSError, ValueError):
+            pass
+
     print(f"\nWritten to {csv_path} and {pdf_path}.")
     return csv_path
 
 
-def phono3py_kaccum(opt_folder_path, mesh=None, versus_mfp=False):
+def phono3py_kappa_export(opt_folder_path, mesh=None, mode="rta"):
+    """Write kappa_lattice against temperature at the chosen mesh.
+
+    This is the lattice thermal conductivity the zT calculation takes:
+    kappa_lattice_vs_T.csv in analysis/lattice_thermal, one row per temperature
+    in the kappa file (see :data:`KAPPA_T_COLUMNS`). ``mesh`` defaults to the one
+    :func:`phono3py_kappa_collect` selected; a mesh that was recorded as not
+    converged is exported with a warning. Returns the csv path, or None.
+    """
+    phon3 = _phon3_folder(opt_folder_path)
+    selection = read_kappa_selection(opt_folder_path, mode)
+    if mesh is None:
+        if selection is None or not selection.get("mesh"):
+            print(
+                "ERROR: no mesh selected yet. Collect the convergence sweep first "
+                "(Thermal conductivity menu, option 2), or name a mesh."
+            )
+            return None
+        mesh = selection["mesh"]
+        if not selection.get("converged", False):
+            print(
+                f"WARNING: {'x'.join(str(n) for n in mesh)} was recorded as NOT "
+                "converged - exporting it anyway."
+            )
+    elif not _valid_disp_values(mesh, context="q-point mesh"):
+        return None
+
+    kappa_file = phon3 / _kappa_filename(mesh, mode)
+    if not kappa_file.exists():
+        print(f"ERROR: {kappa_file} not found - run that mesh first.")
+        return None
+
+    analysis_dir = _analysis_folder(
+        opt_folder_path, ANALYSIS_SUBDIRS[PHON3PY_DIR_NAME]
+    )
+    csv_path = _write_kappa_vs_temperature(
+        kappa_file, analysis_dir / f"kappa_lattice_vs_T{_kappa_label(mode)}.csv"
+    )
+    if csv_path is None:
+        return None
+
+    df = pd.read_csv(csv_path)
+    print(
+        f"kappa_lattice ({TRANSPORT_NAMES.get(mode, mode)}, mesh "
+        f"{'x'.join(str(n) for n in mesh)}) for {df['T [K]'].min():g}-"
+        f"{df['T [K]'].max():g} K written to {csv_path}."
+    )
+    return csv_path
+
+
+def phono3py_kaccum(opt_folder_path, mesh=None, versus_mfp=False, mode="rta"):
     """Run phono3py-kaccum for a mesh and save its cumulative-kappa output.
 
     Cumulative kappa against frequency (or mean free path with ``versus_mfp``) is
@@ -1303,10 +1826,10 @@ def phono3py_kaccum(opt_folder_path, mesh=None, versus_mfp=False):
     mesh under-samples. A stepped or still-climbing low-frequency tail means the
     mesh is too coarse even when the total looks settled.
 
-    ``mesh`` selects which kappa file to read; the densest available is used when
-    it is None. The raw column output is saved verbatim rather than parsed into a
-    tidy CSV - the column layout depends on the flags and phono3py version, so it
-    is left as phono3py wrote it. Returns the saved path, or None.
+    ``mesh`` selects which kappa file to read; when None the densest available
+    (most q-points) is used. The raw column output is saved verbatim rather than
+    parsed into a tidy CSV - the column layout depends on the flags and phono3py
+    version, so it is left as phono3py wrote it. Returns the saved path, or None.
     """
     phon3 = _phon3_folder(opt_folder_path)
     if not phon3.is_dir():
@@ -1316,21 +1839,26 @@ def phono3py_kaccum(opt_folder_path, mesh=None, versus_mfp=False):
     if mesh is not None:
         if not _valid_disp_values(mesh, context="q-point mesh"):
             return None
-        kappa_file = phon3 / _kappa_filename(mesh)
+        kappa_file = phon3 / _kappa_filename(mesh, mode)
         if not kappa_file.exists():
             print(f"ERROR: {kappa_file} not found - run that mesh first.")
             return None
     else:
-        candidates = sorted(phon3.glob("kappa-m*.hdf5"))
+        candidates = _kappa_files(phon3, mode)
         if not candidates:
             print(
-                f"ERROR: no kappa-m*.hdf5 files in {phon3}. Run a conductivity "
+                f"ERROR: no kappa files in {phon3}. Run a conductivity "
                 "calculation first."
             )
             return None
-        # the file name encodes the mesh, so the longest digit string is the
-        # densest mesh - the one worth inspecting
-        kappa_file = max(candidates, key=lambda p: len(p.stem))
+
+        # densest = most q-points. Name length is NOT a proxy: 11x11x11 and
+        # 15x15x15 give names of the same length.
+        def _q_points(path):
+            found = _mesh_of_kappa_file(path)
+            return found[0] * found[1] * found[2] if found else 0
+
+        kappa_file = max(candidates, key=_q_points)
 
     args = ["phono3py_disp.yaml", kappa_file.name]
     if versus_mfp:
