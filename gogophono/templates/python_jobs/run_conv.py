@@ -172,7 +172,9 @@ if __name__ == "__main__":
             if n1 == n2 == n3 == 1:
                 vasp_command = vasp_binaries["gam"]
 
-            os.system('{0} > "../{1}.out"'.format(vasp_command, dir_name))
+            # 2>&1: MPI launch errors go to stderr; keep them in the .out file
+            # so a failure report quotes the real reason
+            os.system('{0} > "../{1}.out" 2>&1'.format(vasp_command, dir_name))
             time.sleep(10)
 
             result = vp.read_outcar(r"OUTCAR")

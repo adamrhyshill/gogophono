@@ -33,18 +33,20 @@ csf3:
     default_walltime: "3-00:00:00"
 
   software:
-    # --map-by core --bind-to core: one MPI rank per allocated core. On shared
-    # nodes Slurm can hand a job an uneven split of cores across the two
-    # sockets (e.g. 6 + 2); OpenMPI's default for >2 ranks deals ranks out per
-    # socket in turn, piling 4 ranks onto 2 cores and slowing VASP ~1000x.
+    # --bind-to none: on shared nodes OpenMPI plans placement against the whole
+    # node, not the cores Slurm allocated. Its default (>2 ranks: bind per
+    # socket, alternating) piled 4 ranks onto 2 cores when a job got a 6 + 2
+    # socket split, slowing VASP ~1000x; --bind-to core instead fails outright
+    # ("hwloc_set_cpubind returned Error") on cores outside the job. Unbound,
+    # the kernel spreads the ranks over the job's own cores.
     vasp_std:
       executable_name: "vasp_std_par"
       modules: ["apps/intel-19.1/vasp/5.4.4"]
-      executable_cmd: "mpirun --map-by core --bind-to core -n"
+      executable_cmd: "mpirun --bind-to none -n"
     vasp_gam:
       executable_name: "vasp_gam_par"
       modules: ["apps/intel-19.1/vasp/5.4.4"]
-      executable_cmd: "mpirun --map-by core --bind-to core -n"
+      executable_cmd: "mpirun --bind-to none -n"
     anaconda:
       executable_name: "python"
       modules: ["apps/binapps/anaconda3/2023.03"]
@@ -83,11 +85,11 @@ csf4:
     vasp_std:
       executable_name: "vasp_std"
       modules: ["vasp/5.4.4-iomkl-2020.02"]
-      executable_cmd: "mpirun --map-by core --bind-to core -n"
+      executable_cmd: "mpirun --bind-to none -n"
     vasp_gam:
       executable_name: "vasp_gam"
       modules: ["vasp/5.4.4-iomkl-2020.02"]
-      executable_cmd: "mpirun --map-by core --bind-to core -n"
+      executable_cmd: "mpirun --bind-to none -n"
     anaconda:
       executable_name: "python"
       modules: ["anaconda3/2022.10"]
