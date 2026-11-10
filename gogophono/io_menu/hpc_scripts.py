@@ -459,6 +459,16 @@ def array_chunks(n_tasks, max_size, throttle=None):
     return chunks
 
 
+# VASP 5.4.4 here is pure MPI, one rank per allocated core. Left unset, a
+# threaded MKL/OpenBLAS (in VASP or in numpy/phonopy) may start a thread per
+# visible core inside every rank, oversubscribing the allocation: a run then
+# crawls with CPU time ~= wall time. The ARCHER script and the hand-written CSF3
+# scripts this tool replaces already pinned these to 1.
+_SINGLE_THREAD_EXPORTS = """export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1"""
+
+
 def write_job_script(
     job_type, job_name, cores, walltime, nodes, array_size=None, array_throttle=None
 ):
@@ -568,6 +578,8 @@ conda deactivate
 module load {anaconda_mod}
 module load {vasp_mod}
 
+{_SINGLE_THREAD_EXPORTS}
+
 # Activate the environment
 {activate_cmd}
 # Run the workflow
@@ -620,6 +632,8 @@ source deactivate
 
 module load {anaconda_mod}
 module load {vasp_mod}
+
+{_SINGLE_THREAD_EXPORTS}
 
 # Activate the environment
 {activate_cmd}
