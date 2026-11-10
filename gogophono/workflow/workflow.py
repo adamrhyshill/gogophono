@@ -35,6 +35,18 @@ PHON3PY_DIR_NAME = phonopy_process.PHON3PY_DIR_NAME
 __all__ = ["find_files"]
 
 
+def _describe_exc(exc):
+    """``Type: message`` for a batch ERROR line, never blank.
+
+    ``str(exc)`` alone is empty for message-less exceptions (a bare
+    StopIteration from ase.io.read, an AssertionError) and only the key for a
+    KeyError, which left the per-structure ERROR lines unreadable.
+    """
+    message = str(exc)
+    name = type(exc).__name__
+    return f"{name}: {message}" if message else name
+
+
 def cif_convert_batch(CIF_dir):
     # search for cifs
     say("scanning all CIFs")
@@ -71,7 +83,7 @@ def cif_convert_batch(CIF_dir):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {src}: {exc}")
+            print(f"ERROR processing {src}: {_describe_exc(exc)}")
     say(f"CIF conversion complete: {success} succeeded, {failed} failed.")
 
 
@@ -90,7 +102,7 @@ def POSCAR_convert_batch(POSCAR_dir, resources):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {poscar_path}: {exc}")
+            print(f"ERROR processing {poscar_path}: {_describe_exc(exc)}")
     print(f"Convergence setup complete: {success} succeeded, {failed} failed.")
 
 
@@ -115,7 +127,7 @@ def batch_convergence_param_calc(parent_dir, safe_mode, threshold_cut, threshold
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {conv_file_path}: {exc}")
+            print(f"ERROR processing {conv_file_path}: {_describe_exc(exc)}")
     print(f"Convergence processing complete: {success} succeeded, {failed} failed.")
 
 
@@ -153,7 +165,7 @@ def batch_optimise_calc(parent_dir, override, conv_values, resources):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {conv_file_path}: {exc}")
+            print(f"ERROR processing {conv_file_path}: {_describe_exc(exc)}")
     print(
         f"Optimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -186,7 +198,7 @@ def batch_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resources
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {opt_path}: {exc}")
+            print(f"ERROR processing {opt_path}: {_describe_exc(exc)}")
     print(
         f"Reoptimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -233,7 +245,7 @@ def batch_gas_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resou
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {opt_path}: {exc}")
+            print(f"ERROR processing {opt_path}: {_describe_exc(exc)}")
     print(
         f"Gas reoptimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -292,7 +304,7 @@ def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {gas_file_path}: {exc}")
+            print(f"ERROR processing {gas_file_path}: {_describe_exc(exc)}")
     print(
         f"Gas optimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -437,7 +449,7 @@ def batch_phonopy_setup(
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Phonopy setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -548,7 +560,7 @@ def batch_phonopy_analysis(
                 failed += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Batch analysis complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -595,7 +607,7 @@ def batch_force_constants(parent_dir):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Force constants complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -641,7 +653,7 @@ def batch_born_submit(parent_dir, resources, dry_run=False, method="lepsilon"):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Batch BORN submission complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -686,7 +698,7 @@ def batch_born_generate(parent_dir):
                 success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Batch BORN generation complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -805,7 +817,7 @@ def batch_phono3py_setup(
                 failed += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Phono3py setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -861,7 +873,7 @@ def batch_phono3py_force_constants(parent_dir):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Phono3py force constants complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -943,7 +955,7 @@ def batch_kappa_submit(
                 failed += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Conductivity submission complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -1032,7 +1044,7 @@ def batch_kappa_collect(
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
 
     if rows:
         label = phono3py_process._kappa_label(mode)
@@ -1099,7 +1111,7 @@ def batch_kappa_export(parent_dir, mode, temperature=300.0):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
 
     if rows:
         label = phono3py_process._kappa_label(mode)
@@ -1154,7 +1166,7 @@ def batch_qha_setup(parent_dir, strains, relax, resources, dry_run=False):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Batch QHA setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -1195,7 +1207,7 @@ def batch_qha_phonons(parent_dir, target_length, resources, dry_run=False):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Batch QHA phonons complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -1220,7 +1232,7 @@ def batch_qha_process(parent_dir, mesh=(20, 20, 20)):
                 success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(f"Batch QHA processing complete: {success} succeeded, {failed} failed.")
 
 

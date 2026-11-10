@@ -390,6 +390,54 @@ class CifConvertBatchTests(unittest.TestCase):
         # no nested foo/foo folder from reprocessing a stray copied cif
         self.assertFalse((self.tmp / "foo" / "foo").exists())
 
+    def test_failure_line_names_message_less_exception(self):
+        # a bare StopIteration (what ase.io.read raises for a CIF with no atom
+        # sites) has an empty str(); the ERROR line must still say what happened
+        _write(self.tmp / "bad.cif")
+        printed = []
+        with mock.patch.object(
+            common_file_conversion, "conversion", side_effect=StopIteration()
+        ), mock.patch("builtins.print", lambda *a, **k: printed.append(" ".join(map(str, a)))):
+            cif_convert_batch(self.tmp)
+
+        errors = [line for line in printed if line.startswith("ERROR processing")]
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].endswith(": StopIteration"), errors[0])
+
+
+class DescribeExcTests(unittest.TestCase):
+    def test_message_less_exception_gives_type_name(self):
+        self.assertEqual(workflow._describe_exc(StopIteration()), "StopIteration")
+
+    def test_message_is_prefixed_with_type(self):
+        self.assertEqual(
+            workflow._describe_exc(KeyError("pot_dir")), "KeyError: 'pot_dir'"
+        )
+
+
+@unittest.skipIf(
+    isinstance(sys.modules.get("ase"), mock.MagicMock),
+    "needs the real ase exception classes",
+)
+class BatchReadErrorTests(unittest.TestCase):
+    def _read_with(self, exc):
+        with mock.patch.object(common_file_conversion.io, "read", side_effect=exc):
+            return common_file_conversion.path_find_and_read(
+                batch=True, file_path="x.cif"
+            )
+
+    def test_empty_structure_file_raises_readable_error(self):
+        with self.assertRaisesRegex(ValueError, "No structure found"):
+            self._read_with(StopIteration())
+
+    def test_unknown_format_is_caught_not_leaked(self):
+        # UnknownFileTypeError is not a ValueError; it used to escape the
+        # 'except A and B' clause, which only ever caught B
+        from ase.io.formats import UnknownFileTypeError
+
+        with self.assertRaisesRegex(ValueError, "Unsupported file format"):
+            self._read_with(UnknownFileTypeError("xyz?"))
+
 
 class HydrogenTidyTests(unittest.TestCase):
     """Orchestration tests for the missing-hydrogen warning / tidy features.

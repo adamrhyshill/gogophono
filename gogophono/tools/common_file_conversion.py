@@ -15,6 +15,22 @@ from gogophono.io_menu.output import say, progress
 ## intended to copy code into ichor for new options
 
 
+# What ase.io.read raises for a file it cannot turn into a structure. Listed as
+# a tuple: UnknownFileTypeError is not a ValueError subclass, and a file with no
+# structure in it (e.g. a CIF with a cell but no atom sites) raises a bare,
+# message-less StopIteration.
+_READ_ERRORS = (io.formats.UnknownFileTypeError, ValueError, StopIteration)
+
+
+def _read_error_reason(exc):
+    """A readable reason for an ``ase.io.read`` failure (see ``_READ_ERRORS``)."""
+    if isinstance(exc, StopIteration):
+        return "No structure found in the input file."
+    if isinstance(exc, io.formats.UnknownFileTypeError):
+        return f"Unsupported file format for input file ({exc})."
+    return f"Could not read input file: {exc or type(exc).__name__}"
+
+
 def path_find_and_read(batch=False, file_path=""):
     """Find and read data into ASE atom object
 
@@ -124,8 +140,8 @@ def path_find_and_read(batch=False, file_path=""):
                         loaded_atoms = io.read(file_path)
                         say("Input file read in as atoms object.\n")
                         correct_response = True
-                    except io.formats.UnknownFileTypeError and ValueError:
-                        print("ERROR! Unsupported file format chosen for input file.\n")
+                    except _READ_ERRORS as exc:
+                        print(f"ERROR! {_read_error_reason(exc)}\n")
                         correct_response = False
                 else:
                     print(
@@ -142,9 +158,10 @@ def path_find_and_read(batch=False, file_path=""):
             loaded_atoms = io.read(file_path)
             say("Input file read in as atoms object.\n")
             correct_response = True
-        except io.formats.UnknownFileTypeError and ValueError:
-            print("ERROR! Unsupported file format chosen for input file.\n")
-            return
+        except _READ_ERRORS as exc:
+            # raise rather than return None: the caller unpacks the result, and
+            # a batch loop reports the message per file then carries on
+            raise ValueError(_read_error_reason(exc)) from exc
 
     # returns path
     say("Input file is", file_path)
