@@ -228,10 +228,22 @@ class SetupTests(InheritanceFixture):
         self.assertFalse([a for a in args if a.startswith("--cutoff-pair")])
 
     def test_kpoints_are_rescaled_from_the_unit_cell_mesh(self):
-        # the harmonic KPOINTS was the unit-cell mesh divided by 3 3 3, so a
-        # 2 2 2 fc3 supercell needs (2*3)/2 = 3 along each axis
+        # no optimisation KPOINTS: the harmonic KPOINTS was the unit-cell mesh
+        # divided by 3 3 3, so a 2 2 2 fc3 supercell needs (2*3)/2 = 3
         _, write_k = self._run_setup([2, 2, 2])
         self.assertTrue(write_k.called)
+        self.assertEqual(write_k.call_args[0][1], [3, 3, 3])
+
+    def test_kpoints_come_from_the_optimisation_when_it_has_them(self):
+        # the converged unit-cell mesh itself, not the lossy round trip through
+        # the harmonic one: 9 / 3 truncated to 3, times 3 would give 9 back
+        # here, but 7 / 3 -> 2 -> 6 would not; 7 / 2 must give 3 directly
+        (self.opt / "KPOINTS").write_text(
+            "auto\n0\nGamma\n7 7 7\n0 0 0\n", encoding="utf-8"
+        )
+        with mock.patch.object(p3.vp, "parse_k_points", return_value=[7, 7, 7]) as parse:
+            _, write_k = self._run_setup([2, 2, 2])
+        self.assertEqual(parse.call_args[0][0], self.opt / "KPOINTS")
         self.assertEqual(write_k.call_args[0][1], [3, 3, 3])
 
     def test_structure_and_potential_are_copied_across(self):
@@ -338,6 +350,24 @@ class ForceConstantsTests(InheritanceFixture):
         self.assertEqual(result, (self.phon3 / "fc3.hdf5", self.phon3 / "fc2.hdf5"))
         run.assert_called_once()
 
+    def test_a_stale_fc3_is_moved_aside_not_reread(self):
+        # phono3py-load would READ an existing fc3.hdf5 instead of rebuilding it
+        # from the current FORCES_FC3
+        (self.phon3 / "FORCES_FC3").write_text("forces", encoding="utf-8")
+        (self.phon3 / "fc2.hdf5").write_text("fc2", encoding="utf-8")
+        (self.phon3 / "fc3.hdf5").write_text("old", encoding="utf-8")
+        seen = []
+
+        def _fake_run(cwd, action):
+            seen.append((Path(cwd) / "fc3.hdf5").exists())
+            (Path(cwd) / "fc3.hdf5").write_text("new", encoding="utf-8")
+            return mock.Mock(stdout="")
+
+        with mock.patch.object(p3, "_run_phono3py_fc", side_effect=_fake_run):
+            p3.phono3py_force_constants(self.opt)
+        self.assertEqual(seen, [False])
+        self.assertEqual((self.phon3 / "fc3.hdf5.bak").read_text(encoding="utf-8"), "old")
+
 
 class ForceSetsTests(InheritanceFixture):
     """FORCES_FC3 collection resolves displacement paths and counts them."""
@@ -429,6 +459,40 @@ class ForcesSubmitTests(InheritanceFixture):
     def test_dry_run_is_passed_through(self):
         _, submit = self._submit(dry_run=True)
         self.assertIs(submit.call_args[0][1], True)
+
+    def _record(self):
+        return json.loads(
+            (self.phon3 / p3.FORCES_SUBMIT_RECORD).read_text(encoding="utf-8")
+        )
+
+    def test_a_real_submission_is_recorded(self):
+        self._submit()
+        self.assertTrue(self._record()["submitted"])
+        self.assertEqual(p3.forces_submission_state(self.phon3), "none")  # no yaml
+        (self.phon3 / "phono3py_disp.yaml").write_text("x", encoding="utf-8")
+        self.assertEqual(p3.forces_submission_state(self.phon3), "submitted")
+
+    def test_a_dry_run_is_recorded_as_not_submitted(self):
+        self._submit(dry_run=True)
+        self.assertFalse(self._record()["submitted"])
+        (self.phon3 / "phono3py_disp.yaml").write_text("x", encoding="utf-8")
+        self.assertEqual(p3.forces_submission_state(self.phon3), "prepared")
+
+    def test_a_refused_submission_is_recorded_as_not_submitted(self):
+        with mock.patch.object(p3.vp, "incar_change"), mock.patch.object(
+            p3.vp, "parse_incar", return_value={}
+        ), mock.patch.object(
+            p3.hpc, "resolve_resources_for_poscar", side_effect=lambda r, p: r
+        ), mock.patch.object(p3.hpc, "compute_ncore", return_value=4), mock.patch.object(
+            p3.hpc, "max_array_size", return_value=1000
+        ), mock.patch.object(
+            p3.hpc, "write_job_script", return_value="#!/bin/bash\n"
+        ), mock.patch.object(p3.shutil, "copy"), mock.patch.object(
+            p3.hpc, "submit_job", return_value=False
+        ):
+            ok = p3.phono3py_forces_submit(self.opt)
+        self.assertFalse(ok)
+        self.assertFalse(self._record()["submitted"])
 
     def test_missing_vasp_inputs_abort(self):
         (self.phon3 / "POTCAR").unlink()
@@ -601,26 +665,81 @@ class VersionDispatchTests(unittest.TestCase):
         with mock.patch.object(p3.sp, "run", side_effect=FileNotFoundError):
             self.assertIsNone(p3._run_phono3py_setup("cwd", ["-d"], "do a thing"))
 
+    # --- fc build: phono3py-load first, the older explicit form as fallback --
+
+    @staticmethod
+    def _no_load(record=None, legacy=None):
+        """An sp.run stand-in for an install without phono3py-load.
+
+        ``legacy`` handles the 'phono3py' calls (default: succeed).
+        """
+
+        def _run(cmd, **kwargs):
+            if record is not None:
+                record.append(list(cmd))
+            if cmd[0] == "phono3py-load":
+                raise FileNotFoundError
+            if legacy is not None:
+                return legacy(cmd)
+            return mock.Mock(stdout="")
+
+        return _run
+
+    def test_fc_build_prefers_phono3py_load(self):
+        # phono3py-load reads the inherited fc2.hdf5 itself and symmetrises by
+        # default, so nothing else is needed once it writes fc3.hdf5
+        with tempfile.TemporaryDirectory() as tmp:
+
+            def _run(cmd, **kwargs):
+                (Path(tmp) / "fc3.hdf5").write_text("x", encoding="utf-8")
+                return mock.Mock(stdout="")
+
+            with mock.patch.object(p3.sp, "run", side_effect=_run) as run:
+                self.assertIsNotNone(p3._run_phono3py_fc(tmp, "write fc3.hdf5"))
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args[0][0], ["phono3py-load", "phono3py_disp.yaml"])
+
+    def test_without_phono3py_load_the_inherited_fc2_is_read(self):
+        # the plain 'phono3py' command rebuilds fc2 unless told to read it
+        calls = []
+        with mock.patch.object(p3.shutil, "which", return_value=None):
+            with mock.patch.object(p3.sp, "run", side_effect=self._no_load(calls)):
+                p3._run_phono3py_fc("cwd", "write fc3.hdf5")
+        self.assertEqual(calls[-1][:3], ["phono3py", "phono3py_disp.yaml", "--fc2"])
+
+    def test_a_load_run_without_fc3_falls_back(self):
+        calls = []
+
+        def _run(cmd, **kwargs):
+            calls.append(cmd[0])
+            return mock.Mock(stdout="")
+
+        with mock.patch.object(p3.shutil, "which", return_value=None):
+            with mock.patch.object(p3.sp, "run", side_effect=_run):
+                p3._run_phono3py_fc("no-such-dir", "write fc3.hdf5")
+        self.assertEqual(calls, ["phono3py-load", "phono3py"])
+
     def test_v3_gets_the_sym_fc_flag(self):
         # no 'phono3py-init' on PATH means v3, which needs the flag
+        calls = []
         with mock.patch.object(p3.shutil, "which", return_value=None):
-            with mock.patch.object(p3.sp, "run") as run:
+            with mock.patch.object(p3.sp, "run", side_effect=self._no_load(calls)):
                 p3._run_phono3py_fc("cwd", "write fc3.hdf5")
-        self.assertIn("--sym-fc", run.call_args[0][0])
+        self.assertIn("--sym-fc", calls[-1])
 
     def test_v4_omits_the_sym_fc_flag(self):
+        calls = []
         with mock.patch.object(p3.shutil, "which", return_value="/usr/bin/x"):
-            with mock.patch.object(p3.sp, "run") as run:
+            with mock.patch.object(p3.sp, "run", side_effect=self._no_load(calls)):
                 p3._run_phono3py_fc("cwd", "write fc3.hdf5")
-        self.assertNotIn("--sym-fc", run.call_args[0][0])
+        self.assertNotIn("--sym-fc", calls[-1])
 
     def test_a_rejected_sym_fc_is_retried_without_it(self):
         # a v4 phono3py reached through a wrong seed guess: it rejects the flag,
         # and the retry (and every later call) must drop it rather than fail
-        attempts = []
+        calls = []
 
-        def _run(cmd, **kwargs):
-            attempts.append(list(cmd))
+        def _legacy(cmd):
             if "--sym-fc" in cmd:
                 raise p3.sp.CalledProcessError(
                     2, cmd, output="", stderr="unrecognized arguments: --sym-fc"
@@ -628,27 +747,34 @@ class VersionDispatchTests(unittest.TestCase):
             return mock.Mock(stdout="")
 
         with mock.patch.object(p3.shutil, "which", return_value=None):
-            with mock.patch.object(p3.sp, "run", side_effect=_run):
+            with mock.patch.object(
+                p3.sp, "run", side_effect=self._no_load(calls, _legacy)
+            ):
                 result = p3._run_phono3py_fc("cwd", "write fc3.hdf5")
                 self.assertIsNotNone(result)
                 # the correction sticks, so the next call goes straight through
                 p3._run_phono3py_fc("cwd", "write fc3.hdf5")
-        self.assertEqual(len(attempts), 3)
-        self.assertIn("--sym-fc", attempts[0])
-        self.assertNotIn("--sym-fc", attempts[1])
-        self.assertNotIn("--sym-fc", attempts[2])
+        legacy = [c for c in calls if c[0] == "phono3py"]
+        self.assertEqual(len(legacy), 3)
+        self.assertIn("--sym-fc", legacy[0])
+        self.assertNotIn("--sym-fc", legacy[1])
+        self.assertNotIn("--sym-fc", legacy[2])
 
     def test_an_unrelated_failure_is_not_retried(self):
         # a real phono3py error must be reported once, not masked by a retry
-        def _run(cmd, **kwargs):
+        calls = []
+
+        def _legacy(cmd):
             raise p3.sp.CalledProcessError(
                 1, cmd, output="", stderr="displacement count mismatch"
             )
 
         with mock.patch.object(p3.shutil, "which", return_value=None):
-            with mock.patch.object(p3.sp, "run", side_effect=_run) as run:
+            with mock.patch.object(
+                p3.sp, "run", side_effect=self._no_load(calls, _legacy)
+            ):
                 self.assertIsNone(p3._run_phono3py_fc("cwd", "write fc3.hdf5"))
-        self.assertEqual(run.call_count, 1)
+        self.assertEqual(len([c for c in calls if c[0] == "phono3py"]), 1)
 
 
 
@@ -733,16 +859,42 @@ class KappaSubmitTests(InheritanceFixture):
         config = self._config()
         self.assertEqual(config["meshes"], [[7, 7, 7], [9, 9, 9]])
         self.assertEqual(config["mode_args"], ["--br"])
-        self.assertEqual(config["primary"], ["phono3py", "phono3py_disp.yaml"])
+        # phono3py-load reads fc2/fc3.hdf5 and BORN by itself
+        self.assertEqual(config["primary"], ["phono3py-load", "phono3py_disp.yaml"])
 
     @unittest.skipUnless(HAVE_YAML, "PyYAML not installed")
     def test_the_v3_fallback_states_the_supercell(self):
-        # a v3 phono3py that will not take the yaml alone needs -c and --dim
+        # an install without phono3py-load needs -c and --dim
         self._submit([[7, 7, 7]])
         fallback = self._config()["fallback"]
         self.assertIn("--dim=2 2 2", fallback)
         self.assertIn("-c", fallback)
         self.assertIn("POSCAR", fallback)
+
+    @unittest.skipUnless(HAVE_YAML, "PyYAML not installed")
+    def test_the_v3_fallback_reads_the_stored_force_constants(self):
+        # without --fc2 --fc3 the plain command rebuilds both in every task
+        self._submit([[7, 7, 7]])
+        fallback = self._config()["fallback"]
+        self.assertIn("--fc2", fallback)
+        self.assertIn("--fc3", fallback)
+        self.assertNotIn("--nac", fallback)
+        self.assertFalse([a for a in fallback if a.startswith("--dim-fc2")])
+
+    @unittest.skipUnless(HAVE_YAML, "PyYAML not installed")
+    def test_the_v3_fallback_applies_nac_when_born_is_present(self):
+        # the plain command never applies NAC unasked
+        (self.phon3 / "BORN").write_text("born", encoding="utf-8")
+        self._submit([[7, 7, 7]])
+        self.assertIn("--nac", self._config()["fallback"])
+
+    @unittest.skipUnless(HAVE_YAML, "PyYAML not installed")
+    def test_the_v3_fallback_declares_a_separate_fc2_supercell(self):
+        _write_disp_yaml(
+            self.phon3 / "phono3py_disp.yaml", _diag([2, 2, 2]), _diag([3, 3, 3])
+        )
+        self._submit([[7, 7, 7]])
+        self.assertIn("--dim-fc2=3 3 3", self._config()["fallback"])
 
     def test_lbte_mode_is_passed_through(self):
         self._submit([[7, 7, 7]], mode="lbte")
@@ -1113,6 +1265,16 @@ class SelectConvergedMeshTests(unittest.TestCase):
     def test_an_unreadable_point_blocks_convergence_past_it(self):
         self.assertIsNone(p3.select_converged_mesh([5.0, None, 5.0], 5.0))
 
+    def test_several_temperatures_are_tested_together(self):
+        # at 300 K index 2 passes; at 200 K index 1 passes. Taking the larger
+        # per-temperature answer (2) is wrong: at 200 K, 10.5 is 7.6% off the
+        # densest 9.7. The first index passing at BOTH is 3.
+        at_300 = [5.0, 6.0, 5.0, 5.1, 5.0]
+        at_200 = [12.0, 10.0, 10.5, 9.8, 9.7]
+        self.assertEqual(p3.select_converged_mesh(at_300, 5.0), 2)
+        self.assertEqual(p3.select_converged_mesh(at_200, 5.0), 1)
+        self.assertEqual(p3.select_converged_mesh_all([at_300, at_200], 5.0), 3)
+
 
 @unittest.skipUnless(HAVE_ANALYSIS, "h5py/numpy/pandas/matplotlib not installed")
 class KappaSelectionAndExportTests(InheritanceFixture):
@@ -1191,6 +1353,50 @@ class KappaSelectionAndExportTests(InheritanceFixture):
     def test_export_without_a_selection_is_refused(self):
         self._sweep([5.0, 5.0])
         self.assertIsNone(p3.phono3py_kappa_export(self.opt))
+
+    def test_lbte_exports_its_own_run_at_the_rta_selected_mesh(self):
+        import pandas as pd
+
+        self._sweep(STO_300K)
+        p3.phono3py_kappa_collect(self.opt, 300.0)
+        self._write_kappa([20, 20, 20], {200.0: 8.0, 300.0: 6.0}, mode="lbte")
+        csv = p3.phono3py_kappa_export(self.opt, mode="lbte")
+        self.assertEqual(csv.name, "kappa_lattice_vs_T_lbte.csv")
+        row = pd.read_csv(csv).set_index("T [K]").loc[300.0]
+        # the LBTE value, not the RTA one at the same mesh
+        self.assertAlmostEqual(row["k_iso [W/m.K]"], 6.0, places=6)
+
+    def test_wigner_exports_the_total_conductivity(self):
+        import h5py
+        import numpy as np
+        import pandas as pd
+
+        temps = np.array([300.0])
+        tot = np.zeros((1, 6))
+        tot[0, :3] = 7.0
+        particle = np.zeros((1, 6))
+        particle[0, :3] = 5.0
+        with h5py.File(self.phon3 / p3._kappa_filename([8, 8, 8], "wigner"), "w") as f:
+            f.create_dataset("temperature", data=temps)
+            f.create_dataset("kappa_TOT_RTA", data=tot)
+            f.create_dataset("kappa_P_RTA", data=particle)
+            f.create_dataset("mesh", data=np.array([8, 8, 8]))
+        csv = p3.phono3py_kappa_export(self.opt, mode="wigner")
+        self.assertEqual(csv.name, "kappa_lattice_vs_T_wigner.csv")
+        self.assertAlmostEqual(pd.read_csv(csv)["k_iso [W/m.K]"].iloc[0], 7.0, places=6)
+
+    def test_a_lone_production_run_is_exported_without_a_selection(self):
+        # e.g. a per-structure mesh override, never swept
+        self._write_kappa([9, 9, 9], {300.0: 4.0}, mode="lbte")
+        self.assertIsNotNone(p3.phono3py_kappa_export(self.opt, mode="lbte"))
+
+    def test_several_production_runs_need_a_named_mesh(self):
+        self._write_kappa([8, 8, 8], {300.0: 4.0}, mode="lbte")
+        self._write_kappa([12, 12, 12], {300.0: 4.5}, mode="lbte")
+        self.assertIsNone(p3.phono3py_kappa_export(self.opt, mode="lbte"))
+        self.assertIsNotNone(
+            p3.phono3py_kappa_export(self.opt, mesh=[12, 12, 12], mode="lbte")
+        )
 
     def test_collect_ignores_other_treatments(self):
         import pandas as pd
@@ -1273,6 +1479,19 @@ class KappaSubmitGateTests(InheritanceFixture):
         _, write = self._submit(resources=p3.hpc.JobResources(64, "1-0", 4))
         args = write.call_args[0]
         self.assertEqual(args[2], 64)  # cores
+        self.assertEqual(args[4], 1)  # nodes
+
+    def test_auto_resources_become_one_whole_node(self):
+        # the default answer to the resource prompt; it used to reach the job
+        # script unresolved, as '-N 0 -n 0'
+        auto = p3.hpc.JobResources(0, "1-00:00:00", 0, auto=True)
+        model = dict(p3.hpc.DEFAULT_RESOURCE_MODEL, cores_per_node=168,
+                     default_walltime="3-00:00:00")
+        with mock.patch.object(p3.hpc, "_resource_model", return_value=model):
+            _, write = self._submit(resources=auto)
+        args = write.call_args[0]
+        self.assertEqual(args[2], 168)  # cores: the whole node, as threads
+        self.assertEqual(args[3], "3-00:00:00")
         self.assertEqual(args[4], 1)  # nodes
 
     def test_the_job_script_names_its_own_config(self):
@@ -1381,6 +1600,34 @@ class StabilityGateTests(InheritanceFixture):
         result, _ = self._setup(None)
         self.assertTrue(result)
 
+    def test_a_check_already_made_is_not_repeated(self):
+        # the menu checks before asking anything else and hands the verdict on;
+        # None ("could not check") must not trigger a second check either
+        for verdict in (self.STABLE, None):
+            with mock.patch.object(p3, "harmonic_stability") as check:
+                with mock.patch.object(
+                    p3, "_run_phono3py_setup",
+                    side_effect=lambda cwd, a, b: (
+                        (Path(cwd) / "POSCAR-00001").write_text("x", encoding="utf-8"),
+                        mock.Mock(stdout=""),
+                    )[1],
+                ), mock.patch.object(
+                    p3, "_supercell_dim", return_value=self.HARMONIC_DIM
+                ), mock.patch.object(
+                    p3, "harmonic_dim", return_value=self.HARMONIC_DIM
+                ), mock.patch.object(p3.vp, "write_incar"), mock.patch.object(
+                    p3.vp, "write_k_points"
+                ):
+                    result = p3.phono3py_setup(None, self.opt, stability_result=verdict)
+            self.assertTrue(result)
+            check.assert_not_called()
+
+    def test_a_passed_unstable_verdict_still_needs_the_override(self):
+        with mock.patch.object(p3, "_run_phono3py_setup") as run:
+            result = p3.phono3py_setup(None, self.opt, stability_result=self.UNSTABLE)
+        self.assertFalse(result)
+        run.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # Sweep meshes scaled to the reciprocal lattice
@@ -1410,6 +1657,30 @@ class SweepMeshTests(InheritanceFixture):
 
     def test_an_unreadable_cell_falls_back_to_n_n_n(self):
         self.assertEqual(p3.kappa_sweep_meshes(self.opt, [10]), [[10, 10, 10]])
+
+    def test_scaled_axes_keep_the_parity_of_n(self):
+        # c = 7/4 a: plain rounding gives 12 -> 7 and 11 -> 6, mixing odd and
+        # even meshes across the axes; each axis must keep N's parity
+        self._primitive(4.0, 4.0, 7.0)
+        self.assertEqual(
+            p3.kappa_sweep_meshes(self.opt, [12, 11]), [[12, 12, 6], [11, 11, 7]]
+        )
+
+
+class SweepSizesTests(unittest.TestCase):
+    def test_the_default_step_keeps_one_parity(self):
+        self.assertEqual(p3.sweep_sizes(8, 16), [8, 10, 12, 14, 16])
+
+    def test_an_odd_step_is_refused(self):
+        # it would alternate odd and even meshes
+        self.assertIsNone(p3.sweep_sizes(8, 28, 3))
+
+    def test_a_reversed_range_is_refused(self):
+        self.assertIsNone(p3.sweep_sizes(28, 8, 4))
+
+    def test_parity_rounding_never_drops_below_one_point(self):
+        self.assertEqual(p3._round_to_parity(0.2, 3), 1)
+        self.assertEqual(p3._round_to_parity(0.2, 4), 2)
 
 
 # ---------------------------------------------------------------------------
@@ -1474,6 +1745,36 @@ class KappaRunnerTests(unittest.TestCase):
             finally:
                 os.chdir(cwd)
         self.assertEqual(run.call_args.kwargs["env"]["OMP_NUM_THREADS"], "168")
+
+    def test_a_missing_phono3py_load_falls_through_to_the_older_form(self):
+        # a module without phono3py-load raises rather than returning an exit
+        # code; the runner must move on instead of crashing the array task
+        config = {
+            "primary": ["phono3py-load", "phono3py_disp.yaml"],
+            "fallback": ["phono3py", "--fc2", "--fc3"],
+            "mode_args": ["--br"],
+            "output_suffix": None,
+        }
+        cwd = os.getcwd()
+        seen = []
+
+        def _run(cmd, env=None):
+            seen.append(cmd[0])
+            if cmd[0] == "phono3py-load":
+                raise FileNotFoundError(cmd[0])
+            open("kappa-m444.hdf5", "w").close()
+            return mock.Mock(returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            self.runner.subprocess, "run", side_effect=_run
+        ):
+            os.chdir(tmp)
+            try:
+                ok = self.runner.run_mesh([4, 4, 4], config, {})
+            finally:
+                os.chdir(cwd)
+        self.assertTrue(ok)
+        self.assertEqual(seen, ["phono3py-load", "phono3py"])
 
 
 class BatchBornGenerateTests(unittest.TestCase):
@@ -1618,13 +1919,55 @@ class BatchPhono3pySetupTests(BatchPhono3pyFixture):
         setup, _, _ = self._run({"alpha": self.STABLE, "beta": self.STABLE})
         self.assertIs(setup.call_args.kwargs["stability_result"], self.STABLE)
 
-    def test_an_existing_setup_is_not_resubmitted(self):
+    def _set_up(self, struct, record=None, sub_script=False, disp_dir=False):
+        phon3 = self.phon3(struct)
+        (phon3 / "phono3py_disp.yaml").write_text("x", encoding="utf-8")
+        if record is not None:
+            (phon3 / p3.FORCES_SUBMIT_RECORD).write_text(
+                json.dumps(record), encoding="utf-8"
+            )
+        if sub_script:
+            (phon3 / "phono3py_forces_VASP.sub").write_text("x", encoding="utf-8")
+        if disp_dir:
+            (phon3 / "disp-00001").mkdir()
+
+    def test_an_existing_submission_is_not_resubmitted(self):
         self._force_sets(*self.structs)
-        (self.phon3(self.structs[1]) / "phono3py_disp.yaml").write_text(
-            "x", encoding="utf-8"
-        )
+        self._set_up(self.structs[1], record={"submitted": True})
         _, submit, _ = self._run({"alpha": self.STABLE, "beta": self.STABLE})
         self.assertEqual(submit.call_count, 1)
+
+    def test_a_setup_that_was_never_submitted_is_redone(self):
+        # a dry run (or refused submission) used to be skipped for good as
+        # "already set up"
+        self._force_sets(*self.structs)
+        self._set_up(self.structs[1], record={"submitted": False, "dry_run": True})
+        _, submit, _ = self._run({"alpha": self.STABLE, "beta": self.STABLE})
+        self.assertEqual(submit.call_count, 2)
+
+    def test_a_setup_that_crashed_before_submission_is_redone(self):
+        self._force_sets(*self.structs)
+        self._set_up(self.structs[1])
+        _, submit, _ = self._run({"alpha": self.STABLE, "beta": self.STABLE})
+        self.assertEqual(submit.call_count, 2)
+
+    def test_output_on_disk_counts_as_submitted(self):
+        # runs from before submissions were recorded
+        self._force_sets(*self.structs)
+        self._set_up(self.structs[1], disp_dir=True)
+        _, submit, _ = self._run({"alpha": self.STABLE, "beta": self.STABLE})
+        self.assertEqual(submit.call_count, 1)
+
+    def test_unrecorded_job_scripts_are_not_doubled_up(self):
+        # an old-style submission that may still be queued
+        self._force_sets(*self.structs)
+        self._set_up(self.structs[1], sub_script=True)
+        _, submit, _ = self._run({"alpha": self.STABLE, "beta": self.STABLE})
+        self.assertEqual(submit.call_count, 1)
+        self.assertEqual(
+            p3.forces_submission_state(self.structs[1] / p3.PHON3PY_DIR_NAME),
+            "unknown",
+        )
 
     def test_supercell_overrides_reach_the_setup(self):
         self._force_sets(self.structs[0])
@@ -1739,6 +2082,31 @@ class BatchKappaCollectTests(BatchPhono3pyFixture):
         self.assertEqual(rows[0]["mesh"], "20x20x20")
         self.assertEqual(float(rows[0]["kappa_iso_300K"]), 5.2)
         self.assertIn("NOT converged", self.printed(out))
+
+
+class BatchKappaExportTests(BatchPhono3pyFixture):
+    def test_only_structures_with_runs_of_that_treatment_are_exported(self):
+        import csv
+
+        (self.phon3(self.structs[0]) / "kappa-m888.lbte.hdf5").write_text("x", encoding="utf-8")
+        # beta only has an RTA run, which this export does not touch
+        (self.phon3(self.structs[1]) / "kappa-m888.hdf5").write_text("x", encoding="utf-8")
+        export = self.tmp / "kappa_lattice_vs_T_lbte.csv"
+        export.write_text("T [K],k_iso [W/m.K]\n300.0,6.1\n", encoding="utf-8")
+        with mock.patch.object(
+            p3, "phono3py_kappa_export", return_value=export
+        ) as do_export, mock.patch.object(
+            p3, "read_kappa_selection",
+            return_value={"mesh": [8, 8, 8], "converged": True},
+        ), mock.patch.object(
+            self.wf.phonopy_process, "born_status", return_value=("present", None)
+        ), mock.patch.object(sys.stdout, "write"):
+            self.wf.batch_kappa_export(self.tmp, "lbte", 300.0)
+        do_export.assert_called_once_with(self.opt(self.structs[0]), mode="lbte")
+        with open(self.tmp / "kappa_summary_lbte.csv", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual([r["structure"] for r in rows], ["alpha"])
+        self.assertEqual(float(rows[0]["kappa_iso_300K"]), 6.1)
 
 
 class Phono3pyStatusTests(BatchPhono3pyFixture):

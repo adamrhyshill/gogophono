@@ -213,6 +213,28 @@ def resolve_resources(resources, n_atoms):
     return resources._replace(cores=cores, nodes=nodes, time=walltime, auto=False)
 
 
+def resolve_single_node_resources(resources):
+    """Concrete resources for a multi-threaded job that cannot span nodes.
+
+    phono3py's conductivity runs are one OpenMP process whose memory is set by
+    the q-point mesh (and, for LBTE, the collision matrix), not by the atom
+    count, so the atom-based sizing of :func:`resolve_resources` does not apply.
+    In auto mode this takes one whole node - every core as a thread, and with it
+    the node's full memory - at the system's default walltime. A no-op when the
+    resources were entered by hand.
+    """
+    if not getattr(resources, "auto", False):
+        return resources
+    model = _resource_model()
+    cores = int(model["cores_per_node"])
+    walltime = model.get("default_walltime", "1-00:00:00")
+    say(
+        f"Auto-configured a threaded job: 1 node x {cores} core(s) (the whole "
+        f"node's memory), walltime {walltime}."
+    )
+    return resources._replace(cores=cores, nodes=1, time=walltime, auto=False)
+
+
 def resolve_resources_for_poscar(resources, poscar_path):
     """Auto-size ``resources`` from a POSCAR's atom count when in auto mode.
 
@@ -619,6 +641,7 @@ source deactivate
 
 
 def submit_job(job_path):
+    """Submit a job script from its own folder. Returns True when it was queued."""
     # absolute path to job folder
     abs_path = Path(job_path).parent.absolute()
     # sbatch must run from the job folder so relative paths in the SLURM script
@@ -650,13 +673,16 @@ def submit_job(job_path):
         # sbatch prints e.g. "Submitted batch job 123456"; surface the id if present
         detail = f" ({submit_msg})" if submit_msg else ""
         print(f"QUEUED: {job_path}{detail}")
+        return True
     except FileNotFoundError:
         print(
             f"Error submitting job: '{submit_cmd}' not found. Is this a "
             f"{scheduler} system with its scheduler on PATH?"
         )
+        return False
     except sp.CalledProcessError as e:
         print("Error submitting job:")
         print(e.stderr)
+        return False
     finally:
         os.chdir(prev_cwd)

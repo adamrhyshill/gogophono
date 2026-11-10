@@ -78,10 +78,14 @@ from gogophono.phono3py_calcs.phono3py_process import (
     phono3py_inherit_born,
     check_harmonic_stability,
     kappa_sweep_meshes,
+    sweep_sizes,
     DEFAULT_KAPPA_TOLERANCE_PCT,
     TRANSPORT_NAMES,
 )
-from gogophono.phonopy_calcs.phonopy_process import born_status
+from gogophono.phonopy_calcs.phonopy_process import (
+    born_status,
+    working_folder_opt_path,
+)
 import gogophono.workflow.workflow as workflow
 from gogophono.io_menu.hpc_scripts import prompt_job_resources
 from gogophono.io_menu.config import load_workflow_config
@@ -591,11 +595,53 @@ def _linspace_strains(smin, smax, npts):
     return [smin + step * i for i in range(npts)]
 
 
-def phonopy_born_menu(opt_path, dry_run=False):
+def _path_line(opt_path):
+    """The 'which structure is this' line the stage menus print.
+
+    Without an optimisation the menus pass a stand-in path inside the working
+    folder (working_folder_opt_path), which does not exist - so name the
+    working folder instead of a path the user cannot find.
+    """
+    if validate_opt_dir(opt_path):
+        return f"Optimised calc path = {opt_path}"
+    return f"Working folder = {Path(opt_path).parent} (no completed optimisation)"
+
+
+def prompt_working_path(stage_folders):
+    """Option 1 of the phonopy / phono3py / analysis menus: re-point the path.
+
+    Accepts either a completed optimisation folder or any other directory. A
+    plain directory becomes the working folder, with its latest completed
+    optimisation picked up if it holds one. ``stage_folders`` names what the
+    menu creates or reads there (for the message). Returns ``(last_opt_path,
+    parent_folder)``, or None when the path is not a directory.
+    """
+    new_path = get_file_path("Optimised calculation folder, or a working folder")
+    if validate_opt_dir(new_path, silent=False):
+        print(f"New optimised calculation folder selected: {new_path}")
+        return Path(new_path), Path(new_path).parent.resolve()
+    if os.path.isdir(new_path):
+        parent_folder = Path(new_path).resolve()
+        found = find_opt_final(parent_folder)
+        if validate_opt_dir(found):
+            print(f"Working folder set. Optimisation found: {found}")
+            return found, parent_folder
+        print(
+            f"Working folder set to {parent_folder}.\n"
+            f"No completed optimisation in it - {stage_folders} will be "
+            "created here."
+        )
+        return parent_folder, parent_folder
+    print(f"Not a directory: {new_path}")
+    return None
+
+
+def phonopy_born_menu(opt_path, dry_run=False, back_to="phonopy menu"):
     # The Born effective charges / dielectric tensor and everything built on them
     # live together in their own sub-menu: they are only needed for polar or
     # insulating systems, and the POP frequency below is derived from them.
-    # dry_run is inherited from the phonopy menu.
+    # dry_run is inherited from the calling menu; back_to names it, since the
+    # same sub-menu is reached from both the phonopy and phono3py menus.
     while True:
         clear_screen()
         print("\n--- BORN / Dielectric Menu ---")
@@ -603,10 +649,10 @@ def phonopy_born_menu(opt_path, dry_run=False):
         print("2. Submit BORN/dielectric calculation")
         print("3. Generate BORN file")
         print("4. Compute POP frequency (for AMSET)")
-        print("q. Back to phonopy menu")
+        print(f"q. Back to {back_to}")
         if dry_run:
             print("\n[DRY RUN] option 2 will prepare inputs but NOT submit.")
-        print(f"\nOptimised calc path = {opt_path}")
+        print(f"\n{_path_line(opt_path)}")
 
         choice = input("\nChoose BORN option: ").strip().lower()
 
@@ -665,7 +711,7 @@ def phonopy_qha_menu(opt_path, opt_exists, dry_run=False):
         print("q. Back to phonopy menu")
         if dry_run:
             print("\n[DRY RUN] stages 1-2 will prepare inputs but NOT submit.")
-        print(f"\nOptimised calc path = {opt_path}")
+        print(f"\n{_path_line(opt_path)}")
 
         choice = input("\nChoose QHA option: ").strip().lower()
 
@@ -726,7 +772,7 @@ def phonopy_force_menu(opt_path, opt_exists, dry_run=False):
         print("q. Back to phonopy menu")
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
-        print(f"\nOptimised calc path = {opt_path}")
+        print(f"\n{_path_line(opt_path)}")
 
         choice = input("\nChoose force-generation option: ").strip().lower()
 
@@ -802,7 +848,7 @@ def phonopy_checks_menu(opt_path):
         print("\n--- Phonopy: Checks ---")
         print("1. Phonon stability check (imaginary modes)")
         print("q. Back to phonopy menu")
-        print(f"\nOptimised calc path = {opt_path}")
+        print(f"\n{_path_line(opt_path)}")
 
         choice = input("\nChoose a check: ").strip().lower()
 
@@ -825,10 +871,9 @@ def phonopy_menu():
     # dry-run mode prepares job inputs/scripts without submitting to the queue,
     # so a setup can be validated before committing HPC time
     dry_run = False
-    # where the program was started, unless option 1 points somewhere else. The
-    # phonopy folder is created alongside whichever path is in use, so this has
-    # to be re-pointable: without an optimisation to select, it is the only thing
-    # that decides where 2_phonopy_calcs lands.
+    # where the program was started, unless option 1 points somewhere else.
+    # Without an optimisation to select, this working folder is what decides
+    # where 2_phonopy_calcs lands - inside it (see working_folder_opt_path).
     parent_folder = Path("./").resolve()
     last_opt_path = find_opt_final(parent_folder)
     opt_exists = False
@@ -840,7 +885,7 @@ def phonopy_menu():
             opt_path = last_opt_path
             opt_exists = True
         else:
-            opt_path = parent_folder
+            opt_path = working_folder_opt_path(parent_folder)
             opt_exists = False
         print("\n--- Phonopy Menu ---")
         print("1. Update path (optimised calc folder, or a working folder)")
@@ -859,11 +904,12 @@ def phonopy_menu():
             # print values for cutoffs for reference
             print(f"Default optimised calc path = {opt_path}")
         else:
-            print(f"\nNO OPTIMISED STRUCTURE FOUND IN {Path(opt_path).resolve()}")
+            print(f"\nNO OPTIMISED STRUCTURE FOUND IN {parent_folder}")
             print(
                 "Select a folder containing a completed optimisation (option 1), "
-                "or work from this folder without one - the force-generation step "
-                "will warn before building phonons from an unrelaxed structure."
+                f"or work from this folder without one - {PHON_DIR_NAME} is "
+                "created inside it, and the force-generation step will warn "
+                "before building phonons from an unrelaxed structure."
             )
 
         choice = input("\nChoose phonopy option: ").strip().lower()
@@ -871,30 +917,11 @@ def phonopy_menu():
         match choice:
             case "1":
                 print("Update path:")
-                new_path = get_file_path("Optimised calculation folder")
-                if validate_opt_dir(new_path, silent=False):
-                    last_opt_path = new_path
-                    parent_folder = Path(new_path).parent
-                    print(f"New optimised calculation folder selected: {new_path}")
-                elif os.path.isdir(new_path):
-                    # not an optimisation, but a real directory: take it as the
-                    # working folder. Either it holds an optimisation this picks
-                    # up, or the no-optimisation route builds phonons there -
-                    # which was unreachable while this only accepted opt folders.
-                    parent_folder = Path(new_path)
-                    found = find_opt_final(parent_folder)
-                    if validate_opt_dir(found):
-                        last_opt_path = found
-                        print(f"Working folder set. Optimisation found: {found}")
-                    else:
-                        last_opt_path = parent_folder
-                        print(
-                            f"Working folder set to {parent_folder}.\n"
-                            "No completed optimisation in it - phonon folders "
-                            "will be created here."
-                        )
-                else:
-                    print(f"Not a directory: {new_path}")
+                # an optimisation, or any real directory as the working folder:
+                # the no-optimisation route builds phonons there
+                chosen = prompt_working_path("phonon folders")
+                if chosen:
+                    last_opt_path, parent_folder = chosen
                 pause()
             case "2":
                 print("Analysing symmetry / standardising cell:")
@@ -938,13 +965,27 @@ def phono3py_force_menu(opt_path, dry_run=False):
         print("q. Back to phono3py menu")
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
-        print(f"\nOptimised calc path = {opt_path}")
+        print(f"\n{_path_line(opt_path)}")
 
         choice = input("\nChoose force-generation option: ").strip().lower()
 
         match choice:
             case "1":
                 print("Create pair-displaced supercells:")
+                # imaginary harmonic modes are dropped from kappa by phono3py,
+                # so check first - before asking anything that would be wasted
+                # on a structure the user then decides not to continue with.
+                # The verdict is handed to the setup so it is not recomputed.
+                stable, stability = check_harmonic_stability(opt_path)
+                allow_unstable = False
+                if not stable:
+                    allow_unstable = get_confirm(
+                        "Create the displacements anyway (e.g. a high-symmetry "
+                        "phase studied on purpose)? (y/n): "
+                    )
+                    if not allow_unstable:
+                        pause()
+                        continue
                 # the fc3 supercell defaults to the harmonic one. Both orders
                 # then share a supercell, so the inherited fc2 matches without
                 # --dim-fc2; a smaller one is the usual reason to overrule it,
@@ -972,24 +1013,13 @@ def phono3py_force_menu(opt_path, dry_run=False):
                     "(y/n): "
                 ):
                     cutoff = get_float("Enter cutoff pair distance (Angstrom): ")
-                # imaginary harmonic modes are dropped from kappa by phono3py,
-                # so check before spending VASP time on the pair displacements
-                stable, _ = check_harmonic_stability(opt_path)
-                allow_unstable = False
-                if not stable:
-                    allow_unstable = get_confirm(
-                        "Create the displacements anyway (e.g. a high-symmetry "
-                        "phase studied on purpose)? (y/n): "
-                    )
-                    if not allow_unstable:
-                        pause()
-                        continue
                 # disp stays None to inherit the harmonic supercell
                 phono3py_setup(
                     disp,
                     opt_path,
                     cutoff_pair_distance=cutoff,
                     allow_unstable=allow_unstable,
+                    stability_result=stability,
                 )
                 pause()
             case "2":
@@ -1022,27 +1052,36 @@ def phono3py_force_menu(opt_path, dry_run=False):
                 pause()
 
 
-def _prompt_mesh_sweep(opt_path):
-    """Collect the q-point meshes for a convergence sweep.
+def _prompt_sweep_sizes():
+    """Ask for a q-point sweep's longest-axis sizes; shared by both sweep menus.
 
     Gamma-centred meshes sample the region around Gamma differently for odd and
     even N, so a sequence that mixes the two looks noisy even when it is
-    converging; the prompt asks for one parity and steps by two. The numbers
-    entered are for the longest reciprocal axis; the other axes are scaled to
-    keep the q-point spacing even (NxNxN for a cubic cell).
+    converging: the step must be even (default 2), keeping every size the
+    parity of the first, and the other axes are scaled to the cell without
+    breaking that parity (see kappa_sweep_meshes). Returns the sizes, or None.
     """
     print(
         "A sweep runs the same force constants at several meshes - no further "
         "VASP work, so this is cheap. Sizes are for the longest reciprocal axis; "
-        "the others are scaled to the cell."
+        "the others are scaled to the cell, keeping the same odd/even parity."
     )
     start = get_positive_int("Enter the coarsest mesh (e.g. 8 for 8x8x8): ")
     stop = get_positive_int("Enter the densest mesh (e.g. 28 for 28x28x28): ")
-    if stop < start:
-        print("ERROR: the densest mesh must not be coarser than the coarsest.")
+    step_text = input("Step between meshes, even [2]: ").strip()
+    try:
+        step = int(step_text) if step_text else 2
+    except ValueError:
+        print(f"ERROR: '{step_text}' is not a whole number.")
         return None
-    # step by two to keep every mesh the same parity as the first
-    values = list(range(start, stop + 1, 2))
+    return sweep_sizes(start, stop, step)
+
+
+def _prompt_mesh_sweep(opt_path):
+    """Collect the q-point meshes for an interactive convergence sweep."""
+    values = _prompt_sweep_sizes()
+    if not values:
+        return None
     meshes = kappa_sweep_meshes(opt_path, values)
     labels = ", ".join("x".join(str(n) for n in mesh) for mesh in meshes)
     print(f"\n{len(meshes)} mesh(es) to run: {labels}")
@@ -1091,6 +1130,15 @@ def _submit_kappa_interactive(opt_path, meshes, mode, dry_run):
     )
 
 
+def _prompt_treatment(prompt="Treatment"):
+    """Ask which transport treatment's results to use; returns its mode or None."""
+    choice = input(f"{prompt}: 1 RTA, 2 LBTE, 3 Wigner [1]: ").strip() or "1"
+    mode = {"1": "rta", "2": "lbte", "3": "wigner"}.get(choice)
+    if mode is None:
+        print("ERROR: choose 1, 2 or 3.")
+    return mode
+
+
 def phono3py_kappa_menu(opt_path, dry_run=False):
     # Lattice thermal conductivity: the q-point convergence sweep, the single
     # production runs (RTA / LBTE / Wigner) and the analysis that reads their
@@ -1100,16 +1148,16 @@ def phono3py_kappa_menu(opt_path, dry_run=False):
         clear_screen()
         print("\n--- Phono3py: Thermal conductivity ---")
         print("1. q-point convergence sweep (RTA over several meshes)")
-        print("2. Collect & plot convergence (kappa vs mesh)")
+        print("2. Collect & plot the RTA sweep, select the converged mesh")
         print("3. Cumulative kappa vs frequency / mean free path")
         print("4. Single RTA calculation")
         print("5. Direct solution of the LBTE")
         print("6. Wigner transport equation (coherences)")
-        print("7. Export kappa_lattice vs temperature (selected mesh)")
+        print("7. Export kappa_lattice vs temperature (RTA / LBTE / Wigner)")
         print("q. Back to phono3py menu")
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
-        print(f"\nOptimised calc path = {opt_path}")
+        print(f"\n{_path_line(opt_path)}")
 
         choice = input("\nChoose a conductivity option: ").strip().lower()
 
@@ -1156,10 +1204,14 @@ def phono3py_kappa_menu(opt_path, dry_run=False):
                 # the sharper convergence diagnostic: a stepped or still-rising
                 # low-frequency tail means the mesh misses the modes that carry
                 # most of the heat, even when the total looks settled
+                mode = _prompt_treatment("Which runs to read")
+                if mode is None:
+                    pause()
+                    continue
                 by_mfp = get_confirm(
                     "Plot against mean free path? n uses frequency (y/n): "
                 )
-                phono3py_kaccum(opt_path, versus_mfp=by_mfp)
+                phono3py_kaccum(opt_path, versus_mfp=by_mfp, mode=mode)
                 pause()
             case "4" | "5" | "6":
                 mode = {"4": "rta", "5": "lbte", "6": "wigner"}[choice]
@@ -1177,9 +1229,12 @@ def phono3py_kappa_menu(opt_path, dry_run=False):
                 pause()
             case "7":
                 print("Export kappa_lattice vs temperature:")
-                # the lattice thermal conductivity the zT calculation takes, at
-                # the mesh chosen by option 2
-                phono3py_kappa_export(opt_path)
+                # the lattice thermal conductivity the zT calculation takes. RTA
+                # exports the mesh option 2 selected; LBTE / Wigner export their
+                # production run (made at that mesh), each to its own file
+                mode = _prompt_treatment("Which treatment to export")
+                if mode is not None:
+                    phono3py_kappa_export(opt_path, mode=mode)
                 pause()
             case "q":
                 break
@@ -1202,7 +1257,8 @@ def phono3py_menu():
         if validate_opt_dir(last_opt_path):
             opt_path = last_opt_path
         else:
-            opt_path = parent_folder
+            # stage folders inside the working folder, as in the phonopy menu
+            opt_path = working_folder_opt_path(parent_folder)
         print("\n--- Phono3py Menu ---")
         print("1. Update path (optimised calc folder, or a working folder)")
         print(f"2. Harmonic inheritance status (what {PHON_DIR_NAME} provides)")
@@ -1217,7 +1273,7 @@ def phono3py_menu():
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
 
-        print(f"\nOptimised calc path = {opt_path}")
+        print(f"\n{_path_line(opt_path)}")
         # the harmonic supercell is what an inherited fc2 has to match, so show
         # up front whether there is a readable harmonic run to inherit from
         harmonic = harmonic_dim(opt_path)
@@ -1238,28 +1294,9 @@ def phono3py_menu():
         match choice:
             case "1":
                 print("Update path:")
-                new_path = get_file_path("Optimised calculation folder")
-                if validate_opt_dir(new_path, silent=False):
-                    last_opt_path = new_path
-                    parent_folder = Path(new_path).parent
-                    print(f"New optimised calculation folder selected: {new_path}")
-                elif os.path.isdir(new_path):
-                    # not an optimisation, but a real directory: take it as the
-                    # working folder and look for an optimisation inside it
-                    parent_folder = Path(new_path)
-                    found = find_opt_final(parent_folder)
-                    if validate_opt_dir(found):
-                        last_opt_path = found
-                        print(f"Working folder set. Optimisation found: {found}")
-                    else:
-                        last_opt_path = parent_folder
-                        print(
-                            f"Working folder set to {parent_folder}.\n"
-                            "No completed optimisation in it - phono3py folders "
-                            "will be created here."
-                        )
-                else:
-                    print(f"Not a directory: {new_path}")
+                chosen = prompt_working_path("phono3py folders")
+                if chosen:
+                    last_opt_path, parent_folder = chosen
                 pause()
             case "2":
                 print("Harmonic inheritance status:")
@@ -1274,7 +1311,7 @@ def phono3py_menu():
                 # the same sub-menu the phonopy menu offers, on the same folder:
                 # BORN belongs to the harmonic stage but is needed here, so it is
                 # reachable from both rather than duplicated or hunted for
-                phonopy_born_menu(opt_path, dry_run)
+                phonopy_born_menu(opt_path, dry_run, back_to="phono3py menu")
                 # a BORN made just now is only picked up by the phono3py folder
                 # if it is copied across, so offer that straight away
                 if (Path(opt_path).parent / PHON3PY_DIR_NAME).is_dir():
@@ -1364,7 +1401,7 @@ def analysis_plots_menu(opt_path):
         print("5. All plots (band + DOS + PDOS + band/DOS)")
         print("q. Back to analysis menu")
         print("\n(each plot also writes a CSV of its data)")
-        print(f"\nOptimised calc path = {opt_path}")
+        print(f"\n{_path_line(opt_path)}")
 
         choice = input("\nChoose a plot: ").strip().lower()
 
@@ -1420,7 +1457,7 @@ def analysis_thermo_menu(opt_path):
         print("2. QHA results summary (collate outputs + locate plots)")
         print("3. Lattice free energy vs T (E_lattice + vibrational F)")
         print("q. Back to analysis menu")
-        print(f"\nOptimised calc path = {opt_path}")
+        print(f"\n{_path_line(opt_path)}")
 
         choice = input("\nChoose an option: ").strip().lower()
 
@@ -1454,7 +1491,7 @@ def analysis_menu():
     # phonon post-processing steps (band/DOS/PDOS/thermal/irreps) read the
     # FORCE_SETS produced by the phonopy menu, so they share its optimised-calc
     # path auto-detection.
-    parent_folder = Path("./")
+    parent_folder = Path("./").resolve()
     last_opt_path = find_opt_final(parent_folder)
     opt_exists = False
     while True:
@@ -1464,10 +1501,12 @@ def analysis_menu():
             opt_path = last_opt_path
             opt_exists = True
         else:
-            opt_path = parent_folder
+            # reads the stage folders inside the working folder, where the
+            # phonopy menu creates them without an optimisation
+            opt_path = working_folder_opt_path(parent_folder)
             opt_exists = False
         print("\n--- Analysis Menu ---")
-        print("1. Update path to optimised calculation folder")
+        print("1. Update path (optimised calc folder, or a working folder)")
         print("2. Phonon plots (band / DOS / PDOS / band+DOS)")
         print("3. Thermodynamics (thermal properties / QHA results)")
         print("4. Irreducible representations")
@@ -1481,22 +1520,22 @@ def analysis_menu():
             # print path for reference
             print(f"\nDefault optimised calc path = {opt_path}")
         else:
-            print(f"\nNO OPTIMISED STRUCTURE FOUND IN SELECTED PATH {opt_path}")
-            print("PLEASE SELECT A FOLDER CONTAINING A COMPLETED OPTIMISATION.")
+            print(f"\nNO OPTIMISED STRUCTURE FOUND IN {parent_folder}")
+            print(
+                "Select a folder containing a completed optimisation (option 1), "
+                "or the working folder a no-optimisation phonon run used."
+            )
 
         choice = input("\nChoose analysis option: ").strip().lower()
 
         match choice:
             case "1":
-                print("Update path to optimised calculation folder:")
-                new_path = get_file_path("Optimised calculation folder")
-                if validate_opt_dir(new_path, silent=False):
-                    last_opt_path = new_path
-                    print("New optimisation calculation folder selected.")
-                else:
-                    print(
-                        "Error with optimised calculation folder. Please check your results."
-                    )
+                print("Update path:")
+                # same rule as the phonopy / phono3py menus, so a structure
+                # set up through the no-optimisation route can be analysed too
+                chosen = prompt_working_path("analysis outputs")
+                if chosen:
+                    last_opt_path, parent_folder = chosen
                 pause()
             case "2":
                 # band / DOS / PDOS / band+DOS plots (each also writes a CSV)
@@ -2264,8 +2303,9 @@ def workflow_phono3py_menu():
         print("1. Pair displacements + force calcs (needs harmonic FORCE_SETS)")
         print("2. Force constants (FORCES_FC3 -> fc2 / fc3)")
         print("3. q-point convergence sweep (RTA)")
-        print("4. Collect sweep, select converged mesh, export kappa(T)")
+        print("4. Collect RTA sweep, select converged mesh, export kappa(T)")
         print("5. Production run at the selected mesh (RTA / LBTE / Wigner)")
+        print("6. Export production kappa(T) (LBTE / Wigner)")
         print("q. Back to workflow menu")
         choice = input("\nChoose an option: ").strip().lower()
 
@@ -2321,18 +2361,12 @@ def workflow_phono3py_menu():
                 if parent_dir is None:
                     pause()
                     continue
-                print(
-                    "Sizes are for each structure's longest reciprocal axis; the "
-                    "other axes are scaled to its cell."
-                )
-                start = get_positive_int("Coarsest mesh (e.g. 8): ")
-                stop = get_positive_int("Densest mesh (e.g. 28): ")
-                step = get_positive_int("Step (e.g. 4; keep it even for one parity): ")
-                if stop < start:
-                    print("ERROR: the densest mesh must not be coarser than the coarsest.")
+                # the same prompt as the interactive sweep; each structure's
+                # meshes are scaled to its own cell at submission
+                sizes = _prompt_sweep_sizes()
+                if not sizes:
                     pause()
                     continue
-                sizes = list(range(start, stop + 1, step))
                 allow_no_nac = get_confirm(
                     "Run gapped structures that have no BORN file WITHOUT NAC? n "
                     "skips and lists them (y/n): "
@@ -2385,12 +2419,8 @@ def workflow_phono3py_menu():
                 if parent_dir is None:
                     pause()
                     continue
-                mode_choice = input(
-                    "Treatment: 1 RTA, 2 LBTE, 3 Wigner [1]: "
-                ).strip() or "1"
-                mode = {"1": "rta", "2": "lbte", "3": "wigner"}.get(mode_choice)
+                mode = _prompt_treatment()
                 if mode is None:
-                    print("ERROR: choose 1, 2 or 3.")
                     pause()
                     continue
                 if mode == "rta":
@@ -2419,6 +2449,23 @@ def workflow_phono3py_menu():
                     mesh_overrides=mesh_overrides,
                 )
                 pause()
+            case "6":
+                print("Batch export of production kappa(T)")
+                # RTA is exported by option 4 alongside its mesh selection;
+                # this is for the single LBTE / Wigner runs from option 5
+                parent_dir = get_valid_dir("Parent dir containing phono3py calcs")
+                if parent_dir is None:
+                    pause()
+                    continue
+                choice = input("Treatment: 1 LBTE, 2 Wigner [1]: ").strip() or "1"
+                mode = {"1": "lbte", "2": "wigner"}.get(choice)
+                if mode is None:
+                    print("ERROR: choose 1 or 2.")
+                    pause()
+                    continue
+                temp = get_float("Temperature for the summary column (K, e.g. 300): ")
+                workflow.batch_kappa_export(parent_dir, mode, temp)
+                pause()
             case "q":
                 break
             case _:
@@ -2427,11 +2474,12 @@ def workflow_phono3py_menu():
 
 
 def workflow_menu():
-    # The zT pipeline: convergence -> optimisation -> harmonic phonons (+ the
-    # dielectric run) must go in series, each waiting on the HPC jobs of the one
-    # before. After that it branches: phono3py (kappa_lattice) and the tensor
-    # stage need nothing from each other and run in parallel. AMSET then takes
-    # the values from both branches.
+    # The zT pipeline: convergence -> optimisation -> harmonic phonons must go
+    # in series, each waiting on the HPC jobs of the one before. The dielectric
+    # run only needs the phonon folder that 3's setup creates, so it is queued
+    # alongside the phonon force calcs rather than after them. After that it
+    # branches: phono3py (kappa_lattice) and the tensor stage need nothing from
+    # each other and run in parallel. AMSET then takes the values from both.
     while True:
         clear_screen()
         print("\n--- Workflow Menu (high-throughput) ---")
@@ -2439,6 +2487,7 @@ def workflow_menu():
         print("1. Batch convergence (CIFs / POSCARs / thresholds)")
         print("2. Batch optimisation (optimise / reoptimise / gas)")
         print("3. Batch phonons (displacements + forces / force constants)")
+        print(" Alongside 3 (submit once 3's setup has made the phonon folders):")
         print("4. Batch BORN / dielectric (submit / generate BORN)")
         print(" In parallel (after 3 and 4):")
         print("5. Branch A: batch phono3py (lattice thermal conductivity)")
@@ -2571,12 +2620,18 @@ def main_menu():
                 "  [a] auto  - detect mol/mat from each structure at submission "
                 "(default)"
             )
-            print("  [m] mol   - force molecular-crystal INCAR defaults")
-            print("  [t] mat   - force extended-material INCAR defaults")
+            print("  [mol]     - force molecular-crystal INCAR defaults")
+            print("  [mat]     - force extended-material INCAR defaults")
             print("  [d] Detect recommended mode from a structure file (preview)")
             print("  [Enter] Cancel")
             sub = input("Choose: ").strip().lower()
-            new_setting = {"a": "auto", "m": "mol", "t": "mat"}.get(sub)
+            # the mode names themselves are the keys; the old single letters
+            # (m = mol, t = mat) are still accepted for muscle memory
+            new_setting = {
+                "a": "auto", "auto": "auto",
+                "mol": "mol", "m": "mol",
+                "mat": "mat", "t": "mat",
+            }.get(sub)
             if new_setting:
                 struct_mode = new_setting
                 # propagate the choice to the single control point
@@ -2605,11 +2660,17 @@ def main_menu():
                 f"{magnetism.MAGNETISM_NAMES[current]} ({current})."
             )
             print("  [a] auto  - detect from composition (default)")
-            print("  [o] off   - force non-magnetic (ISPIN=1, no MAGMOM)")
-            print("  [n] on    - force spin-polarised (ISPIN=2 + MAGMOM)")
+            print("  [off]     - force non-magnetic (ISPIN=1, no MAGMOM)")
+            print("  [on]      - force spin-polarised (ISPIN=2 + MAGMOM)")
             print("  [Enter] Cancel")
             sub = input("Choose: ").strip().lower()
-            new_mag = {"a": "auto", "o": "off", "n": "on"}.get(sub)
+            # setting names as keys, as in the mode menu; the old letters
+            # (o = off, n = on) are still accepted
+            new_mag = {
+                "a": "auto", "auto": "auto",
+                "off": "off", "o": "off",
+                "on": "on", "n": "on",
+            }.get(sub)
             if new_mag:
                 magnetism.set_magnetism(new_mag)
                 print(

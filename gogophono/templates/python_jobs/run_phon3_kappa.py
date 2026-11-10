@@ -10,8 +10,9 @@
 # The meshes and the command to run them are read from the job config named on
 # the command line (kappa_job_<mode>.json), written by
 # gogophono.phono3py_calcs.phono3py_process.phono3py_kappa_submit - keeping the
-# phono3py version differences (v3 vs v4 command forms, RTA/LBTE/Wigner flags) in
-# the module that can be tested rather than in this script.
+# phono3py version differences (phono3py-load vs the older explicit form,
+# RTA/LBTE/Wigner flags) in the module that can be tested rather than in this
+# script.
 #
 #   python run_phon3_kappa.py kappa_job_rta.json [n_threads]
 #
@@ -70,8 +71,9 @@ def run_mesh(mesh, config, env):
 
     A mesh whose kappa file is already present is skipped, so the job (or a
     single array task) can be resubmitted after a timeout without repeating
-    finished work. The v3 command form is tried only if the primary one fails,
-    so a mixed cluster does not need configuring up front.
+    finished work. The primary form is phono3py-load; the explicit older form
+    (--fc2 --fc3 [--nac]) is tried only if that is missing or fails, so a mixed
+    cluster does not need configuring up front.
     """
     suffix = config.get("output_suffix")
     out_file = kappa_filename(mesh, suffix)
@@ -94,7 +96,13 @@ def run_mesh(mesh, config, env):
             + mesh_args
         )
         print("INFO: running {0}".format(" ".join(cmd)))
-        result = subprocess.run(cmd, env=env)
+        try:
+            result = subprocess.run(cmd, env=env)
+        except OSError:
+            # an install without this entry point (phono3py-load predates some
+            # clusters' modules) - move on to the next form instead of crashing
+            print("INFO: '{0}' is not available here.".format(cmd[0]))
+            continue
         if result.returncode == 0 and os.path.isfile(out_file):
             print("INFO: {0} written.".format(out_file))
             return True

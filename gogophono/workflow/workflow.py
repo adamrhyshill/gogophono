@@ -734,9 +734,12 @@ def batch_phono3py_setup(
     - FORCE_SETS is required (not just the displacements): without it the
       imaginary-mode check cannot run, and the check is the point of gating here.
     - Unstable structures are skipped and listed unless ``allow_unstable``.
-    - With ``skip_existing`` a structure already set up (phono3py_disp.yaml
-      present) is left alone, so re-running the batch never resubmits hundreds of
-      finished single points.
+    - With ``skip_existing`` a structure whose force calculations were already
+      queued (or have produced output) is left alone, so re-running the batch
+      never resubmits hundreds of single points. One that was only prepared - a
+      dry run, a refused submission, a crash between setup and submission - is
+      set up and submitted again (see
+      :func:`phono3py_process.forces_submission_state`).
     """
     override_map = override_map or {}
     say("Running batch phono3py setup + pair-displacement force submission")
@@ -758,10 +761,24 @@ def batch_phono3py_setup(
                 "constants' after the phonopy force calcs finish. SKIPPING"
             )
             continue
-        if skip_existing and (phon3 / "phono3py_disp.yaml").exists():
+        state = phono3py_process.forces_submission_state(phon3)
+        if skip_existing and state == "submitted":
             skipped += 1
-            print(f"{struct_dir.name}: phono3py already set up - SKIPPING")
+            print(f"{struct_dir.name}: phono3py force calcs already submitted - SKIPPING")
             continue
+        if skip_existing and state == "unknown":
+            # job scripts from before submissions were recorded, and no output
+            # yet: they may still be sitting in the queue, so do not double up
+            skipped += 1
+            print(
+                f"{struct_dir.name}: phono3py job scripts exist but there is no "
+                "record of their submission and no output yet - they may still "
+                "be queued. SKIPPING. If they were never submitted, delete "
+                f"{phon3 / 'phono3py_disp.yaml'} and re-run this step."
+            )
+            continue
+        if state == "prepared":
+            say(f"{struct_dir.name}: set up but never submitted - redoing")
         try:
             go_ahead, stability = phono3py_process.check_harmonic_stability(
                 opt_path, allow_unstable
@@ -1034,6 +1051,67 @@ def batch_kappa_collect(
     print(
         f"Kappa collection complete: {success} succeeded, "
         f"{skipped} skipped (no kappa files), {failed} failed."
+    )
+
+
+def batch_kappa_export(parent_dir, mode, temperature=300.0):
+    """Batch export of a production treatment's kappa_lattice(T) (LBTE / Wigner).
+
+    The RTA route goes through :func:`batch_kappa_collect`, which sweeps and
+    selects. LBTE and Wigner are single production runs at the RTA-selected
+    mesh, so there is nothing to collect: each structure with a run of this
+    treatment gets kappa_lattice_vs_T_<mode>.csv written (see
+    :func:`phono3py_process.phono3py_kappa_export`), and one summary row per
+    structure goes into ``kappa_summary_<mode>.csv`` under ``parent_dir``.
+    """
+    name = phono3py_process.TRANSPORT_NAMES.get(mode, mode)
+    say(f"Running batch kappa export ({name})")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    rows = []
+    success, failed, skipped = 0, 0, 0
+    for struct_dir in progress(struct_dirs):
+        phon3 = struct_dir / PHON3PY_DIR_NAME
+        if not phono3py_process._kappa_files(phon3, mode):
+            skipped += 1
+            continue
+        say(f"Running path {struct_dir}")
+        opt_path = find_opt_final(struct_dir)
+        try:
+            csv_path = phono3py_process.phono3py_kappa_export(opt_path, mode=mode)
+            if csv_path is None:
+                failed += 1
+                continue
+            selection = phono3py_process.read_kappa_selection(opt_path, "rta") or {}
+            rows.append(
+                {
+                    "structure": struct_dir.name,
+                    "rta_selected_mesh": "x".join(
+                        str(n) for n in selection.get("mesh") or []
+                    ),
+                    "rta_converged": selection.get("converged"),
+                    f"kappa_iso_{temperature:g}K": _kappa_at(csv_path, temperature),
+                    "born": phonopy_process.born_status(opt_path)[0],
+                }
+            )
+            success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {exc}")
+
+    if rows:
+        label = phono3py_process._kappa_label(mode)
+        summary = Path(parent_dir) / f"kappa_summary{label}.csv"
+        with open(summary, "w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"\nSummary written to {summary}.")
+    print(
+        f"Kappa export complete: {success} succeeded, "
+        f"{skipped} skipped (no {name} runs), {failed} failed."
     )
 
 

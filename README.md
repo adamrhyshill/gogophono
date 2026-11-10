@@ -1,6 +1,15 @@
 # gogophono
 
-Workflow tool for setting up phonon calculations with a command-line interface.
+An interactive command-line tool for setting up, submitting and analysing VASP
+phonon calculations on HPC clusters. It covers k-point/ENCUT convergence,
+structure optimisation, harmonic phonons (phonopy), lattice thermal conductivity
+(phono3py), and the Born-charge/dielectric run that both need for polar
+materials. Every stage runs one structure at a time from its own menu, or as a
+batch over a folder of structures from the Workflow menu.
+
+The end goal is the thermoelectric figure of merit, zT: lattice thermal
+conductivity from phono3py, combined with electronic transport from AMSET. The
+AMSET and tensor stages are still being built (see [Status](#status)).
 
 ## Installation
 
@@ -8,14 +17,190 @@ Workflow tool for setting up phonon calculations with a command-line interface.
 pip install -e .
 ```
 
-## Usage
+This installs two commands:
 
-Once installed, launch the interactive menu with:
+| Command         | What it does                                          |
+| --------------- | ----------------------------------------------------- |
+| `gogophono`     | the interactive menu                                  |
+| `gogophono-cif` | stand-alone CIF tidying/conversion from the shell     |
 
-```bash
-gogophono
+Python 3.10 or newer is required. phonopy and phono3py are installed as
+dependencies, but on a cluster the job scripts use whichever versions the
+configured anaconda module provides (see [phonopy / phono3py versions](#phonopy--phono3py-versions)).
+
+## Configuring your cluster
+
+The first run copies the packaged `workflow_config.yaml` to
+`~/.config/gogophono/workflow_config.yaml`. Edit that copy, not the one in the
+package. Any key you leave out falls back to the packaged default, so newly
+added settings reach existing installs.
+
+Each top-level entry describes one system: scheduler type, account, partition,
+modules, executables, POTCAR directory and (optionally) a `resources:` block
+for auto-sizing jobs. The system is chosen from the **hostname**: an entry is
+used when its name matches a dot-separated part of the hostname (for example
+`csf3` in `login1.csf3.example.ac.uk`). ARCHER2's login and compute nodes are
+recognised as well.
+
+`csf3`, `csf4` and `ARCHER` are ready to use. `GENERIC_SLURM` and
+`GENERIC_SGE` are templates for a new system:
+
+1. Copy one of them in your config file.
+2. Rename the copy to a part of your cluster's hostname.
+3. Fill in the account, partition, modules, executables and `pot_dir`.
+4. Optionally, add a `resources:` block with your node specifications (see the
+   `csf4` entry for the fields).
+
+If no entry matches the hostname, gogophono stops with an error that lists the
+available systems when it first writes a job script.
+
+User-editable INCAR templates are copied to
+`~/.config/gogophono/templates/vasp_inputs/` the same way. Edit them there.
+
+## The pipeline
+
+Each structure gets its own folder, and every stage creates its subfolder
+inside it:
+
+```
+<structure>/
+    0_convergence_test/          k-point and ENCUT convergence
+    1_structure_optimisation/    relaxation (reoptimisations: 1A_, 1B_, ...)
+    2_phonopy_calcs/             harmonic phonons: displacements, FORCE_SETS,
+        born_calc/               force constants, BORN
+    3_phono3py_calcs/            third-order force constants and kappa runs
+    4_amset_calcs/               electronic transport (in progress)
+    qha_calcs/                   optional quasi-harmonic volumes
+    analysis/
+        phonons/                 bands, DOS, thermal properties, POP frequency
+        qha/                     E-V curve, QHA summary, Grueneisen
+        lattice_thermal/         kappa convergence, kappa_lattice_vs_T*.csv
+        transport/, zt/          (in progress)
 ```
 
-This starts the main menu (`gogophono.main:main`), from which you can drive
-the convergence, optimisation, phonopy, phono3py, amset, tools, and workflow
-steps.
+The stages run in this order:
+
+1. **Convergence**, then **optimisation**. In series: each waits for the
+   previous stage's jobs to finish.
+2. **Harmonic phonons**: displaced supercells, then force calculations, then
+   `FORCE_SETS` and force constants.
+3. **BORN / dielectric**. Needed for any gapped (polar) material, because NAC
+   (the non-analytical correction behind LO-TO splitting) is built from it. It
+   only needs the phonon folder from step 2's setup, so submit it alongside
+   the force calculations.
+4. Two branches, which can run in parallel:
+   - **phono3py**: pair displacements, then force calculations, then `fc3.hdf5`
+     (`fc2.hdf5` is taken from step 2, not recomputed). Then a q-point
+     convergence sweep, mesh selection, and `kappa_lattice` against
+     temperature.
+   - **Tensors** (band gap, deformation potentials, elastic constants), for
+     AMSET. In progress.
+5. **AMSET and zT**, combining both branches. In progress.
+
+Notes on the phono3py branch:
+
+- **Unstable structures are stopped by default.** Structures with imaginary
+  harmonic modes are refused before any pair displacements are made, because
+  phono3py drops those modes from kappa. You can override this, for example
+  for a high-symmetry phase you are studying on purpose.
+- **NAC needs the BORN file.** Gapped materials need it before conductivity
+  runs will start. Metals are exempt.
+- **Choose the mesh with an RTA sweep.** The sweep keeps all meshes odd or all
+  even, because the two sample the region around Gamma differently. A mesh is
+  selected when it is within tolerance of every denser mesh, at every
+  temperature you ask for.
+- **Run LBTE and Wigner once, at the selected mesh.** Each method writes its
+  own file:
+
+  | Method | kappa vs T file                  |
+  | ------ | -------------------------------- |
+  | RTA    | `kappa_lattice_vs_T.csv`         |
+  | LBTE   | `kappa_lattice_vs_T_lbte.csv`    |
+  | Wigner | `kappa_lattice_vs_T_wigner.csv`  |
+
+## Using the menus
+
+Run `gogophono` from the structure's folder. The optimisation menu reads
+`0_convergence_test` there. The phonopy, phono3py and analysis menus pick up
+the latest completed optimisation by themselves; option 1 points any of them
+somewhere else. With no optimisation (phonons straight from a POSCAR, with a
+warning), the working folder is treated as the structure folder:
+`2_phonopy_calcs/` and the later stage folders are created inside it.
+
+| Menu         | Contents                                                              |
+| ------------ | --------------------------------------------------------------------- |
+| Convergence  | set up, check, plot, resume, export                                   |
+| Optimisation | set up, check, reoptimise, restart, diagnostics                       |
+| Phonopy      | symmetry, force generation, stability check, BORN/POP, QHA            |
+| Phono3py     | inheritance status, fc3 force generation, BORN, thermal conductivity  |
+| Analysis     | band/DOS plots, thermodynamics, irreps, Grueneisen, lattice energies, polymorph comparison |
+| Tools        | input-file checks, file conversion, CIF tidying, structure inspection, cleanup |
+| Workflow     | batch versions of every stage over a parent folder of structures, plus progress, summary and cleanup |
+
+The main menu also sets three options that apply everywhere:
+
+- **Operation mode**: `auto` / `mol` / `mat`. This chooses between
+  molecular-crystal and extended-material INCAR defaults. `auto` detects it
+  per structure.
+- **Magnetism**: `auto` / `off` / `on`.
+- **Output**: verbose or silent.
+
+The phonopy, phono3py and batch menus have a **dry-run** option. It writes
+every input and job script but submits nothing, so you can inspect a setup
+before using HPC time.
+
+**Job resources.** Every submission asks whether to auto-configure them.
+
+| Job type                    | What auto-configure requests                              |
+| --------------------------- | --------------------------------------------------------- |
+| VASP jobs                   | cores and nodes sized from the atom count and the system's `resources:` block |
+| phono3py conductivity runs  | one whole node, every core as an OpenMP thread (their memory depends on the q-mesh, not the atom count) |
+
+**Batch steps can be re-run as jobs finish.** Each one picks up only the
+structures that are ready for it. Structures that are already done, or whose
+jobs have been queued, are skipped. A phono3py setup that was only prepared
+(a dry run, or a refused submission) is redone on the next pass.
+
+## phonopy / phono3py versions
+
+Both v3-era and newer installs are supported. gogophono picks the right
+commands at run time:
+
+| Package  | Setup steps                                  | Post-processing |
+| -------- | -------------------------------------------- | --------------- |
+| phonopy  | `phonopy-init` where it exists, else `phonopy` | `phonopy-load`, with `--nac` added only where the version still takes it |
+| phono3py | `phono3py-init` where it exists, else `phono3py` | see below      |
+
+phono3py force constants and conductivity runs:
+
+- **Default:** `phono3py-load`. It reads the inherited `fc2.hdf5`, `fc3.hdf5`
+  and the BORN file by itself.
+- **Older installs without `phono3py-load`:** the explicit command the manual
+  workflow used, `phono3py --fc2 --fc3 -c POSCAR --dim ... [--dim-fc2 ...]
+  [--nac]`.
+
+The conductivity job tries each form in turn, so a cluster module of either
+age works without configuration.
+
+The Wigner method needs the separate
+[phono3py-wte](https://github.com/MSimoncelli/phono3py-wte) plugin on phono3py
+v4. Older versions use the built-in `--wigner` option.
+
+## Status
+
+| Part                                                   | State                      |
+| ------------------------------------------------------ | -------------------------- |
+| Convergence, optimisation, phonopy, QHA, BORN/POP, phono3py | working                |
+| Batch versions of all of the above                     | working                    |
+| AMSET menu and the batch tensor and AMSET stages       | placeholders, being built  |
+| zT plots                                               | not yet implemented        |
+| Phono3py lifetime / JDOS options                       | placeholders               |
+
+## Tests
+
+```bash
+python -m unittest discover -s tests
+```
+
+The tests mock every VASP, phonopy, phono3py and scheduler call, so they run
+anywhere. No cluster or VASP licence is needed.

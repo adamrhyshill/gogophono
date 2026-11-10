@@ -369,7 +369,8 @@ def _submit_array_jobs(
     ``<sub_stem>.sub`` it always did; otherwise ``<sub_stem>_partKofN.sub``
     files, each covering its own slice of the tasks and sharing the
     concurrency cap. Returns the list of job-script paths, or None if a script
-    could not be written.
+    could not be written or the scheduler refused one of them (a dry run counts
+    as success: the scripts are written and nothing was refused).
     """
     limit = hpc.max_array_size()
     chunks = hpc.array_chunks(n_tasks, limit, throttle)
@@ -405,8 +406,11 @@ def _submit_array_jobs(
             "Raise hpc.max_array_size in workflow_config.yaml if this cluster "
             "allows bigger arrays."
         )
-    for path in paths:
-        _submit_or_dry(path, dry_run)
+    # every part is submitted even if an earlier one was refused, so the
+    # scheduler's reasons are all reported in one go
+    results = [_submit_or_dry(path, dry_run) for path in paths]
+    if any(result is False for result in results):
+        return None
     return paths
 
 
@@ -415,12 +419,13 @@ def _submit_or_dry(sub_job_path, dry_run):
 
     Dry-run leaves all the prepared inputs (folders, INCAR/KPOINTS, job scripts,
     displacements) in place for inspection but never queues anything, so a setup
-    can be validated without spending HPC time.
+    can be validated without spending HPC time. Returns False when a real
+    submission was refused, True otherwise.
     """
     if dry_run:
         print(f"[DRY RUN] prepared but not submitted: {sub_job_path}")
-    else:
-        hpc.submit_job(sub_job_path)
+        return True
+    return hpc.submit_job(sub_job_path) is not False
 
 
 def phonopy_forces_submit(
@@ -629,6 +634,26 @@ def phonopy_force_sets(opt_folder_path):
 def _phon_folder(opt_folder_path):
     """The 2_phonopy_calcs folder that sits alongside the optimisation folder."""
     return Path(Path(opt_folder_path).parent / PHON_DIR_NAME)
+
+
+# Where a structure's first optimisation lives (opt_process.opt_setup).
+OPT_DIR_NAME = "1_structure_optimisation"
+
+
+def working_folder_opt_path(working_folder):
+    """Stand-in optimisation path for a structure folder with no optimisation.
+
+    Every stage places its folder alongside the optimisation (opt_path.parent /
+    2_phonopy_calcs, ...). With no optimisation the menus used to pass the
+    working folder itself, which put those folders one level UP - beside the
+    structure folder instead of inside it. Pointing at where the optimisation
+    would be (<working>/1_structure_optimisation) puts them inside the working
+    folder, next to where the optimisation will go if one is run later. The
+    path need not exist: the no-optimisation routes never read from it, and
+    the readers that might (band gap, KPOINTS) treat a missing folder as
+    "nothing there".
+    """
+    return Path(working_folder) / OPT_DIR_NAME
 
 
 def _analysis_folder(opt_folder_path, subfolder=None):

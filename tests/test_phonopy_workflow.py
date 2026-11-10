@@ -216,6 +216,37 @@ class BatchPhonopySetupTests(unittest.TestCase):
         self.assertEqual([dry for _o, dry in self.submit_calls], [True])
 
 
+class NoOptimisationFolderTests(unittest.TestCase):
+    """Without an optimisation, stage folders go INSIDE the working folder."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.work = self.tmp / "STO"
+        self.work.mkdir()
+        (self.work / "POSCAR").write_text("poscar\n", encoding="utf-8")
+
+    def test_the_stand_in_path_sits_inside_the_working_folder(self):
+        opt = phonopy_process.working_folder_opt_path(self.work)
+        self.assertEqual(phonopy_process._phon_folder(opt), self.work / "2_phonopy_calcs")
+
+    def test_phonopy_setup_builds_the_phonon_folder_inside_it(self):
+        # it used to land beside the working folder (tmp/2_phonopy_calcs)
+        opt = phonopy_process.working_folder_opt_path(self.work)
+        with mock.patch.object(
+            phonopy_process, "get_file_path", return_value=self.work / "POSCAR"
+        ), mock.patch.object(
+            phonopy_process, "validate_file", return_value=True
+        ), mock.patch.object(
+            phonopy_process.vp, "create_potcar", return_value=True
+        ), mock.patch.object(phonopy_process, "_run_displacements", return_value=None):
+            phonopy_process.phonopy_setup([2, 2, 2], opt, False)
+        self.assertTrue((self.work / "2_phonopy_calcs" / "POSCAR").is_file())
+        self.assertFalse((self.tmp / "2_phonopy_calcs").exists())
+        # the stand-in optimisation folder itself is never created
+        self.assertFalse(opt.exists())
+
+
 class LoadSupercellOverridesTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
