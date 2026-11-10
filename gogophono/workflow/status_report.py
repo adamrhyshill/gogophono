@@ -181,6 +181,10 @@ def convergence_total(conv_dir):
         b_v, b_norm = vp.get_reciprocal_lattice_vectors_from_poscar(str(poscar))
         k_max, k_min = max(_KSPACING_MAX_MIN), min(_KSPACING_MAX_MIN)
         kpt_meshes = vp.generate_kpoint_meshes(b_v, b_norm, k_max, k_min)
+        # run_conv.py skips meshes too coarse for the tetrahedron method
+        kpt_meshes, _ = vp.drop_tetrahedron_unsafe_meshes(
+            kpt_meshes, poscar, conv_dir / "INCAR"
+        )
 
         # cutoffs are swept at the first k-mesh, then k-meshes at the first cutoff
         n_tests = n_cutoffs + len(kpt_meshes) - 1

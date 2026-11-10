@@ -3,6 +3,7 @@ import re
 import os
 import numpy as np
 import shutil
+import warnings
 import argparse
 from pathlib import Path
 from gogophono.io_menu.file_validation import validate_file
@@ -967,6 +968,65 @@ def generate_kpoint_meshes(b_v, b_norm, k_spacing_max, k_spacing_min, eq_tol=1.0
         kpt_meshes[i] = (n1, n2, n3, (n1 * n2 * n3) / bz_vol)
 
     return kpt_meshes
+
+
+# VASP's tetrahedron methods (ISMEAR = -4 / -5) abort with "Tetrahedron method
+# fails for NKPT<4" when the irreducible wedge of the mesh holds fewer than four
+# k-points. High-symmetry cells hit this on the coarsest convergence meshes -
+# primitive fcc Si on Gamma-centred 2x2x2 has only 3 (Gamma, X, L).
+TETRAHEDRON_ISMEARS = (-4, -5)
+TETRAHEDRON_MIN_KPOINTS = 4
+
+
+def count_irreducible_kpoints(poscar_path, mesh):
+    """Irreducible k-points of a Gamma-centred ``mesh`` (VASP's NKPT).
+
+    Uses spglib with time-reversal symmetry, as VASP does. Magnetic moments are
+    ignored, so for a cell whose MAGMOM lowers the symmetry this is a lower
+    bound. Returns None when spglib is unavailable or the POSCAR cannot be read.
+    """
+    try:
+        import spglib
+        from ase.io import read
+    except ImportError:
+        return None
+    try:
+        atoms = read(str(poscar_path), format="vasp")
+        cell = (atoms.cell.array, atoms.get_scaled_positions(), atoms.numbers)
+        # spglib 2.x warns about its legacy error handling on every call
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            mapping, _ = spglib.get_ir_reciprocal_mesh(
+                [int(n) for n in mesh], cell, is_shift=[0, 0, 0]
+            )
+    except Exception:
+        return None
+    return int(len(np.unique(mapping)))
+
+
+def drop_tetrahedron_unsafe_meshes(kpt_meshes, poscar_path, incar_path):
+    """Remove k-meshes too coarse for a tetrahedron-method (ISMEAR -4/-5) run.
+
+    ``kpt_meshes`` are ``(n1, n2, n3, rho)`` tuples from
+    :func:`generate_kpoint_meshes`. When the INCAR does not use the tetrahedron
+    method, or the irreducible count cannot be computed, every mesh is kept.
+    Returns ``(kept, dropped)`` so callers can report what was skipped.
+    """
+    try:
+        ismear = parse_incar(incar_path).get("ISMEAR")
+    except OSError:
+        return list(kpt_meshes), []
+    if ismear not in TETRAHEDRON_ISMEARS:
+        return list(kpt_meshes), []
+
+    kept, dropped = [], []
+    for mesh in kpt_meshes:
+        n_irr = count_irreducible_kpoints(poscar_path, mesh[:3])
+        if n_irr is not None and n_irr < TETRAHEDRON_MIN_KPOINTS:
+            dropped.append(mesh)
+        else:
+            kept.append(mesh)
+    return kept, dropped
 
 
 def write_k_points(path, k_points, name):
