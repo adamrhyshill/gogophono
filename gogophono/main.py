@@ -200,6 +200,25 @@ def get_confirm(prompt):
             print("Invalid input. Please enter 'y' or 'n'.")
 
 
+def prompt_born_method():
+    """Ask how the dielectric/Born-charge run is computed; Enter means auto.
+
+    Auto picks DFPT (LEPSILON) unless the INCAR uses a hybrid functional, where
+    VASP's DFPT is unsupported and finite field (LCALCEPS) is used instead (see
+    phonopy_process.born_auto_method). The forced choices are for overrides.
+    """
+    choices = {"": "auto", "a": "auto", "d": "lepsilon", "f": "lcalceps"}
+    while True:
+        response = input(
+            "Dielectric method: [a]uto (recommended - DFPT, or finite field for "
+            "hybrids), force [d]FPT/LEPSILON, force [f]inite field/LCALCEPS "
+            "(Enter = auto): "
+        ).strip().lower()
+        if response in choices:
+            return choices[response]
+        print("Invalid input. Please enter 'a', 'd' or 'f'.")
+
+
 def check_mode_recommendation(struct_path):
     """Report the mol/mat mode recommended for ``struct_path`` (a preview only).
 
@@ -667,15 +686,8 @@ def phonopy_born_menu(opt_path, dry_run=False, back_to="phonopy menu"):
             case "2":
                 print("Submit BORN/dielectric calculation:")
                 # separate static run for the dielectric tensor and Born effective
-                # charges. DFPT (LEPSILON) is the cheaper default; the finite-field
-                # (LCALCEPS) route is the fallback for the cases it cannot do
-                if get_confirm(
-                    "Use DFPT (LEPSILON)? n selects finite field (LCALCEPS), "
-                    "which is slower but works where DFPT fails (y/n): "
-                ):
-                    method = "lepsilon"
-                else:
-                    method = "lcalceps"
+                # charges; auto picks the method from the INCAR's functional
+                method = prompt_born_method()
                 resources = prompt_job_resources()
                 phonopy_born_submit(opt_path, resources, dry_run, method)
                 pause()
@@ -2174,15 +2186,9 @@ def workflow_born_menu():
                 if parent_dir is None:
                     pause()
                     continue
-                # DFPT (LEPSILON) is the cheaper default; finite field (LCALCEPS)
-                # is the fallback where DFPT fails
-                if get_confirm(
-                    "Use DFPT (LEPSILON)? n selects finite field (LCALCEPS), "
-                    "slower but more robust (y/n): "
-                ):
-                    method = "lepsilon"
-                else:
-                    method = "lcalceps"
+                # auto resolves per structure, so a batch mixing hybrid and
+                # semi-local INCARs gets the right method for each
+                method = prompt_born_method()
                 dry_run = get_confirm(
                     "Dry run (prepare inputs but do NOT submit)? (y/n): "
                 )

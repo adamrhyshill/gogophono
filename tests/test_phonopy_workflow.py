@@ -763,8 +763,9 @@ class BornSubmitTests(unittest.TestCase):
         incar = vasp_parse.parse_incar(self.born_dir / "INCAR")
         self.assertEqual(str(incar["IBRION"]), "8")
         self.assertEqual(str(incar["NSW"]), "1")
-        # ISIF=2: fixed cell - ISIF>=3 would turn it into an elastic run
-        self.assertEqual(str(incar["ISIF"]), "2")
+        # ISIF=3: DFPT has no strain perturbation, so this strains nothing - it
+        # only adds the internal-strain tensor for the ionic piezo term
+        self.assertEqual(str(incar["ISIF"]), "3")
         self.assertNotIn("POTIM", incar)
 
     def test_finite_field_uses_finite_differences_for_the_ions(self):
@@ -773,6 +774,9 @@ class BornSubmitTests(unittest.TestCase):
         self.assertEqual(str(incar["IBRION"]), "6")
         self.assertEqual(str(incar["NFREE"]), "2")
         self.assertEqual(float(incar["POTIM"]), 0.015)
+        # ISIF>=3 under finite differences would add strained cells (an
+        # elastic run), so the cell stays fixed here
+        self.assertEqual(str(incar["ISIF"]), "2")
 
     def test_vdw_corrections_rule_out_dfpt_for_the_ions(self):
         # VASP does not support IBRION 7/8 with IVDW (the molecular template)
@@ -799,16 +803,157 @@ class BornSubmitTests(unittest.TestCase):
 
         self.assertFalse(self.born_dir.exists())
 
-    def test_template_without_lepsilon_is_refused(self):
-        # incar_change only replaces tags, so a template that dropped LEPSILON
-        # would quietly run an ordinary static calc and produce an empty BORN
-        _write(self.phon / "INCAR", "ENCUT=520\nIBRION=-1\nNSW=0\nLREAL=Auto\n")
+    def test_template_without_method_tags_gets_them_added(self):
+        # a user's template copy predating LCALCEPS (or one that dropped
+        # LEPSILON) must still yield a dielectric run, not a plain static calc
+        _write(self.phon / "INCAR", "ENCUT=520\nIBRION=-1\nNSW=0\n")
 
+        self._submit(method="lcalceps")
+
+        incar = vasp_parse.parse_incar(self.born_dir / "INCAR")
+        self.assertEqual(incar["LCALCEPS"], ".TRUE.")
+        self.assertEqual(incar["LEPSILON"], ".FALSE.")
+        self.assertEqual(incar["LREAL"], ".FALSE.")
+        # and the run is prepared for the queue as normal
+        self.assertTrue((self.born_dir / "phonopy_born_VASP.sub").exists())
+
+    def _with_gap(self, gap):
+        patcher = mock.patch.object(
+            phonopy_process.vp,
+            "get_band_gap_from_dir",
+            lambda path: None if gap is None else (gap, 0.0, gap),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_auto_picks_dfpt_for_a_semilocal_functional(self):
+        self._submit(method="auto")
+        incar = vasp_parse.parse_incar(self.born_dir / "INCAR")
+        self.assertEqual(incar["LEPSILON"], ".TRUE.")
+        self.assertEqual(incar["LCALCEPS"], ".FALSE.")
+
+    def test_auto_picks_finite_field_for_a_hybrid(self):
+        # VASP's DFPT does not support hybrid functionals
+        _write(
+            self.phon / "INCAR",
+            "ENCUT=520\nLHFCALC=.TRUE.\nLEPSILON=.FALSE.\nLCALCEPS=.FALSE.\n"
+            "IBRION=-1\nNSW=0\n",
+        )
+        self._submit(method="auto")
+        incar = vasp_parse.parse_incar(self.born_dir / "INCAR")
+        self.assertEqual(incar["LCALCEPS"], ".TRUE.")
+        self.assertEqual(incar["LEPSILON"], ".FALSE.")
+
+    def test_auto_picks_finite_field_for_a_metagga(self):
+        # VASP's DFPT is limited to LDA/GGA
+        _write(
+            self.phon / "INCAR",
+            "ENCUT=520\nMETAGGA=R2SCAN\nLEPSILON=.FALSE.\nLCALCEPS=.FALSE.\n"
+            "IBRION=-1\nNSW=0\n",
+        )
+        self._submit(method="auto")
+        incar = vasp_parse.parse_incar(self.born_dir / "INCAR")
+        self.assertEqual(incar["LCALCEPS"], ".TRUE.")
+        self.assertEqual(str(incar["IBRION"]), "6")
+
+    def test_metagga_none_is_still_gga(self):
+        self.assertEqual(
+            phonopy_process.born_auto_method({"METAGGA": "NONE"})[0], "lepsilon"
+        )
+
+    def test_auto_does_not_switch_method_for_a_small_gap(self):
+        # finite field is more fragile (Zener breakdown) at small gaps, not less
+        self._with_gap(0.3)
+        self._submit(method="auto")
+        incar = vasp_parse.parse_incar(self.born_dir / "INCAR")
+        self.assertEqual(incar["LEPSILON"], ".TRUE.")
+
+    def test_small_gap_densifies_the_kmesh_keeping_the_scheme(self):
+        _write(self.opt_dir / "KPOINTS", "Auto\n0\nGamma\n8 8 5\n0 0 0\n")
+        self._with_gap(0.3)
         self._submit()
+        lines = (self.born_dir / "KPOINTS").read_text().splitlines()
+        self.assertEqual(lines[2], "Gamma")
+        self.assertEqual(lines[3].split(), ["12", "12", "9"])
+        # re-submitting starts again from the optimisation mesh, not compounding
+        self._submit()
+        lines = (self.born_dir / "KPOINTS").read_text().splitlines()
+        self.assertEqual(lines[3].split(), ["12", "12", "9"])
 
-        self.assertNotIn("LEPSILON", vasp_parse.parse_incar(self.born_dir / "INCAR"))
-        # nothing was prepared for the queue
-        self.assertFalse((self.born_dir / "phonopy_born_VASP.sub").exists())
+    def test_wide_gap_keeps_the_optimisation_kmesh(self):
+        _write(self.opt_dir / "KPOINTS", "Auto\n0\nGamma\n8 8 5\n0 0 0\n")
+        self._with_gap(4.9)
+        self._submit()
+        lines = (self.born_dir / "KPOINTS").read_text().splitlines()
+        self.assertEqual(lines[3].split(), ["8", "8", "5"])
+
+    def _real_poscar(self, a=5.4):
+        _write(
+            self.phon / "POSCAR",
+            f"Si\n1.0\n{a} 0 0\n0 {a} 0\n0 0 {a}\nSi\n1\nDirect\n0 0 0\n",
+        )
+
+    def test_finite_field_gamma_centres_the_mesh(self):
+        # PEAD needs Gamma in the mesh; an even Monkhorst-Pack mesh misses it
+        _write(self.opt_dir / "KPOINTS", "Auto\n0\nMonkhorst-Pack\n8 8 8\n0 0 0\n")
+        self._real_poscar()
+        self._with_gap(4.0)
+        self._submit(method="lcalceps")
+        lines = (self.born_dir / "KPOINTS").read_text().splitlines()
+        self.assertEqual(lines[2], "Gamma")
+        self.assertEqual(lines[3].split(), ["8", "8", "8"])
+
+    def test_dfpt_keeps_the_monkhorst_pack_mesh(self):
+        _write(self.opt_dir / "KPOINTS", "Auto\n0\nMonkhorst-Pack\n8 8 8\n0 0 0\n")
+        self._with_gap(4.0)
+        self._submit(method="lepsilon")
+        lines = (self.born_dir / "KPOINTS").read_text().splitlines()
+        self.assertEqual(lines[2], "Monkhorst-Pack")
+
+    def test_finite_field_is_sized_below_the_zener_limit(self):
+        # E < E_gap / (10 |a| N) = 1.0 / (10 * 5.4 * 8) = 0.00231 eV/A, below
+        # VASP's 0.01 default, so a smaller field is written
+        _write(self.opt_dir / "KPOINTS", "Auto\n0\nGamma\n8 8 8\n0 0 0\n")
+        self._real_poscar()
+        self._with_gap(1.0)
+        self._submit(method="lcalceps")
+        incar = vasp_parse.parse_incar(self.born_dir / "INCAR")
+        self.assertEqual(incar["EFIELD_PEAD"], [0.0023, 0.0023, 0.0023])
+
+    def test_wide_gap_keeps_vasps_default_field(self):
+        # 20 / (10 * 5.4 * 2) = 0.185 eV/A - the default 0.01 is already safe
+        _write(self.opt_dir / "KPOINTS", "Auto\n0\nGamma\n2 2 2\n0 0 0\n")
+        self._real_poscar()
+        self._with_gap(20.0)
+        self._submit(method="lcalceps")
+        incar = vasp_parse.parse_incar(self.born_dir / "INCAR")
+        self.assertNotIn("EFIELD_PEAD", incar)
+
+    def test_finite_field_sets_ediff_but_dfpt_keeps_the_template_value(self):
+        # PEAD converges to EDIFF/100: the template's 1E-08 would ask for 1E-10
+        _write(
+            self.phon / "INCAR",
+            "ENCUT=520\nEDIFF=1E-08\nLEPSILON=.FALSE.\nLCALCEPS=.FALSE.\n"
+            "IBRION=-1\nNSW=0\n",
+        )
+        self._submit(method="lcalceps")
+        self.assertAlmostEqual(
+            float(vasp_parse.parse_incar(self.born_dir / "INCAR")["EDIFF"]), 1e-6
+        )
+        self._submit(method="lepsilon")
+        self.assertAlmostEqual(
+            float(vasp_parse.parse_incar(self.born_dir / "INCAR")["EDIFF"]), 1e-8
+        )
+
+    def test_safe_efield_uses_the_worst_axis(self):
+        # the longest |a_i| * N_i sets the limit
+        limit = phonopy_process.safe_efield_pead(1.0, [4.0, 4.0, 10.0], [8, 8, 4])
+        self.assertAlmostEqual(limit, 1.0 / (10 * 40.0))
+
+    def test_densify_kmesh_keeps_parity_and_vacuum_axes(self):
+        self.assertEqual(phonopy_process.densify_kmesh([8, 8, 8]), [12, 12, 12])
+        # odd stays odd (Gamma-containing), even stays even, 1 stays 1
+        self.assertEqual(phonopy_process.densify_kmesh([3, 6, 1]), [5, 10, 1])
 
     def test_kpoints_fall_back_to_the_phonopy_folder(self):
         # no optimisation to inherit from (the manual-POSCAR path)

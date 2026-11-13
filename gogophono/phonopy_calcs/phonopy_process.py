@@ -1647,12 +1647,25 @@ def phonopy_irreps(opt_folder_path, qpoint=(0, 0, 0)):
 #   lepsilon  DFPT (density functional perturbation theory) - the default, and the
 #             cheaper of the two.
 #   lcalceps  finite electric field (PEAD). The fallback for the cases DFPT will
-#             not do: it works where the linear-response solver fails to converge
-#             or is unsupported for the functional/pseudopotential in use.
+#             not do - VASP's DFPT is limited to LDA/GGA, so hybrids (LHFCALC)
+#             and meta-GGAs (METAGGA) - or where its linear-response solver fails.
+#
+# VASP's DFPT only treats q = 0 (Gamma) perturbations. That is all this run
+# needs: the Born charges, epsilon_inf and the ionic dielectric/piezo terms are
+# Gamma-point quantities. Phonons at finite q come from phonopy's supercells.
+#   auto      choose per structure from its INCAR (see :func:`born_auto_method`).
+#
+# The band gap is deliberately NOT a reason to switch to lcalceps: the finite
+# field must satisfy e|E . a_i| < E_gap / (10 N_i) or the electrons tunnel
+# across the gap (Zener breakdown; see safe_efield_pead), so a small gap makes
+# PEAD *more* fragile, not less. The small-gap remedy is a denser k-mesh (see
+# SMALL_GAP_KMESH_FACTOR). When lcalceps is used, the mesh is Gamma-centred and
+# EFIELD_PEAD sized to the gap automatically (see _prepare_pead).
 #
 # VASP rejects having both switched on at once, so the chosen tag is set to .TRUE.
 # and the other forced to .FALSE.
 BORN_METHODS = ("lepsilon", "lcalceps")
+BORN_METHOD_AUTO = "auto"
 
 # This one run is the structure's ONLY dielectric calculation, so the ions are
 # moved as well (IBRION 5-8): that adds the ionic contribution to the dielectric
@@ -1686,13 +1699,42 @@ def born_ibrion(method, incar):
             f"finite differences - DFPT ionic response is not available with "
             f"IVDW = {ivdw}",
         )
-    if str(incar.get("LHFCALC", ".FALSE.")).upper().strip(".") in ("TRUE", "T"):
+    beyond_gga = _beyond_gga_functional(incar)
+    if beyond_gga:
         return (
             BORN_IBRION_FINITE_DIFF,
-            "finite differences - DFPT ionic response is not available for "
-            "hybrid functionals",
+            f"finite differences - DFPT is limited to LDA/GGA ({beyond_gga})",
         )
     return BORN_IBRION_DFPT, "DFPT"
+
+
+def _beyond_gga_functional(incar):
+    """Name the functional in the parsed INCAR that VASP's DFPT cannot handle.
+
+    VASP's DFPT routines are limited to LDA and GGA functionals (VASP manual,
+    linear response), so a hybrid (LHFCALC) or a meta-GGA (METAGGA) rules them
+    out - for the electronic response (LEPSILON) and the ionic one (IBRION 7/8)
+    alike. Returns a short description for the log, or None for LDA/GGA.
+    """
+    if str(incar.get("LHFCALC", ".FALSE.")).upper().strip(".") in ("TRUE", "T"):
+        return "hybrid functional, LHFCALC"
+    metagga = str(incar.get("METAGGA", "")).strip().upper()
+    if metagga not in ("", "NONE", "--"):
+        return f"meta-GGA, METAGGA = {metagga}"
+    return None
+
+
+def born_auto_method(incar):
+    """The dielectric method ``auto`` resolves to, and why (for the log).
+
+    DFPT (LEPSILON) for LDA/GGA; the finite-field route (LCALCEPS) for a hybrid
+    or meta-GGA, which VASP's DFPT does not support. The band gap is not
+    consulted: see the note above BORN_METHODS.
+    """
+    beyond_gga = _beyond_gga_functional(incar)
+    if beyond_gga:
+        return "lcalceps", f"{beyond_gga} - DFPT is limited to LDA/GGA"
+    return "lepsilon", "LDA/GGA functional - DFPT is the cheaper, standard route"
 
 # Gaps (eV) that decide whether Born charges are meaningful at all. Both the
 # dielectric tensor and the Born charges are defined for an insulator; in a metal
@@ -1701,6 +1743,190 @@ def born_ibrion(method, incar):
 # k-mesh that was fine for the total energy usually is not.
 METALLIC_GAP = 0.05
 NEAR_METALLIC_GAP = 0.5
+
+# For a small gap the dielectric run's k-mesh is scaled up from the optimisation's
+# by this factor per axis (about 3.4x the k-points): the electronic response
+# converges much more slowly with k than the total energy the optimisation mesh
+# was converged for.
+SMALL_GAP_KMESH_FACTOR = 1.5
+
+
+def densify_kmesh(mesh, factor=SMALL_GAP_KMESH_FACTOR):
+    """Scale a k-mesh up by ``factor``, keeping each axis's parity.
+
+    Odd meshes contain Gamma and even Monkhorst-Pack ones are shifted off it;
+    flipping parity would change which points (and, on hexagonal cells, which
+    symmetry) the mesh samples, so a parity change is rounded up to the next
+    matching size. Axes with a single point (vacuum directions) stay at 1.
+    """
+    dense = []
+    for n in mesh:
+        if n <= 1:
+            dense.append(n)
+            continue
+        m = math.ceil(n * factor)
+        if m % 2 != n % 2:
+            m += 1
+        dense.append(m)
+    return dense
+
+
+def _densify_kpoints_file(kpoints_path, factor=SMALL_GAP_KMESH_FACTOR):
+    """Scale an automatic-mesh KPOINTS file in place; return (old, new) or None.
+
+    Only the subdivisions line changes - the comment, scheme (Gamma or
+    Monkhorst-Pack) and shift are kept. Returns None, leaving the file alone,
+    for anything other than an automatic three-integer mesh (an explicit
+    k-list, or the fully-automatic length mode).
+    """
+    parsed = _automatic_mesh(kpoints_path)
+    if parsed is None:
+        return None
+    lines, old = parsed
+    new = densify_kmesh(old, factor)
+    lines[3] = f"{new[0]}  {new[1]}  {new[2]}\n"
+    Path(kpoints_path).write_text("".join(lines))
+    return old, new
+
+
+def _automatic_mesh(kpoints_path):
+    """(lines, mesh) for an automatic three-integer KPOINTS mesh, else None."""
+    lines = Path(kpoints_path).read_text().splitlines(keepends=True)
+    try:
+        if len(lines) < 4 or int(lines[1].split()[0]) != 0:
+            return None
+        mesh = [int(x) for x in lines[3].split()[:3]]
+    except (ValueError, IndexError):
+        return None
+    return (lines, mesh) if len(mesh) == 3 else None
+
+
+def _gamma_centre_kpoints(kpoints_path):
+    """Make an automatic mesh Gamma-centred in place; True if it was changed.
+
+    VASP's PEAD (LCALCEPS) routines "only work for regular meshes of k-points
+    that include the Gamma-point" (VASP wiki, EFIELD_PEAD), but this workflow
+    writes Monkhorst-Pack meshes, and an even MP mesh is shifted off Gamma.
+    The subdivisions and shift line are kept; only the scheme line changes.
+    """
+    parsed = _automatic_mesh(kpoints_path)
+    if parsed is None:
+        return False
+    lines, _ = parsed
+    if lines[2].strip()[:1].upper() == "G":
+        return False
+    lines[2] = "Gamma\n"
+    Path(kpoints_path).write_text("".join(lines))
+    return True
+
+
+# VASP's EFIELD_PEAD default (eV/Angstrom per Cartesian direction) with
+# LCALCEPS; values below EFIELD_PEAD_MIN are reset to the default by VASP.
+EFIELD_PEAD_DEFAULT = 0.01
+EFIELD_PEAD_MIN = 1e-5
+
+# EDIFF (eV) for a finite-field run. VASP converges the field-polarised ground
+# state to EDIFF/100, which "may be very costly and in rare cases even
+# impossible" (VASP wiki, EFIELD_PEAD) - the phonon template's 1E-08 would ask
+# for 1E-10. 1E-06 is the wiki's own PEAD example, and also meets the
+# finite-difference forces' need for EDIFF <= 1E-06 (VASP wiki, IBRION).
+PEAD_EDIFF = 1e-6
+
+
+def safe_efield_pead(gap, lattice_lengths, mesh):
+    """Largest finite field (eV/A) that keeps PEAD clear of Zener breakdown.
+
+    VASP warns - and past it the electric enthalpy loses its minimum - unless
+    e|E . a_i| < E_gap / (10 N_i) for every lattice vector a_i, with N_i the
+    k-points along b_i (VASP wiki, EFIELD_PEAD). The field is applied along
+    each Cartesian axis in turn, so |E . a_i| <= E |a_i| is the worst case,
+    giving E < E_gap / (10 max_i |a_i| N_i).
+    """
+    worst = max(a * n for a, n in zip(lattice_lengths, mesh))
+    return gap / (10.0 * worst)
+
+
+def _floor_2sf(x):
+    """Round a positive number down to two significant figures."""
+    step = 10.0 ** (math.floor(math.log10(x)) - 1)
+    return math.floor(x / step) * step
+
+
+def _set_pead_ediff(incar_path):
+    """Set EDIFF to PEAD_EDIFF for a finite-field run, logging any change.
+
+    Set both ways: a tighter value makes the EDIFF/100 field-polarised
+    convergence impractical, a looser one is too coarse for the
+    finite-difference forces (IBRION 6) the same run computes.
+    """
+    current = vp.parse_incar(incar_path).get("EDIFF")
+    try:
+        if current is not None and math.isclose(float(current), PEAD_EDIFF):
+            return
+    except (TypeError, ValueError):
+        pass
+    vp.incar_change(incar_path, ["EDIFF"], [f"{PEAD_EDIFF:.0E}"], add_missing=True)
+    print(
+        f"EDIFF set to {PEAD_EDIFF:.0E} (was {current}) for the finite-field run: "
+        "VASP converges the field-polarised state to EDIFF/100."
+    )
+
+
+def _prepare_pead(born_folder_path, gap):
+    """Set up a finite-field (LCALCEPS) run's mesh; return a field to set or None.
+
+    Gamma-centres the KPOINTS (PEAD needs Gamma in the mesh), then checks
+    VASP's default field against the gap condition (see safe_efield_pead) and
+    returns a smaller EFIELD_PEAD (eV/A) when the default would break down, or
+    None when the default is safe or the check cannot be made.
+    """
+    kpoints_path = born_folder_path / "KPOINTS"
+    if _gamma_centre_kpoints(kpoints_path):
+        print(
+            "KPOINTS switched to Gamma-centred: VASP's finite-field (PEAD) "
+            "routines need the Gamma point in the mesh."
+        )
+    parsed = _automatic_mesh(kpoints_path)
+    if parsed is None:
+        print(
+            "WARNING: KPOINTS is not an automatic mesh - check it is regular and "
+            "includes Gamma, as VASP's finite-field (PEAD) routines require."
+        )
+        return None
+    if gap is None or gap <= METALLIC_GAP:
+        print(
+            "WARNING: no band gap to size EFIELD_PEAD against; VASP's default "
+            f"({EFIELD_PEAD_DEFAULT} eV/A) is used - watch the OUTCAR for its "
+            "field-too-large warning."
+        )
+        return None
+    try:
+        lengths = vp.get_lattice_lengths_from_poscar(born_folder_path / "POSCAR")
+    except (OSError, ValueError, StopIteration):
+        print("WARNING: could not read the lattice to size EFIELD_PEAD.")
+        return None
+
+    _, mesh = parsed
+    limit = safe_efield_pead(gap, lengths, mesh)
+    if limit >= EFIELD_PEAD_DEFAULT:
+        return None
+    field = _floor_2sf(limit)
+    if field < EFIELD_PEAD_MIN:
+        print(
+            f"WARNING: the gap ({gap:.3f} eV) and k-mesh "
+            f"{'x'.join(map(str, mesh))} only allow a field below "
+            f"{EFIELD_PEAD_MIN} eV/A, which VASP resets to its default - the "
+            "finite-field run is likely to break down. Prefer DFPT (LEPSILON) "
+            "if the functional allows it."
+        )
+        return None
+    print(
+        f"EFIELD_PEAD set to {field:.2g} eV/A (VASP default "
+        f"{EFIELD_PEAD_DEFAULT}): the largest field below the Zener limit "
+        f"E_gap/(10 |a_i| N_i) for a {gap:.3f} eV gap on a "
+        f"{'x'.join(map(str, mesh))} mesh."
+    )
+    return field
 
 
 def born_status(opt_folder_path):
@@ -1759,10 +1985,12 @@ def report_band_gap(opt_folder_path):
     elif gap < NEAR_METALLIC_GAP:
         print(
             f"WARNING: small gap ({gap:.3f} eV). The Born charges are defined but "
-            "the calculation is delicate: use a denser k-mesh than the "
-            "optimisation needed, keep ISMEAR = 0 with a small SIGMA, and expect "
-            "the DFPT (LEPSILON) run to struggle - the finite-field (LCALCEPS) "
-            "method is the more robust choice here."
+            "the dielectric response converges slowly with k-points, so the BORN "
+            f"run's k-mesh is scaled up {SMALL_GAP_KMESH_FACTOR}x per axis from "
+            "the optimisation's automatically (keep ISMEAR = 0 with a small "
+            "SIGMA). Stay with DFPT (LEPSILON): the finite-field (LCALCEPS) "
+            "method is more fragile at small gaps, where its field can drive "
+            "Zener breakdown across the gap."
         )
     else:
         print(
@@ -1776,24 +2004,29 @@ def phonopy_born_submit(
     opt_folder_path,
     resources=hpc.JobResources(12, "1-0", 1),
     dry_run=False,
-    method="lepsilon",
+    method=BORN_METHOD_AUTO,
 ):
     """Submit the calculation that yields the dielectric tensor and Born charges.
 
     Sets up a ``born_calc`` subfolder with the phonon unit cell and an INCAR that
     makes VASP compute the macroscopic dielectric tensor and Born effective
     charges, by DFPT or by finite electric field depending on ``method`` (see
-    :data:`BORN_METHODS`), with the ions moved (IBRION 8, or 6 - see
+    :data:`BORN_METHODS`; ``"auto"`` picks per structure via
+    :func:`born_auto_method`), with the ions moved (IBRION 8, or 6 - see
     :func:`born_ibrion`) so the same run also gives the ionic dielectric and
     piezoelectric contributions AMSET needs. This is the structure's only
     dielectric calculation: BORN, the POP frequency and the AMSET dielectric
     settings all come from it. The BORN file is
     generated from the result afterwards (BORN menu, option 3). Only needed for
     polar/insulating systems where LO-TO splitting matters - the band gap is
-    reported first, since neither quantity exists for a metal.
+    reported first, since neither quantity exists for a metal. For a small gap
+    the k-mesh is densified (see :data:`SMALL_GAP_KMESH_FACTOR`).
     """
-    if method not in BORN_METHODS:
-        print(f"ERROR: unknown BORN method '{method}'; expected one of {BORN_METHODS}.")
+    if method not in (*BORN_METHODS, BORN_METHOD_AUTO):
+        print(
+            f"ERROR: unknown BORN method '{method}'; expected one of "
+            f"{(*BORN_METHODS, BORN_METHOD_AUTO)}."
+        )
         return
 
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
@@ -1849,20 +2082,56 @@ def phonopy_born_submit(
 
     # warn (but carry on - the user asked for this run) when the bands say the
     # quantities this computes do not exist
-    gap = vp.get_band_gap_from_dir(opt_folder_path)
-    if gap is not None and gap[0] <= METALLIC_GAP:
+    gap_result = vp.get_band_gap_from_dir(opt_folder_path)
+    gap = gap_result[0] if gap_result is not None else None
+    if gap is not None and gap <= METALLIC_GAP:
         print(
-            f"*** WARNING: the optimisation has no band gap ({gap[0]:.3f} eV). "
+            f"*** WARNING: the optimisation has no band gap ({gap:.3f} eV). "
             "The dielectric tensor and Born charges are not defined for a metal, "
             "so this run will not give a usable BORN file. ***"
         )
+    elif gap is not None and gap < NEAR_METALLIC_GAP:
+        # the response converges far more slowly with k than the total energy
+        # the optimisation mesh was converged for. The KPOINTS was copied fresh
+        # just above, so a re-submission never compounds the scaling.
+        scaled = _densify_kpoints_file(born_folder_path / "KPOINTS")
+        if scaled is None:
+            print(
+                f"WARNING: small gap ({gap:.3f} eV) but KPOINTS is not an "
+                "automatic mesh, so it was left as is - check it is dense enough "
+                "for the dielectric response."
+            )
+        else:
+            old, new = scaled
+            print(
+                f"Small gap ({gap:.3f} eV): k-mesh densified "
+                f"{'x'.join(map(str, old))} -> {'x'.join(map(str, new))} for the "
+                "dielectric response."
+            )
+
+    # resolve "auto" from the functional in the INCAR this run will use
+    if method == BORN_METHOD_AUTO:
+        method, reason = born_auto_method(vp.parse_incar(born_incar_path))
+        print(f"Dielectric method (auto): {method.upper()} - {reason}.")
+    efield = None
+    if method == "lcalceps":
+        efield = _prepare_pead(born_folder_path, gap)
 
     # switch the INCAR to a dielectric + Born-charge calculation, by the chosen
     # method, with the ions moved too so the ionic dielectric contribution comes
     # out of the same run (see born_ibrion). NSW = 1 is what VASP expects for
-    # IBRION 5-8; ISIF = 2 keeps the cell fixed (ISIF >= 3 would add strained
-    # cells, i.e. an elastic calculation). LREAL = .FALSE. for the response.
-    # The method not chosen is forced off - VASP refuses both at once.
+    # IBRION 5-8. ISIF depends on the route: DFPT (IBRION 8) has no strain
+    # perturbation (VASP wiki, phonons from DFPT), so ISIF = 3 strains nothing -
+    # the SrTiO3 reference run at IBRION 8 / ISIF 3 printed the internal-strain
+    # tensor and the IONIC piezoelectric contribution with no strained cells.
+    # Under finite differences (IBRION 6) ISIF >= 3 would add strained cells,
+    # i.e. a full elastic calculation, so ISIF = 2 there. Should a run print no
+    # ionic piezo table, vasp_tensors reports the piezo tensor as missing rather
+    # than passing the clamped-ion part to AMSET. LREAL = .FALSE. for the response.
+    # The method not chosen is forced off - VASP refuses both at once. These are
+    # added if absent: a user's template copy in ~/.config is never refreshed, so
+    # one made before LCALCEPS was shipped lacks it, and a replace-only change
+    # would leave the chosen method unset (an ordinary static run, empty BORN).
     chosen, other = (
         ("LEPSILON", "LCALCEPS")
         if method == "lepsilon"
@@ -1873,9 +2142,11 @@ def phonopy_born_submit(
         born_incar_path,
         [chosen, other, "LREAL"],
         [".TRUE.", ".FALSE.", ".FALSE."],
+        add_missing=True,
     )
+    isif = 3 if ibrion == BORN_IBRION_DFPT else 2
     vp.incar_change(
-        born_incar_path, ["IBRION", "NSW", "ISIF"], [ibrion, 1, 2], add_missing=True
+        born_incar_path, ["IBRION", "NSW", "ISIF"], [ibrion, 1, isif], add_missing=True
     )
     if ibrion == BORN_IBRION_FINITE_DIFF:
         vp.incar_change(
@@ -1884,6 +2155,15 @@ def phonopy_born_submit(
             list(BORN_FINITE_DIFF_TAGS.values()),
             add_missing=True,
         )
+    if efield is not None:
+        vp.incar_change(
+            born_incar_path,
+            ["EFIELD_PEAD"],
+            [f"{efield:.2g} {efield:.2g} {efield:.2g}"],
+            add_missing=True,
+        )
+    if method == "lcalceps":
+        _set_pead_ediff(born_incar_path)
     print(f"Ionic contribution by {ibrion_reason} (IBRION = {ibrion}).")
 
     # size cores/nodes from the unit cell (no-op unless auto mode)
@@ -1899,20 +2179,6 @@ def phonopy_born_submit(
     # With neither tag VASP defaults to NPAR = number of ranks, which is accepted;
     # the band-level parallelism this gives up costs little on a unit cell.
     vp.incar_change(born_incar_path, ["NCORE", "NPAR"], [None, None])
-
-    # incar_change only *replaces* tags, so the settings above land only if the
-    # phonon INCAR template already carries them (the shipped templates carry both
-    # LEPSILON and LCALCEPS, as .FALSE.). A user-edited template that dropped the
-    # chosen one would otherwise run an ordinary static calculation and yield a
-    # BORN file with no Born charges in it - so refuse rather than submit a
-    # silently wrong run.
-    if vp.parse_incar(born_incar_path).get(chosen) != ".TRUE.":
-        print(
-            f"ERROR: could not set {chosen} = .TRUE. in {born_incar_path}. Add a "
-            f"{chosen} line to the phonon INCAR template and try again - without "
-            "it VASP computes no dielectric tensor or Born charges."
-        )
-        return
 
     # copy the single-run driver and submit
     python_template_path = Path(python_template_dir / "run_phon_born.py")

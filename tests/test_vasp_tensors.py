@@ -153,6 +153,27 @@ class DielectricTests(_OutcarFixture):
     def test_an_unreadable_file_gives_none(self):
         self.assertIsNone(vt.read_dielectric(self.tmp / "missing"))
 
+    def test_clamped_ion_piezo_alone_is_withheld(self):
+        # with no ionic piezo table, the electronic part alone is not the
+        # relaxed-ion tensor AMSET wants
+        text = DIELECTRIC_OUTCAR.split(" PIEZOELECTRIC TENSOR IONIC CONTR")[0]
+        result = vt.read_dielectric(self._write(text))
+        self.assertIsNone(result["piezo"])
+        self.assertTrue(result["piezo_clamped_only"])
+        settings, missing = vt.amset_material_settings(result, None)
+        self.assertNotIn("piezoelectric_constant", settings)
+        self.assertIn("clamped-ion", missing["piezoelectric_constant"])
+
+    def test_zero_clamped_ion_piezo_is_still_zero(self):
+        # centrosymmetric: the total is zero by symmetry even without the ionic
+        # table, so it is reported as zero rather than missing
+        text = DIELECTRIC_OUTCAR.split(" PIEZOELECTRIC TENSOR IONIC CONTR")[0]
+        text = text.replace("0.10000     0.20000     0.30000", "0.00000     0.00000     0.00000")
+        text = text.replace("0.01000     0.02000     0.03000", "0.00000     0.00000     0.00000")
+        result = vt.read_dielectric(self._write(text))
+        self.assertTrue(result["piezo_is_zero"])
+        self.assertFalse(result["piezo_clamped_only"])
+
 
 class ElasticTests(_OutcarFixture):
     def setUp(self):

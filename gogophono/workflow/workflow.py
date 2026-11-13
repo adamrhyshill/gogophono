@@ -614,7 +614,7 @@ def batch_force_constants(parent_dir):
     )
 
 
-def batch_born_submit(parent_dir, resources, dry_run=False, method="lepsilon"):
+def batch_born_submit(parent_dir, resources, dry_run=False, method="auto"):
     """Batch BORN/dielectric submission for every optimised structure.
 
     Submits the static dielectric/Born-effective-charge calculation (the input

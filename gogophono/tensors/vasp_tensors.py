@@ -186,6 +186,8 @@ def read_dielectric(outcar_path):
         epsilon_static   3x3, epsilon_inf + epsilon_ionic
         piezo            3x6 C/m^2, electronic + ionic, STANDARD Voigt order
         piezo_is_zero    True when every piezo component is below PIEZO_ZERO_TOL
+        piezo_clamped_only  True when only a nonzero electronic piezo table was
+                         found; ``piezo`` is then None rather than incomplete
 
     None for the whole result when the file cannot be read.
     """
@@ -201,10 +203,19 @@ def read_dielectric(outcar_path):
     piezo_el = _last_table(lines, PIEZO_HEADINGS["electronic"], 3, 6)
     piezo_ion = _last_table(lines, PIEZO_HEADINGS["ionic"], 3, 6)
     piezo = None
+    piezo_clamped_only = False
     if piezo_el and piezo_ion:
         piezo = vasp_to_standard_voigt_3x6(_add(piezo_el, piezo_ion))
     elif piezo_el:
-        piezo = vasp_to_standard_voigt_3x6(piezo_el)
+        # no ionic table (the ions were not moved, e.g. IBRION -1, or the run
+        # printed no internal-strain tensor). A zero electronic part means a centrosymmetric
+        # crystal, where the total is zero by symmetry too; otherwise the
+        # clamped-ion part alone is NOT the relaxed-ion tensor AMSET wants -
+        # the ionic term often dominates - so it is withheld, not passed on.
+        if all(abs(v) < PIEZO_ZERO_TOL for row in piezo_el for v in row):
+            piezo = vasp_to_standard_voigt_3x6(piezo_el)
+        else:
+            piezo_clamped_only = True
     piezo_is_zero = piezo is not None and all(
         abs(v) < PIEZO_ZERO_TOL for row in piezo for v in row
     )
@@ -215,6 +226,7 @@ def read_dielectric(outcar_path):
         "epsilon_static": eps_static,
         "piezo": piezo,
         "piezo_is_zero": piezo_is_zero,
+        "piezo_clamped_only": piezo_clamped_only,
     }
 
 
@@ -292,6 +304,12 @@ def amset_material_settings(dielectric, elastic):
         missing["piezoelectric_constant"] = (
             "zero (centrosymmetric) - omitted so AMSET does not add a "
             "meaningless PIE term"
+        )
+    elif dielectric.get("piezo_clamped_only"):
+        missing["piezoelectric_constant"] = (
+            "only the clamped-ion (electronic) part was computed - the OUTCAR "
+            "has no 'PIEZOELECTRIC TENSOR IONIC CONTR' table; the ionic part "
+            "needs the ions moved (IBRION 6-8; ISIF = 3 at IBRION 8)"
         )
     else:
         missing["piezoelectric_constant"] = "no piezoelectric tensor in the OUTCAR"
