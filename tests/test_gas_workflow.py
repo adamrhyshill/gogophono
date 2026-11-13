@@ -404,6 +404,45 @@ class CifConvertBatchTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertTrue(errors[0].endswith(": StopIteration"), errors[0])
 
+    def test_already_converted_cif_is_left_alone(self):
+        _write(self.tmp / "foo.cif")
+        _write(self.tmp / "foo" / "POSCAR", "original")
+        cif_convert_batch(self.tmp)
+        self.assertEqual((self.tmp / "foo" / "POSCAR").read_text(), "original")
+
+    def _run_capturing(self):
+        printed = []
+        with mock.patch(
+            "builtins.print",
+            lambda *a, **k: printed.append(" ".join(map(str, a))),
+        ):
+            cif_convert_batch(self.tmp)
+        return printed
+
+    def test_cif_named_after_its_folder_is_converted_in_place(self):
+        cif = _write(self.tmp / "MgO" / "MgO.cif")
+        cif_convert_batch(self.tmp)
+        self.assertTrue((self.tmp / "MgO" / "POSCAR").exists())
+        self.assertFalse((self.tmp / "MgO" / "MgO").exists())
+        # the user's own file is kept
+        self.assertTrue(cif.exists())
+
+    def test_cif_beside_a_poscar_is_warned_about_and_not_converted(self):
+        _write(self.tmp / "MgO" / "POSCAR")
+        _write(self.tmp / "MgO" / "mgo_exp.cif")
+        printed = self._run_capturing()
+        self.assertFalse((self.tmp / "MgO" / "mgo_exp").exists())
+        warnings_ = [line for line in printed if line.startswith("WARNING")]
+        self.assertEqual(len(warnings_), 1)
+        self.assertIn("mgo_exp.cif", warnings_[0])
+
+    def test_cif_in_a_stage_folder_is_ignored(self):
+        _write(self.tmp / "MgO" / "1_structure_optimisation" / "relaxed.cif")
+        cif_convert_batch(self.tmp)
+        self.assertFalse(
+            (self.tmp / "MgO" / "1_structure_optimisation" / "relaxed").exists()
+        )
+
     def test_broken_cif_gets_no_folder(self):
         _write(self.tmp / "good.cif")
         _write(self.tmp / "broken.cif")
@@ -449,6 +488,52 @@ class CifConvertBatchTests(unittest.TestCase):
             cif_convert_batch(self.tmp)
         self.assertTrue((self.tmp / "foo" / "0_convergence_test" / "INCAR").exists())
         self.assertFalse((self.tmp / "foo" / "foo.cif").exists())
+
+
+class StartingPoscarsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_only_new_structures_are_picked(self):
+        new = _write(self.tmp / "new" / "POSCAR")
+        loose = _write(self.tmp / "POSCAR_extra")
+        # a structure already set up, with POSCARs throughout its stages
+        done = self.tmp / "done"
+        _write(done / "POSCAR")
+        _write(done / "0_convergence_test" / "POSCAR")
+        _write(done / "1_structure_optimisation" / "POSCAR.Opt")
+        _write(done / "1A_structure_optimisation" / "POSCAR")
+        _write(done / "2_phonopy_calcs" / "SPOSCAR")
+        _write(done / "2_phonopy_calcs" / "POSCAR-001")
+        _write(done / "3_phono3py_calcs" / "POSCAR-00001")
+        _write(done / "qha_calcs" / "v_0.98" / "POSCAR")
+        # stage folders are skipped even when the structure folder is not
+        # (yet) set up, e.g. phonons run straight from a POSCAR
+        _write(self.tmp / "direct" / "2_phonopy_calcs" / "POSCAR")
+
+        self.assertEqual(
+            workflow.starting_poscars(self.tmp), sorted([new, loose])
+        )
+
+    def test_folder_with_two_poscars_is_left_out_with_a_warning(self):
+        good = _write(self.tmp / "Si" / "POSCAR")
+        _write(self.tmp / "MgO" / "POSCAR")
+        _write(self.tmp / "MgO" / "POSCAR_2")
+        printed = []
+        with mock.patch(
+            "builtins.print",
+            lambda *a, **k: printed.append(" ".join(map(str, a))),
+        ):
+            found = workflow.starting_poscars(self.tmp, warn=True)
+        self.assertEqual(found, [good])
+        warnings_ = [line for line in printed if line.startswith("WARNING")]
+        self.assertEqual(len(warnings_), 1)
+        self.assertIn("POSCAR, POSCAR_2", warnings_[0])
+
+    def test_user_folder_names_with_numbers_are_kept(self):
+        poscar = _write(self.tmp / "01_oxides" / "MgO" / "POSCAR")
+        self.assertEqual(workflow.starting_poscars(self.tmp), [poscar])
 
 
 class DescribeExcTests(unittest.TestCase):

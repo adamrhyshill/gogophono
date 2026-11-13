@@ -1740,49 +1740,37 @@ def workflow_convergence_menu():
     while True:
         clear_screen()
         print("\n--- Workflow: Batch Convergence ---")
-        print("1. Batch convergence calc CIFs")
-        print("2. Batch convergence calc POSCARs")
-        print("3. Batch compute convergence thresholds")
+        print("1. Set up & submit convergence tests (CIFs and/or POSCARs)")
+        print("2. Compute convergence thresholds (once the tests have finished)")
         print("\nq. Back to workflow menu")
         choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
             case "1":
-                print("Batch convergence submit for CIFs")
-                cif_dir = get_valid_dir("dir containing CIFs")
-                if cif_dir is None:
+                print("Batch convergence submit")
+                parent_dir = get_valid_dir("dir containing CIFs and/or POSCARs")
+                if parent_dir is None:
                     pause()
                     continue
-                workflow.cif_convert_batch(cif_dir)
-                # only set up jobs if the conversion actually produced POSCARs
-                if workflow.find_files(cif_dir, "poscar"):
-                    resources = prompt_job_resources()
-                    workflow.POSCAR_convert_batch(cif_dir, resources)
-                else:
-                    print(
-                        "No POSCARs were produced from the CIFs in "
-                        f"'{cif_dir}'. Nothing to submit."
-                    )
-                pause()
-            case "2":
-                print("Batch convergence submit for POSCARs")
-                poscar_parent_dir = get_valid_dir("Parent dir containing POSCARs")
-                if poscar_parent_dir is None:
-                    pause()
-                    continue
+                # CIFs become structure folders with a POSCAR first; any
+                # POSCARs given directly are picked up alongside them
+                if workflow.find_files(parent_dir, "cif"):
+                    workflow.cif_convert_batch(parent_dir)
                 # scan before prompting for job resources so we don't ask
                 # the user for cores/time/nodes when there is nothing to run
-                if not workflow.find_files(poscar_parent_dir, "poscar"):
+                poscars = workflow.starting_poscars(parent_dir, warn=True)
+                if not poscars:
                     print(
-                        "No POSCARs found under "
-                        f"'{poscar_parent_dir}'. Nothing to submit."
+                        f"No structures needing a convergence test under "
+                        f"'{parent_dir}' (no readable CIFs or POSCARs, or all "
+                        "of them already have one). Nothing to submit."
                     )
                     pause()
                     continue
                 resources = prompt_job_resources()
-                workflow.POSCAR_convert_batch(poscar_parent_dir, resources)
+                workflow.POSCAR_convert_batch(parent_dir, resources, poscars)
                 pause()
-            case "3":
+            case "2":
                 # run batch convergence threshold check
                 print("Batch calculate convergence thresholds")
                 parent_dir = get_valid_dir("Parent dir containing converged calcs")
@@ -1824,7 +1812,7 @@ def workflow_optimisation_menu():
         print("\n--- Workflow: Batch Optimisation ---")
         print("1. Batch optimisation of converged calcs")
         print("2. Batch reoptimisation of optimised calcs")
-        print("3. Batch gas conformer calculation")
+        print("\n3. Batch gas conformer calculation")
         print("4. Batch reoptimisation of gas conformers")
         print("\nq. Back to workflow menu")
         choice = input("\nChoose an option: ").strip().lower()

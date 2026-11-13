@@ -15,6 +15,7 @@ from gogophono.tools import housekeeping
 import gogophono.tools.vasp_parse as vp
 import csv
 import json
+import re
 import os
 import shutil
 
@@ -28,6 +29,84 @@ GAS_DIR_NAME = "Gas_mols"
 PHON_DIR_NAME = "2_phonopy_calcs"
 # the phono3py folder, alongside it
 PHON3PY_DIR_NAME = phonopy_process.PHON3PY_DIR_NAME
+
+CONV_DIR_NAME = "0_convergence_test"
+# folders gogophono creates inside a structure folder. POSCARs below them are
+# a stage's inputs or outputs (POSCAR.Opt, SPOSCAR, POSCAR-001, ...), never a
+# new structure to converge.
+_STAGE_DIR_NAMES = {
+    CONV_DIR_NAME,
+    phonopy_process.OPT_DIR_NAME,
+    PHON_DIR_NAME,
+    PHON3PY_DIR_NAME,
+    phonopy_process.AMSET_DIR_NAME,
+    phonopy_process.QHA_DIR_NAME,
+    phonopy_process.LEGACY_QHA_DIR_NAME,
+    phonopy_process.ANALYSIS_DIR_NAME,
+    GAS_DIR_NAME,
+}
+# reoptimisation folders: 1A_..., 1B_...
+_REOPT_DIR = re.compile(r"^1[A-Z]+_")
+
+
+def _is_stage_dir(name):
+    return name in _STAGE_DIR_NAMES or bool(_REOPT_DIR.match(name))
+
+
+def _search_root(parent_dir):
+    root = Path(parent_dir)
+    return root.parent if root.is_file() else root
+
+
+def _in_stage_folder(path, root):
+    """True if ``path`` sits inside a gogophono stage folder below ``root``."""
+    return any(_is_stage_dir(name) for name in path.relative_to(root).parts[:-1])
+
+
+def _is_solid_poscar(path):
+    # the same rule find_files(..., "poscar") uses: POSCAR, POSCAR_1, ... but
+    # not the gas-phase ".poscar" files
+    return (
+        path.is_file()
+        and "POSCAR" in path.name
+        and path.suffix.lower() != ".poscar"
+    )
+
+
+def starting_poscars(parent_dir, warn=False):
+    """POSCARs under ``parent_dir`` that still need a convergence test.
+
+    Leaves out every POSCAR inside a stage folder, and structures whose folder
+    already has a ``0_convergence_test`` (set up on an earlier pass), so a
+    folder can be re-scanned at any point in the workflow without resubmitting
+    anything.
+
+    A folder holding more than one POSCAR is left out too: the convergence
+    test goes in ``<folder>/0_convergence_test``, so a second structure would
+    overwrite the first. With ``warn`` each such folder is reported.
+    """
+    root = _search_root(parent_dir)
+    by_folder = {}
+    for poscar in find_files(root, "poscar"):
+        if _in_stage_folder(poscar, root):
+            continue
+        if (poscar.parent / CONV_DIR_NAME).exists():
+            continue
+        by_folder.setdefault(poscar.parent, []).append(poscar)
+
+    starting = []
+    for folder, poscars in sorted(by_folder.items()):
+        if len(poscars) == 1:
+            starting.extend(poscars)
+        elif warn:
+            names = ", ".join(sorted(p.name for p in poscars))
+            print(
+                f"WARNING: {folder} holds {len(poscars)} POSCARs ({names}). "
+                "They would share one 0_convergence_test and overwrite each "
+                "other, so none of them is set up. Give each structure its "
+                "own folder."
+            )
+    return sorted(starting)
 
 # find_files is re-exported here so existing ``workflow.find_files`` references
 # keep working; it lives in tools.file_search to avoid a circular import with
@@ -50,27 +129,55 @@ def _describe_exc(exc):
 def cif_convert_batch(CIF_dir):
     # search for cifs
     say("scanning all CIFs")
-    file_list = find_files(CIF_dir, "cif")
+    root = _search_root(CIF_dir)
+    file_list = find_files(root, "cif")
     if not file_list:
         return
 
-    success = 0
+    success = already = 0
     skipped = []
-    for src in progress(file_list):
-        # skip copies made on a previous run: those already live inside a
-        # folder named after the cif, so re-scanning would nest them further
-        if src.parent.name == src.stem:
+    for src in progress(sorted(file_list)):
+        # a CIF a stage wrote or the user dropped into a stage folder is not a
+        # new structure; and one removed earlier in this pass (a stale copy
+        # cleared below) is gone
+        if _in_stage_folder(src, root) or not src.exists():
             continue
+        # a CIF already in a folder named after it (MgO/MgO.cif) is converted
+        # in place; any other CIF gets its own folder beside it, so CIFs with
+        # the same name in different subfolders don't collide
+        in_place = src.parent.name == src.stem
+        if in_place and (src.parent.parent / src.name).exists():
+            # a copy an older version left behind beside the original, which
+            # sits one level up and is handled there
+            continue
+        dir_path = src.parent if in_place else src.parent / src.stem
+        # converted on an earlier pass: leave its POSCAR (and any runs built
+        # on it) alone, so the folder can be re-scanned at any stage
+        if (dir_path / "POSCAR").exists():
+            already += 1
+            continue
+        if not in_place:
+            # a CIF beside a POSCAR is ambiguous: converting it would add a
+            # second structure inside the first one's folder
+            beside = sorted(
+                p.name for p in src.parent.iterdir() if _is_solid_poscar(p)
+            )
+            if beside:
+                print(
+                    f"WARNING: {src} sits next to {', '.join(beside)}, so it "
+                    f"would become a second structure in {dir_path}. Not "
+                    "converted - move it to its own folder (or remove it if "
+                    "the POSCAR is the structure you want)."
+                )
+                continue
         say(f"Running path {src}")
-        # structure folder sits next to the source cif so cifs with the
-        # same name in different subfolders don't collide
-        dir_path = src.parent / src.stem
         # path to copy cif into its own folder
         dest_name = dir_path / src.name
         try:
             os.makedirs(dir_path, exist_ok=True)
             # copy the cif that was actually found (not a reconstructed path)
-            shutil.copy(src, dest_name)
+            if not in_place:
+                shutil.copy(src, dest_name)
             common_file_conversion.conversion(
                 batch=True, file_path=dest_name, fmt_in="cif", fmt_out="vasp"
             )
@@ -83,8 +190,8 @@ def cif_convert_batch(CIF_dir):
             skipped.append(src.name)
             print(f"ERROR processing {src}: {_describe_exc(exc)}")
             print(
-                f"  Skipped {src.name}: no structure folder made, so the "
-                "later batch steps will not pick it up."
+                f"  Skipped {src.name}: no POSCAR made, so the later batch "
+                "steps will not pick it up."
             )
         finally:
             # remove the copied cif either way, so a rerun doesn't find a
@@ -92,21 +199,34 @@ def cif_convert_batch(CIF_dir):
             # drop the folder if that leaves it empty - a cif that failed to
             # convert gets no folder, and a stale one from an older run that
             # kept the failed copy is cleared. A folder that holds anything
-            # else (a POSCAR, earlier calculations) is never removed.
-            dest_name.unlink(missing_ok=True)
-            if dir_path.is_dir() and not any(dir_path.iterdir()):
-                dir_path.rmdir()
-    say(f"CIF conversion complete: {success} succeeded, {len(skipped)} failed.")
+            # else (a POSCAR, earlier calculations) is never removed. A cif
+            # converted in place is the user's own file and is kept.
+            if not in_place:
+                dest_name.unlink(missing_ok=True)
+                if dir_path.is_dir() and not any(dir_path.iterdir()):
+                    dir_path.rmdir()
+    say(
+        f"CIF conversion complete: {success} converted, {already} already "
+        f"converted, {len(skipped)} failed."
+    )
     if skipped:
         print(
             f"Skipped (unreadable, left out of later steps): {', '.join(skipped)}"
         )
 
 
-def POSCAR_convert_batch(POSCAR_dir, resources):
-    # search for POSCARS
+def POSCAR_convert_batch(POSCAR_dir, resources, poscars=None):
+    """Set up and submit a convergence test for each new structure.
+
+    ``poscars`` is a list already found by :func:`starting_poscars` (so a
+    caller that scanned first doesn't scan, and warn, twice); otherwise the
+    folder is scanned here.
+    """
     say("Scanning for POSCARs")
-    file_list = find_files(POSCAR_dir, "poscar")
+    # only structures not yet set up - never POSCARs inside stage folders
+    file_list = (
+        poscars if poscars is not None else starting_poscars(POSCAR_dir, warn=True)
+    )
     if not file_list:
         return
     say("Setting up convergence folders")
