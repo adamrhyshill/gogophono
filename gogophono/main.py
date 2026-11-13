@@ -2609,27 +2609,39 @@ MAIN_MENU_ITEMS = {
     "4": ("Phono3py", phono3py_menu),
     "5": ("Amset", amset_menu),
     "6": ("Analysis", analysis_menu),
-    "7": ("Tools", tools_menu),
+    "t": ("Tools", tools_menu),
 }
-# Workflow's old number, still accepted so existing muscle memory works
-MAIN_MENU_ALIASES = {"8": "w"}
+# the old numbers for Workflow and Tools, still accepted so existing muscle
+# memory works
+MAIN_MENU_ALIASES = {"8": "w", "7": "t"}
+# column width for the two-column rows
+_MAIN_MENU_COL = 26
 
 
-def _print_main_menu_items():
-    """The main menu's launch options: workflow first, then the toolbox."""
+def _two_columns(left, right):
+    print(f" {left:<{_MAIN_MENU_COL}}{right}")
+
+
+def _print_main_menu_items(struct_mode, mag_state, output_state):
+    """The main menu: workflow first, then the single-structure toolbox, then
+    the lettered tools/settings. Numbers launch stage menus; letters are
+    everything else, all lower case."""
     print(
-        " w. Workflow - run stages over one structure or a folder of many "
+        "\n w. Workflow - run stages over one structure or a folder of many "
         "(recommended)"
     )
     print("\n Single structure - inspect, fix, one-off runs")
     single = [str(n) for n in range(1, 7)]
     half = len(single) // 2
     for left, right in zip(single[:half], single[half:]):
-        print(
-            f" {left}. {MAIN_MENU_ITEMS[left][0]:<16}"
-            f"{right}. {MAIN_MENU_ITEMS[right][0]}"
+        _two_columns(
+            f"{left}. {MAIN_MENU_ITEMS[left][0]}",
+            f"{right}. {MAIN_MENU_ITEMS[right][0]}",
         )
-    print(f"\n 7. {MAIN_MENU_ITEMS['7'][0]}")
+    print()
+    _two_columns(f"t. {MAIN_MENU_ITEMS['t'][0]}", f"m. Operation mode ({struct_mode})")
+    _two_columns(f"s. Magnetism ({mag_state})", f"v. Output ({output_state})")
+    print(" q. Exit")
 
 
 def main_menu():
@@ -2637,20 +2649,15 @@ def main_menu():
     while True:
         clear_screen()
         print("\n=== Main Menu ===")
-        _print_main_menu_items()
         mag_state = magnetism.get_magnetism()
         output_state = "silent" if output.is_silent() else "verbose"
-        print(
-            f" M. Operation mode ({struct_mode})   "
-            f"S. Magnetism ({mag_state})   V. Output ({output_state})"
-        )
-        print(" q. Exit")
+        _print_main_menu_items(struct_mode, mag_state, output_state)
         choice = input("\nSelect an option: ").strip().lower()
         choice = MAIN_MENU_ALIASES.get(choice, choice)
 
         if choice in MAIN_MENU_ITEMS:
             MAIN_MENU_ITEMS[choice][1]()
-        elif choice in ("M", "m"):
+        elif choice == "m":
             print(f"\nCurrent mode: {mode.SETTING_NAMES[struct_mode]} ({struct_mode}).")
             print(
                 "  [a] auto  - detect mol/mat from each structure at submission "
@@ -2689,7 +2696,7 @@ def main_menu():
                 else:
                     print("Structure file does not exist.")
             pause()
-        elif choice in ("S", "s"):
+        elif choice == "s":
             current = magnetism.get_magnetism()
             print(
                 f"\nMagnetism treatment for generated INCARs. Currently "
@@ -2715,7 +2722,7 @@ def main_menu():
                     "Applies to INCARs generated from now on."
                 )
             pause()
-        elif choice in ("V", "v"):
+        elif choice == "v":
             # flip verbosity via the single control point; this also (un)mutes
             # the benign ase/pymatgen CIF warnings
             output.set_silent(not output.is_silent())

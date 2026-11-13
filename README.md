@@ -148,7 +148,7 @@ warning), the working folder is treated as the structure folder:
 | Phonopy      | symmetry, force generation, stability check, BORN/POP, QHA            |
 | Phono3py     | inheritance status, fc3 force generation, BORN, thermal conductivity  |
 | Analysis     | band/DOS plots, thermodynamics, irreps, Grueneisen, lattice energies, polymorph comparison |
-| Tools        | input-file checks, file conversion, CIF tidying, structure inspection, cleanup |
+| Tools (`t`)  | input-file checks, file conversion, CIF tidying, structure inspection, cleanup |
 
 The main menu also sets three options that apply everywhere:
 
