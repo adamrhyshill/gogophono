@@ -999,9 +999,11 @@ def harmonic_stability(opt_folder_path, mesh=(20, 20, 20)):
     ``phonopy_disp.yaml`` + ``FORCE_SETS`` with the phonopy API (NAC switched on
     when a BORN file is present, as phonopy-load does).
 
-    Returns ``{"min_freq", "n_imaginary", "n_modes", "mesh"}`` (frequencies in
-    THz), or None when the harmonic data is not there yet or phonopy fails - the
-    caller decides whether "could not check" is fatal.
+    Returns ``{"min_freq", "n_imaginary", "n_modes", "mesh", "min_qpoint"}``
+    (frequencies in THz; ``min_qpoint`` the reduced q-point of the softest mode,
+    which separates a Gamma-point dip from a zone-boundary instability), or None
+    when the harmonic data is not there yet or phonopy fails - the caller
+    decides whether "could not check" is fatal.
     """
     phon = _phon_folder(opt_folder_path)
     if not (
@@ -1023,17 +1025,29 @@ def harmonic_stability(opt_folder_path, mesh=(20, 20, 20)):
             is_nac=(phon / "BORN").exists(),
         )
         ph.run_mesh(list(mesh))
-        frequencies = np.asarray(ph.get_mesh_dict()["frequencies"])
+        mesh_dict = ph.get_mesh_dict()
+        frequencies = np.asarray(mesh_dict["frequencies"])
+        qpoints = np.asarray(mesh_dict["qpoints"])
     except Exception as exc:
         print(f"ERROR: could not compute the phonon mesh ({exc}).")
         return None
 
+    # frequencies is (n_q, n_bands); the row of the minimum is its q-point
+    min_row = int(np.unravel_index(frequencies.argmin(), frequencies.shape)[0])
     return {
         "min_freq": float(frequencies.min()),
         "n_imaginary": int((frequencies < -IMAGINARY_TOL_THZ).sum()),
         "n_modes": int(frequencies.size),
         "mesh": [int(n) for n in mesh],
+        "min_qpoint": [round(float(x), 4) for x in qpoints[min_row]],
     }
+
+
+def _format_q(qpoint):
+    """A reduced q-point for the log, naming Gamma explicitly."""
+    if all(abs(x) < 1e-6 for x in qpoint):
+        return "Gamma (0, 0, 0)"
+    return "(" + ", ".join(f"{x:g}" for x in qpoint) + ")"
 
 
 def phonopy_stability_check(opt_folder_path, mesh=(20, 20, 20)):
@@ -1059,7 +1073,10 @@ def phonopy_stability_check(opt_folder_path, mesh=(20, 20, 20)):
     n_imag = result["n_imaginary"]
     tol = IMAGINARY_TOL_THZ
 
-    print(f"Minimum frequency on the {mesh} mesh: {min_freq:.4f} THz")
+    print(
+        f"Minimum frequency on the {mesh} mesh: {min_freq:.4f} THz "
+        f"at q = {_format_q(result['min_qpoint'])}"
+    )
     if n_imag == 0:
         print(
             "No imaginary modes beyond numerical tolerance - the structure looks "
@@ -1804,9 +1821,11 @@ def _automatic_mesh(kpoints_path):
 def _gamma_centre_kpoints(kpoints_path):
     """Make an automatic mesh Gamma-centred in place; True if it was changed.
 
-    VASP's PEAD (LCALCEPS) routines "only work for regular meshes of k-points
-    that include the Gamma-point" (VASP wiki, EFIELD_PEAD), but this workflow
-    writes Monkhorst-Pack meshes, and an even MP mesh is shifted off Gamma.
+    Applied to every dielectric/Born run. VASP's PEAD (LCALCEPS) routines "only
+    work for regular meshes of k-points that include the Gamma-point" (VASP
+    wiki, EFIELD_PEAD), and for DFPT an even Monkhorst-Pack mesh, shifted off
+    Gamma, breaks the symmetry of hexagonal and fcc lattices. The workflow now
+    writes Gamma meshes, but optimisations set up before that carry MP ones.
     The subdivisions and shift line are kept; only the scheme line changes.
     """
     parsed = _automatic_mesh(kpoints_path)
@@ -1873,19 +1892,15 @@ def _set_pead_ediff(incar_path):
 
 
 def _prepare_pead(born_folder_path, gap):
-    """Set up a finite-field (LCALCEPS) run's mesh; return a field to set or None.
+    """Check a finite-field (LCALCEPS) run's mesh; return a field to set or None.
 
-    Gamma-centres the KPOINTS (PEAD needs Gamma in the mesh), then checks
-    VASP's default field against the gap condition (see safe_efield_pead) and
-    returns a smaller EFIELD_PEAD (eV/A) when the default would break down, or
-    None when the default is safe or the check cannot be made.
+    The caller has already Gamma-centred the KPOINTS (PEAD needs Gamma in the
+    mesh). Checks VASP's default field against the gap condition (see
+    safe_efield_pead) and returns a smaller EFIELD_PEAD (eV/A) when the default
+    would break down, or None when the default is safe or the check cannot be
+    made.
     """
     kpoints_path = born_folder_path / "KPOINTS"
-    if _gamma_centre_kpoints(kpoints_path):
-        print(
-            "KPOINTS switched to Gamma-centred: VASP's finite-field (PEAD) "
-            "routines need the Gamma point in the mesh."
-        )
     parsed = _automatic_mesh(kpoints_path)
     if parsed is None:
         print(
@@ -2079,6 +2094,16 @@ def phonopy_born_submit(
     opt_kpoints = Path(opt_folder_path) / "KPOINTS"
     src_kpoints = opt_kpoints if opt_kpoints.exists() else phon_folder_path / "KPOINTS"
     shutil.copy(src_kpoints, born_folder_path / "KPOINTS")
+
+    # Gamma-centre it whatever the method: PEAD needs Gamma in the mesh, and for
+    # DFPT an even Monkhorst-Pack mesh (optimisations set up before the workflow
+    # switched to Gamma meshes) breaks hexagonal/fcc symmetry - see
+    # _gamma_centre_kpoints. Done before densifying, which keeps the scheme.
+    if _gamma_centre_kpoints(born_folder_path / "KPOINTS"):
+        print(
+            "KPOINTS switched from Monkhorst-Pack to Gamma-centred for the "
+            "dielectric run (same subdivisions)."
+        )
 
     # warn (but carry on - the user asked for this run) when the bands say the
     # quantities this computes do not exist

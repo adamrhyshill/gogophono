@@ -4,8 +4,8 @@ An interactive command-line tool for setting up, submitting and analysing VASP
 phonon calculations on HPC clusters. It covers k-point/ENCUT convergence,
 structure optimisation, harmonic phonons (phonopy), lattice thermal conductivity
 (phono3py), and the Born-charge/dielectric run that both need for polar
-materials. Every stage runs one structure at a time from its own menu, or as a
-batch over a folder of structures from the Workflow menu.
+materials. Every stage runs as a batch from the Workflow menu, over one
+structure or a folder of many; per-structure menus cover inspection and fixes.
 
 The end goal is the thermoelectric figure of merit, zT: lattice thermal
 conductivity from phono3py, combined with electronic transport from AMSET. The
@@ -120,7 +120,20 @@ Notes on the phono3py branch:
 
 ## Using the menus
 
-Run `gogophono` from the structure's folder. The optimisation menu reads
+**Start with the Workflow menu (`w`).** Every batch step searches the folder
+it is given for structures that are ready for it, so the same step works on a
+folder of many structures or on a single structure's own folder. Steps can be
+re-run as jobs finish (see below). To find the structures that need attention,
+use Batch phonons → *Batch stability check*: it lists the structures with
+imaginary modes first, softest first, with the q-point of each one's softest
+mode, and writes `batch_phonon_stability.csv`.
+
+The numbered menus are the single-structure toolbox: for inspecting and
+fixing one structure, and for options the batch steps do not offer, such as
+optimisation diagnostics, k-point/cutoff overrides, restarting a stalled
+optimisation, Grueneisen parameters and polymorph comparison.
+
+For the single-structure menus, run `gogophono` from the structure's folder. The optimisation menu reads
 `0_convergence_test` there. The phonopy, phono3py and analysis menus pick up
 the latest completed optimisation by themselves; option 1 points any of them
 somewhere else. With no optimisation (phonons straight from a POSCAR, with a
@@ -129,13 +142,13 @@ warning), the working folder is treated as the structure folder:
 
 | Menu         | Contents                                                              |
 | ------------ | --------------------------------------------------------------------- |
+| Workflow (`w`) | batch versions of every stage over one structure or a folder of many, plus stability check, progress, summary and cleanup |
 | Convergence  | set up, check, plot, resume, export                                   |
 | Optimisation | set up, check, reoptimise, restart, diagnostics                       |
 | Phonopy      | symmetry, force generation, stability check, BORN/POP, QHA            |
 | Phono3py     | inheritance status, fc3 force generation, BORN, thermal conductivity  |
 | Analysis     | band/DOS plots, thermodynamics, irreps, Grueneisen, lattice energies, polymorph comparison |
 | Tools        | input-file checks, file conversion, CIF tidying, structure inspection, cleanup |
-| Workflow     | batch versions of every stage over a parent folder of structures, plus progress, summary and cleanup |
 
 The main menu also sets three options that apply everywhere:
 

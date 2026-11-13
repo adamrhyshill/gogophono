@@ -210,9 +210,7 @@ def prompt_born_method():
     choices = {"": "auto", "a": "auto", "d": "lepsilon", "f": "lcalceps"}
     while True:
         response = input(
-            "Dielectric method: [a]uto (recommended - DFPT, or finite field for "
-            "hybrids), force [d]FPT/LEPSILON, force [f]inite field/LCALCEPS "
-            "(Enter = auto): "
+            "Method - [a]uto, [d] LEPSILON, [f] LCALCEPS (Enter = auto): "
         ).strip().lower()
         if response in choices:
             return choices[response]
@@ -1979,6 +1977,7 @@ def workflow_phonon_menu():
         print("\n--- Workflow: Batch Phonons ---")
         print("1. Batch phonopy setup + force calcs")
         print("2. Batch force sets + force constants")
+        print("3. Batch stability check (find structures with imaginary modes)")
         print("q. Back to workflow menu")
         choice = input("\nChoose an option: ").strip().lower()
 
@@ -2044,6 +2043,20 @@ def workflow_phonon_menu():
                     continue
                 # runs phonopy locally (no HPC submission), so no resource prompt
                 workflow.batch_force_constants(parent_dir)
+                pause()
+            case "3":
+                print("Batch phonon stability check")
+                parent_dir = get_valid_dir(
+                    "Parent dir (one structure, or a folder of many)"
+                )
+                if parent_dir is None:
+                    pause()
+                    continue
+                # local phonopy runs, unstable structures listed first + CSV
+                mesh = get_positive_int(
+                    "Enter sampling mesh (e.g. 20 for 20x20x20): "
+                )
+                workflow.batch_stability_check(parent_dir, (mesh, mesh, mesh))
                 pause()
             case "q":
                 break
@@ -2584,8 +2597,12 @@ def workflow_menu():
                 pause()
 
 
-# main menu options mapped to the submenu they launch
+# main menu options mapped to the submenu they launch. The batch workflow is
+# the main route - it takes one structure's folder as readily as a folder of
+# many - so it leads; the per-structure menus are the toolbox for inspecting
+# and fixing a single structure.
 MAIN_MENU_ITEMS = {
+    "w": ("Workflow", workflow_menu),
     "1": ("Convergence", convergence_menu),
     "2": ("Optimisation", optimisation_menu),
     "3": ("Phonopy", phonopy_menu),
@@ -2593,8 +2610,26 @@ MAIN_MENU_ITEMS = {
     "5": ("Amset", amset_menu),
     "6": ("Analysis", analysis_menu),
     "7": ("Tools", tools_menu),
-    "8": ("Workflow", workflow_menu),
 }
+# Workflow's old number, still accepted so existing muscle memory works
+MAIN_MENU_ALIASES = {"8": "w"}
+
+
+def _print_main_menu_items():
+    """The main menu's launch options: workflow first, then the toolbox."""
+    print(
+        " w. Workflow - run stages over one structure or a folder of many "
+        "(recommended)"
+    )
+    print("\n Single structure - inspect, fix, one-off runs")
+    single = [str(n) for n in range(1, 7)]
+    half = len(single) // 2
+    for left, right in zip(single[:half], single[half:]):
+        print(
+            f" {left}. {MAIN_MENU_ITEMS[left][0]:<16}"
+            f"{right}. {MAIN_MENU_ITEMS[right][0]}"
+        )
+    print(f"\n 7. {MAIN_MENU_ITEMS['7'][0]}")
 
 
 def main_menu():
@@ -2602,21 +2637,16 @@ def main_menu():
     while True:
         clear_screen()
         print("\n=== Main Menu ===")
-        for key, (label, _) in MAIN_MENU_ITEMS.items():
-            print(f"{key}. {label}")
-        print(
-            f"M. Set Operation Mode. Currently "
-            f"{mode.SETTING_NAMES[struct_mode]} ({struct_mode})."
-        )
+        _print_main_menu_items()
         mag_state = magnetism.get_magnetism()
-        print(
-            f"S. Set Magnetism Treatment. Currently "
-            f"{magnetism.MAGNETISM_NAMES[mag_state]} ({mag_state})."
-        )
         output_state = "silent" if output.is_silent() else "verbose"
-        print(f"V. Toggle Verbose Output. Currently {output_state}.")
-        print("q. Exit")
+        print(
+            f" M. Operation mode ({struct_mode})   "
+            f"S. Magnetism ({mag_state})   V. Output ({output_state})"
+        )
+        print(" q. Exit")
         choice = input("\nSelect an option: ").strip().lower()
+        choice = MAIN_MENU_ALIASES.get(choice, choice)
 
         if choice in MAIN_MENU_ITEMS:
             MAIN_MENU_ITEMS[choice][1]()

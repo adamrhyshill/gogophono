@@ -351,6 +351,89 @@ class BatchForceConstantsTests(unittest.TestCase):
         self.assertEqual(self.force_const_calls, [])
 
 
+class BatchStabilityCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        # one structure per outcome: stable, mildly and badly unstable, no
+        # forces yet, and one where phonopy fails
+        self.results = {
+            "stable": {"min_freq": -0.01, "n_imaginary": 0, "n_modes": 9,
+                       "mesh": [4, 4, 4], "min_qpoint": [0.0, 0.0, 0.0]},
+            "mild": {"min_freq": -0.2, "n_imaginary": 2, "n_modes": 9,
+                     "mesh": [4, 4, 4], "min_qpoint": [0.0, 0.0, 0.0]},
+            "bad": {"min_freq": -3.0, "n_imaginary": 6, "n_modes": 9,
+                    "mesh": [4, 4, 4], "min_qpoint": [0.5, 0.5, 0.0]},
+            "broken": None,
+        }
+        for name in [*self.results, "pending"]:
+            _make_opt(self.tmp / name)
+            if name != "pending":
+                _write(self.tmp / name / "2_phonopy_calcs" / "FORCE_SETS")
+        _write(self.tmp / "bad" / "2_phonopy_calcs" / "BORN")
+
+        patcher = mock.patch.object(
+            phonopy_process,
+            "harmonic_stability",
+            lambda opt_path, mesh: self.results[Path(opt_path).parent.name],
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_unstable_structures_come_first_softest_first(self):
+        rows = workflow.batch_stability_check(self.tmp, (4, 4, 4))
+        self.assertEqual(
+            [(r["structure"], r["status"]) for r in rows],
+            [
+                ("bad", "unstable"),
+                ("mild", "unstable"),
+                ("broken", "failed"),
+                ("stable", "stable"),
+                ("pending", "not ready"),
+            ],
+        )
+        bad = rows[0]
+        self.assertEqual(bad["min_qpoint"], "0.5 0.5 0")
+        self.assertEqual(bad["BORN"], "yes")
+
+    def test_the_table_is_written_to_csv(self):
+        workflow.batch_stability_check(self.tmp, (4, 4, 4))
+        lines = (self.tmp / workflow.STABILITY_CSV_NAME).read_text().splitlines()
+        self.assertTrue(lines[0].startswith("structure,status,min_freq_THz"))
+        self.assertTrue(lines[1].startswith("bad,unstable,-3.0,6"))
+        self.assertEqual(len(lines), 6)
+
+    def test_nothing_optimised_returns_none(self):
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        self.assertIsNone(workflow.batch_stability_check(empty))
+
+
+class HarmonicStabilityTests(unittest.TestCase):
+    def test_the_softest_modes_qpoint_is_reported(self):
+        import numpy as np
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        opt = _make_opt(tmp / "a")
+        _write(tmp / "a" / "2_phonopy_calcs" / "phonopy_disp.yaml")
+        _write(tmp / "a" / "2_phonopy_calcs" / "FORCE_SETS")
+
+        fake_ph = mock.MagicMock()
+        fake_ph.get_mesh_dict.return_value = {
+            "qpoints": np.array([[0, 0, 0], [0.5, 0, 0]]),
+            "frequencies": np.array([[0.0, 0.0, 5.0], [-1.5, 2.0, 6.0]]),
+        }
+        fake_phonopy = types.ModuleType("phonopy")
+        fake_phonopy.load = lambda *a, **k: fake_ph
+        with mock.patch.dict(sys.modules, {"phonopy": fake_phonopy}):
+            result = phonopy_process.harmonic_stability(opt, (2, 1, 1))
+
+        self.assertEqual(result["min_qpoint"], [0.5, 0.0, 0.0])
+        self.assertEqual(result["n_imaginary"], 1)
+        self.assertAlmostEqual(result["min_freq"], -1.5)
+
+
 class BatchPhonopyAnalysisTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -903,12 +986,15 @@ class BornSubmitTests(unittest.TestCase):
         self.assertEqual(lines[2], "Gamma")
         self.assertEqual(lines[3].split(), ["8", "8", "8"])
 
-    def test_dfpt_keeps_the_monkhorst_pack_mesh(self):
+    def test_dfpt_gamma_centres_a_monkhorst_pack_mesh(self):
+        # an even MP mesh breaks fcc/hex symmetry (VASP's "not commensurate"
+        # warning, seen for MgO); the subdivisions are kept
         _write(self.opt_dir / "KPOINTS", "Auto\n0\nMonkhorst-Pack\n8 8 8\n0 0 0\n")
         self._with_gap(4.0)
         self._submit(method="lepsilon")
         lines = (self.born_dir / "KPOINTS").read_text().splitlines()
-        self.assertEqual(lines[2], "Monkhorst-Pack")
+        self.assertEqual(lines[2], "Gamma")
+        self.assertEqual(lines[3].split(), ["8", "8", "8"])
 
     def test_finite_field_is_sized_below_the_zener_limit(self):
         # E < E_gap / (10 |a| N) = 1.0 / (10 * 5.4 * 8) = 0.00231 eV/A, below

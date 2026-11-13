@@ -614,6 +614,111 @@ def batch_force_constants(parent_dir):
     )
 
 
+STABILITY_CSV_NAME = "batch_phonon_stability.csv"
+
+# report order: the structures that need attention first
+_STABILITY_ORDER = {"unstable": 0, "failed": 1, "stable": 2, "not ready": 3}
+
+
+def batch_stability_check(parent_dir, mesh=(20, 20, 20)):
+    """Find the dynamically unstable structures across a batch.
+
+    For every optimised structure under ``parent_dir`` with harmonic forces
+    (FORCE_SETS), samples the phonons on ``mesh`` and counts the imaginary
+    modes (:func:`phonopy_process.harmonic_stability`) - run locally, nothing
+    is submitted. Prints a table with the unstable structures first, softest
+    first, and writes it to ``batch_phonon_stability.csv`` in ``parent_dir``.
+    Returns the rows (one dict per structure), or None when no optimised
+    structures were found.
+    """
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        print(f"No completed optimisations found under {parent_dir}.")
+        return None
+
+    rows = []
+    for struct_dir in progress(struct_dirs):
+        phon = struct_dir / PHON_DIR_NAME
+        row = {
+            "structure": struct_dir.name,
+            "status": "not ready",
+            "min_freq_THz": "",
+            "n_imaginary": "",
+            "n_modes": "",
+            "min_qpoint": "",
+            "BORN": "yes" if (phon / "BORN").is_file() else "no",
+        }
+        if (phon / "FORCE_SETS").is_file():
+            say(f"Checking {struct_dir}")
+            try:
+                result = phonopy_process.harmonic_stability(
+                    find_opt_final(struct_dir), mesh
+                )
+            except Exception as exc:
+                print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+                result = None
+            if result is None:
+                row["status"] = "failed"
+            else:
+                row.update(
+                    {
+                        "status": "unstable" if result["n_imaginary"] else "stable",
+                        "min_freq_THz": round(result["min_freq"], 4),
+                        "n_imaginary": result["n_imaginary"],
+                        "n_modes": result["n_modes"],
+                        "min_qpoint": " ".join(f"{x:g}" for x in result["min_qpoint"]),
+                    }
+                )
+        rows.append(row)
+
+    rows.sort(
+        key=lambda r: (
+            _STABILITY_ORDER[r["status"]],
+            r["min_freq_THz"] if r["min_freq_THz"] != "" else 0.0,
+            r["structure"],
+        )
+    )
+
+    csv_path = Path(parent_dir) / STABILITY_CSV_NAME
+    with open(csv_path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    _print_stability_table(rows, mesh)
+    print(f"\nWritten to {csv_path}.")
+    return rows
+
+
+def _print_stability_table(rows, mesh):
+    """Print the batch stability rows as an aligned table, plus a key."""
+    width = max(len("structure"), *(len(r["structure"]) for r in rows))
+    print(f"\nPhonon stability on a {'x'.join(map(str, mesh))} mesh:")
+    print(f"  {'structure':<{width}}  {'status':<9}  {'min (THz)':>9}  "
+          f"{'n imag':>6}  q of min")
+    for r in rows:
+        print(
+            f"  {r['structure']:<{width}}  {r['status']:<9}  "
+            f"{str(r['min_freq_THz']):>9}  {str(r['n_imaginary']):>6}  "
+            f"{r['min_qpoint']}"
+        )
+
+    counts = {s: sum(r["status"] == s for r in rows) for s in _STABILITY_ORDER}
+    print(
+        f"\n{counts['unstable']} unstable, {counts['stable']} stable, "
+        f"{counts['not ready']} not ready (no FORCE_SETS), "
+        f"{counts['failed']} failed."
+    )
+    if counts["unstable"]:
+        print(
+            f"Imaginary = below -{phonopy_process.IMAGINARY_TOL_THZ} THz. A small "
+            "dip at q = 0 0 0 is often numerical (supercell size, force "
+            "convergence, acoustic sum rule); a larger one, or one away from "
+            "Gamma, usually means the structure is at a saddle point - follow "
+            "the soft mode at that q to a lower-symmetry minimum."
+        )
+
+
 def batch_born_submit(parent_dir, resources, dry_run=False, method="auto"):
     """Batch BORN/dielectric submission for every optimised structure.
 

@@ -1040,9 +1040,14 @@ def write_k_points(path, k_points, name):
     # open file for writing
     k_file = open(k_path, "a")
 
+    # Gamma-centred, matching the meshes the convergence test (run_conv.py) ran
+    # on. An even Monkhorst-Pack mesh is shifted off Gamma, which breaks the
+    # symmetry of hexagonal and fcc lattices (VASP warns "k-point grid is not
+    # commensurate to the symmetry of the lattice") and is not the mesh that was
+    # converged; odd meshes are identical under either scheme.
     k_file.write("Automatic Mesh\n")
     k_file.write("0\n")
-    k_file.write("Monkhorst-Pack\n")
+    k_file.write("Gamma\n")
     k_file.write(f"{k_points[0]}  {k_points[1]}  {k_points[2]} \n")
     k_file.write("0  0  0 \n")
 
@@ -1264,7 +1269,7 @@ def check_k_points(kpoints_path):
     if n_kpts != 0:
         print(
             f"Mode         : explicit k-point list ({n_kpts} points). This "
-            "workflow writes automatic Monkhorst-Pack meshes (line 2 = 0); an "
+            "workflow writes automatic Gamma-centred meshes (line 2 = 0); an "
             "explicit list will not be updated by the convergence tools."
         )
         return None
