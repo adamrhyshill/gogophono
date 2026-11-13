@@ -14,9 +14,14 @@ from inside the loop (via ``print`` or :func:`say`) is routed through
 """
 
 import contextlib
+import os
 import sys
 import warnings
 from tqdm import tqdm
+
+_GREEN = "\033[32m"
+_RESET = "\033[0m"
+_windows_console_ready = False
 
 # Module-level verbosity flag. False => informational output is shown.
 _silent = False
@@ -76,6 +81,42 @@ def say(*args, silent=None, **kwargs):
         silent = _silent
     if not silent:
         print(*args, **kwargs)
+
+
+def _colour_enabled():
+    """ANSI colour only on a real terminal, and never when NO_COLOR is set, so
+    log files and piped output stay plain text."""
+    global _windows_console_ready
+    if os.environ.get("NO_COLOR"):
+        return False
+    isatty = getattr(sys.stdout, "isatty", None)
+    if not (isatty and isatty()):
+        return False
+    if os.name == "nt" and not _windows_console_ready:
+        # older Windows consoles print the escape codes literally unless VT
+        # processing is switched on; colorama (a tqdm dependency on Windows)
+        # does that
+        try:
+            import colorama
+
+            colorama.just_fix_windows_console()
+        except (ImportError, AttributeError):
+            pass
+        _windows_console_ready = True
+    return True
+
+
+def ok(message):
+    """Print a positive confirmation (a check that passed) in green.
+
+    Some terminals show everything written to stderr in red, and messages
+    printed during a batch go to stderr so they stay above the progress bar
+    (see :func:`progress`). An explicit colour keeps a passed check from
+    reading as a warning there.
+    """
+    if _colour_enabled():
+        message = f"{_GREEN}{message}{_RESET}"
+    print(message)
 
 
 class _TqdmProxy:

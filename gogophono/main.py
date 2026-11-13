@@ -270,7 +270,7 @@ def convergence_menu():
         print("6. Plot convergence curves")
         print("7. Resume / resubmit an incomplete convergence test")
         print("8. Export chosen convergence parameters (CSV)")
-        print("q. Return to main menu \n")
+        print("\nq. Return to main menu \n")
         # print values for cutoffs for reference
         print(f"k-points threshold = {threshold_k} kbar")
         print(f"Planewave cutoff = {threshold_cut} meV per atom\n")
@@ -379,7 +379,7 @@ def optimisation_diagnostics_menu():
         print("1. Relaxation sanity check")
         print("2. Unsymmetrised force / drift check (ISYM=0 static)")
         print("3. Plot ionic convergence trajectory")
-        print("q. Back to optimisation menu")
+        print("\nq. Back to optimisation menu")
         print(f"\nOptimised folder = {opt_path}")
 
         choice = input("\nChoose a diagnostic: ").strip().lower()
@@ -444,7 +444,7 @@ def optimisation_menu():
         print("6. Reoptimise with new parameters")
         print("7. Restart a stalled optimisation (continue from CONTCAR)")
         print("8. Diagnostics (sanity check / unsymmetrised drift / trajectory)")
-        print("q. Return to main menu \n")
+        print("\nq. Return to main menu \n")
 
         if conv_loaded:
             # print values for cutoffs for reference
@@ -666,7 +666,7 @@ def phonopy_born_menu(opt_path, dry_run=False, back_to="phonopy menu"):
         print("2. Submit BORN/dielectric calculation")
         print("3. Generate BORN file")
         print("4. Compute POP frequency (for AMSET)")
-        print(f"q. Back to {back_to}")
+        print(f"\nq. Back to {back_to}")
         if dry_run:
             print("\n[DRY RUN] option 2 will prepare inputs but NOT submit.")
         print(f"\n{_path_line(opt_path)}")
@@ -718,7 +718,7 @@ def phonopy_qha_menu(opt_path, opt_exists, dry_run=False):
         print("1. Set up volumes & submit energy calcs")
         print("2. Set up & submit phonons for each volume")
         print("3. Process results & run QHA analysis")
-        print("q. Back to phonopy menu")
+        print("\nq. Back to phonopy menu")
         if dry_run:
             print("\n[DRY RUN] stages 1-2 will prepare inputs but NOT submit.")
         print(f"\n{_path_line(opt_path)}")
@@ -779,7 +779,7 @@ def phonopy_force_menu(opt_path, opt_exists, dry_run=False):
         print("2. Submit force calculations")
         print("3. Create force sets")
         print("4. Write force constants (FORCE_CONSTANTS + hdf5)")
-        print("q. Back to phonopy menu")
+        print("\nq. Back to phonopy menu")
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
         print(f"\n{_path_line(opt_path)}")
@@ -857,7 +857,7 @@ def phonopy_checks_menu(opt_path):
         clear_screen()
         print("\n--- Phonopy: Checks ---")
         print("1. Phonon stability check (imaginary modes)")
-        print("q. Back to phonopy menu")
+        print("\nq. Back to phonopy menu")
         print(f"\n{_path_line(opt_path)}")
 
         choice = input("\nChoose a check: ").strip().lower()
@@ -904,8 +904,8 @@ def phonopy_menu():
         print("4. Checks (phonon stability / imaginary modes)")
         print("5. BORN / dielectric & POP frequency (optional - polar/insulating)")
         print("6. Quasi-harmonic approximation (QHA)")
-        print(f"D. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
-        print("q. Return to main menu")
+        print(f"d. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
+        print("\nq. Return to main menu")
 
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
@@ -972,7 +972,7 @@ def phono3py_force_menu(opt_path, dry_run=False):
         print("3. Create force sets (FORCES_FC3)")
         print(f"4. Build fc2.hdf5 from the {PHON_DIR_NAME} force constants")
         print("5. Write third-order force constants (fc3.hdf5)")
-        print("q. Back to phono3py menu")
+        print("\nq. Back to phono3py menu")
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
         print(f"\n{_path_line(opt_path)}")
@@ -1164,7 +1164,7 @@ def phono3py_kappa_menu(opt_path, dry_run=False):
         print("5. Direct solution of the LBTE")
         print("6. Wigner transport equation (coherences)")
         print("7. Export kappa_lattice vs temperature (RTA / LBTE / Wigner)")
-        print("q. Back to phono3py menu")
+        print("\nq. Back to phono3py menu")
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
         print(f"\n{_path_line(opt_path)}")
@@ -1277,8 +1277,8 @@ def phono3py_menu():
         print("5. Thermal conductivity (convergence, RTA / LBTE / Wigner)")
         print("6. Lifetime calculations (WIP)")
         print("7. JDOS and weighted JDOS calculation (WIP)")
-        print(f"D. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
-        print("q. Return to main menu")
+        print(f"d. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
+        print("\nq. Return to main menu")
 
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
@@ -1360,7 +1360,7 @@ def amset_menu():
         print("4. Dielectric calculation.")
         print("5. Convergence run.")
         print("6. Production run.")
-        print("q. Return to main menu")
+        print("\nq. Return to main menu")
         choice = input("\nChoose an amset menu option: ").strip().lower()
 
         match choice:
@@ -1409,7 +1409,7 @@ def analysis_plots_menu(opt_path):
         print("3. Projected DOS (PDOS)")
         print("4. Band structure + DOS/PDOS")
         print("5. All plots (band + DOS + PDOS + band/DOS)")
-        print("q. Back to analysis menu")
+        print("\nq. Back to analysis menu")
         print("\n(each plot also writes a CSV of its data)")
         print(f"\n{_path_line(opt_path)}")
 
@@ -1466,7 +1466,7 @@ def analysis_thermo_menu(opt_path):
         print("1. Thermal properties (F, S, Cv vs T)")
         print("2. QHA results summary (collate outputs + locate plots)")
         print("3. Lattice free energy vs T (E_lattice + vibrational F)")
-        print("q. Back to analysis menu")
+        print("\nq. Back to analysis menu")
         print(f"\n{_path_line(opt_path)}")
 
         choice = input("\nChoose an option: ").strip().lower()
@@ -1524,7 +1524,7 @@ def analysis_menu():
         print("6. Compute lattice energies")
         print("7. Compare polymorph free energies vs temperature")
         print("8. ZT plots (WIP)")
-        print("q. Return to main menu")
+        print("\nq. Return to main menu")
 
         if opt_exists:
             # print path for reference
@@ -1623,7 +1623,7 @@ def vasp_checks_menu():
         print("1. Check POSCAR for errors")
         print("2. Check INCAR for errors")
         print("3. Check KPOINTS")
-        print("q. Back to tools menu")
+        print("\nq. Back to tools menu")
         choice = input("\nChoose a file to check: ").strip().lower()
 
         match choice:
@@ -1668,7 +1668,7 @@ def tools_menu():
         print("4. Inspect a structure (formula, cell, symmetry, supercell)")
         print("5. Compare two structures")
         print("6. Clean calculation directory (reclaim disk)")
-        print("q. Return to main menu")
+        print("\nq. Return to main menu")
         choice = input("\nChoose a tools menu option: ").strip().lower()
 
         match choice:
@@ -1743,7 +1743,7 @@ def workflow_convergence_menu():
         print("1. Batch convergence calc CIFs")
         print("2. Batch convergence calc POSCARs")
         print("3. Batch compute convergence thresholds")
-        print("q. Back to workflow menu")
+        print("\nq. Back to workflow menu")
         choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
@@ -1826,7 +1826,7 @@ def workflow_optimisation_menu():
         print("2. Batch reoptimisation of optimised calcs")
         print("3. Batch gas conformer calculation")
         print("4. Batch reoptimisation of gas conformers")
-        print("q. Back to workflow menu")
+        print("\nq. Back to workflow menu")
         choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
@@ -1978,7 +1978,7 @@ def workflow_phonon_menu():
         print("1. Batch phonopy setup + force calcs")
         print("2. Batch force sets + force constants")
         print("3. Batch stability check (find structures with imaginary modes)")
-        print("q. Back to workflow menu")
+        print("\nq. Back to workflow menu")
         choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
@@ -2119,7 +2119,7 @@ def workflow_analysis_menu():
         print("7. Batch POP frequencies (for AMSET)")
         print("8. Batch ALL plots + thermal properties")
         print("9. Batch lattice energies")
-        print("q. Back to workflow menu")
+        print("\nq. Back to workflow menu")
         choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
@@ -2187,7 +2187,7 @@ def workflow_born_menu():
         print("\n--- Workflow: Batch BORN / dielectric ---")
         print("1. Batch submit BORN/dielectric calculations")
         print("2. Batch generate BORN files (after the jobs finish)")
-        print("q. Back to workflow menu")
+        print("\nq. Back to workflow menu")
         choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
@@ -2236,7 +2236,7 @@ def workflow_qha_menu():
         print("1. Set up volumes & submit energy calcs")
         print("2. Set up & submit phonons for each volume")
         print("3. Process results & run QHA analysis")
-        print("q. Back to workflow menu")
+        print("\nq. Back to workflow menu")
         choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
@@ -2325,7 +2325,7 @@ def workflow_phono3py_menu():
         print("4. Collect RTA sweep, select converged mesh, export kappa(T)")
         print("5. Production run at the selected mesh (RTA / LBTE / Wigner)")
         print("6. Export production kappa(T) (LBTE / Wigner)")
-        print("q. Back to workflow menu")
+        print("\nq. Back to workflow menu")
         choice = input("\nChoose an option: ").strip().lower()
 
         match choice:
@@ -2502,24 +2502,27 @@ def workflow_menu():
     while True:
         clear_screen()
         print("\n--- Workflow Menu (high-throughput) ---")
-        print(" In series (each waits on the one before):")
+        print("\n In series (each waits on the one before):")
         print("1. Batch convergence (CIFs / POSCARs / thresholds)")
         print("2. Batch optimisation (optimise / reoptimise / gas)")
-        print("3. Batch phonons (displacements + forces / force constants)")
-        print(" Alongside 3 (submit once 3's setup has made the phonon folders):")
+        print(
+            "3. Batch phonons (displacements + forces / force constants / "
+            "stability check)"
+        )
+        print("\n Alongside 3 (submit once 3's setup has made the phonon folders):")
         print("4. Batch BORN / dielectric (submit / generate BORN)")
-        print(" In parallel (after 3 and 4):")
+        print("\n In parallel (after 3 and 4):")
         print("5. Branch A: batch phono3py (lattice thermal conductivity)")
         print("6. Branch B: batch tensors (band gap, deformation, elastic) (WIP)")
-        print(" Final (needs both branches):")
+        print("\n Final (needs both branches):")
         print("7. AMSET transport + zT (WIP)")
-        print(" Other:")
+        print("\n Other:")
         print("8. Batch quasi-harmonic approximation (QHA)")
         print("9. Batch analysis & plotting")
         print("s. Batch results summary (CSV)")
         print("c. Batch cleanup (reclaim disk)")
         print("p. Check calculation progress")
-        print("q. Return to main menu")
+        print("\nq. Return to main menu")
         choice = input("\nChoose a workflow menu option: ").strip().lower()
 
         match choice:
@@ -2641,7 +2644,7 @@ def _print_main_menu_items(struct_mode, mag_state, output_state):
     print()
     _two_columns(f"t. {MAIN_MENU_ITEMS['t'][0]}", f"m. Operation mode ({struct_mode})")
     _two_columns(f"s. Magnetism ({mag_state})", f"v. Output ({output_state})")
-    print(" q. Exit")
+    print("\n q. Exit")
 
 
 def main_menu():

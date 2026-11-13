@@ -404,6 +404,52 @@ class CifConvertBatchTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertTrue(errors[0].endswith(": StopIteration"), errors[0])
 
+    def test_broken_cif_gets_no_folder(self):
+        _write(self.tmp / "good.cif")
+        _write(self.tmp / "broken.cif")
+
+        def conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
+            if Path(file_path).stem == "broken":
+                raise ValueError("No structure found in the input file.")
+            _write(Path(file_path).with_name("POSCAR"))
+
+        with mock.patch.object(common_file_conversion, "conversion", conversion):
+            cif_convert_batch(self.tmp)
+
+        self.assertTrue((self.tmp / "good" / "POSCAR").exists())
+        # nothing for later steps to find, and the original is untouched
+        self.assertFalse((self.tmp / "broken").exists())
+        self.assertTrue((self.tmp / "broken.cif").exists())
+
+    def test_conversion_that_skips_without_raising_gets_no_folder(self):
+        # cif_convert prints "Skipping file" and returns without a POSCAR
+        _write(self.tmp / "broken.cif")
+        with mock.patch.object(
+            common_file_conversion, "conversion", lambda **kwargs: None
+        ):
+            cif_convert_batch(self.tmp)
+        self.assertFalse((self.tmp / "broken").exists())
+
+    def test_stale_folder_from_older_run_is_cleared(self):
+        # older versions left the failed copy behind in its own folder
+        _write(self.tmp / "broken.cif")
+        _write(self.tmp / "broken" / "broken.cif")
+        with mock.patch.object(
+            common_file_conversion, "conversion", side_effect=ValueError("bad")
+        ):
+            cif_convert_batch(self.tmp)
+        self.assertFalse((self.tmp / "broken").exists())
+
+    def test_failed_reconversion_keeps_folder_with_other_files(self):
+        _write(self.tmp / "foo.cif")
+        _write(self.tmp / "foo" / "0_convergence_test" / "INCAR")
+        with mock.patch.object(
+            common_file_conversion, "conversion", side_effect=ValueError("bad")
+        ):
+            cif_convert_batch(self.tmp)
+        self.assertTrue((self.tmp / "foo" / "0_convergence_test" / "INCAR").exists())
+        self.assertFalse((self.tmp / "foo" / "foo.cif").exists())
+
 
 class DescribeExcTests(unittest.TestCase):
     def test_message_less_exception_gives_type_name(self):

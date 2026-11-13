@@ -54,37 +54,53 @@ def cif_convert_batch(CIF_dir):
     if not file_list:
         return
 
-    success, failed = 0, 0
+    success = 0
+    skipped = []
     for src in progress(file_list):
         # skip copies made on a previous run: those already live inside a
         # folder named after the cif, so re-scanning would nest them further
         if src.parent.name == src.stem:
             continue
         say(f"Running path {src}")
+        # structure folder sits next to the source cif so cifs with the
+        # same name in different subfolders don't collide
+        dir_path = src.parent / src.stem
+        # path to copy cif into its own folder
+        dest_name = dir_path / src.name
         try:
-            # structure folder sits next to the source cif so cifs with the
-            # same name in different subfolders don't collide
-            dir_path = src.parent / src.stem
-            # path to copy cif into its own folder
-            dest_name = dir_path / src.name
-            # make folder
             os.makedirs(dir_path, exist_ok=True)
             # copy the cif that was actually found (not a reconstructed path)
             shutil.copy(src, dest_name)
             common_file_conversion.conversion(
                 batch=True, file_path=dest_name, fmt_in="cif", fmt_out="vasp"
             )
-            # remove the copied cif now the POSCAR has been generated, so a
-            # rerun doesn't find a stray cif in the subfolder and process it a
-            # second time (the original in the parent directory is untouched).
-            # If the conversion above raised, this is skipped and the copy is
-            # left for the rerun guard to skip instead.
-            dest_name.unlink(missing_ok=True)
+            # cif_convert reports an unreadable cif and returns without a
+            # POSCAR rather than raising, so check for the output itself
+            if not (dir_path / "POSCAR").exists():
+                raise ValueError("no POSCAR was produced from the CIF")
             success += 1
         except Exception as exc:
-            failed += 1
+            skipped.append(src.name)
             print(f"ERROR processing {src}: {_describe_exc(exc)}")
-    say(f"CIF conversion complete: {success} succeeded, {failed} failed.")
+            print(
+                f"  Skipped {src.name}: no structure folder made, so the "
+                "later batch steps will not pick it up."
+            )
+        finally:
+            # remove the copied cif either way, so a rerun doesn't find a
+            # stray cif in the subfolder (the original is untouched); then
+            # drop the folder if that leaves it empty - a cif that failed to
+            # convert gets no folder, and a stale one from an older run that
+            # kept the failed copy is cleared. A folder that holds anything
+            # else (a POSCAR, earlier calculations) is never removed.
+            dest_name.unlink(missing_ok=True)
+            if dir_path.is_dir() and not any(dir_path.iterdir()):
+                dir_path.rmdir()
+    say(f"CIF conversion complete: {success} succeeded, {len(skipped)} failed.")
+    if skipped:
+        print(
+            f"Skipped (unreadable, left out of later steps): {', '.join(skipped)}"
+        )
 
 
 def POSCAR_convert_batch(POSCAR_dir, resources):

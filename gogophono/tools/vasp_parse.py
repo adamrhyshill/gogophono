@@ -11,7 +11,7 @@ from gogophono.io_menu.config import get_config
 from gogophono.io_menu.config import get_template_dir
 from gogophono.io_menu.mode import get_struct_mode
 from gogophono.io_menu.magnetism import get_magnetism
-from gogophono.io_menu.output import say
+from gogophono.io_menu.output import ok, say
 
 from importlib_resources import files
 
@@ -289,7 +289,7 @@ def check_all_overlaps(coords, tol=1e-3):
             print(f"  Atoms {i} and {j} are {d:.6f} Å apart")
         return False
     else:
-        print("No overlapping atoms found.")
+        ok("No overlapping atoms found.")
         return True
 
 
