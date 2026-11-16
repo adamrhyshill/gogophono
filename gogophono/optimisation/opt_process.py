@@ -1,3 +1,5 @@
+import datetime
+import json
 import os
 import re
 import shutil
@@ -9,6 +11,59 @@ import gogophono.io_menu.file_validation as fv
 import gogophono.tools.vasp_parse as vp
 import gogophono.io_menu.hpc_scripts as hpc
 from gogophono.io_menu.output import say
+
+# Written into an optimisation folder when its job is handed to the scheduler,
+# so a re-run of the batch step can tell a queued job (no output yet) from a
+# folder that was set up but never submitted.
+OPT_SUBMIT_RECORD = "optimisation_submitted.json"
+
+
+def _record_opt_submission(opt_folder_path, submitted):
+    try:
+        (Path(opt_folder_path) / OPT_SUBMIT_RECORD).write_text(
+            json.dumps(
+                {
+                    "submitted": bool(submitted),
+                    "date": datetime.datetime.now().isoformat(timespec="seconds"),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass  # only a convenience for the batch re-run check
+
+
+def optimisation_state(opt_folder_path):
+    """How far an optimisation folder got, for the batch steps.
+
+    Returns one of:
+
+        "complete"   POSCAR.Opt is there
+        "submitted"  the job was queued (recorded), or has produced Opt-NNN
+                     cycles - running, queued, or stopped without finishing
+        "prepared"   set up, but the submission was refused - safe to redo
+        "unknown"    a job script from before submissions were recorded and no
+                     output yet: it may still be in the queue
+        "none"       no optimisation folder (or an empty one)
+    """
+    opt = Path(opt_folder_path)
+    if not opt.is_dir():
+        return "none"
+    if fv.validate_opt_dir(opt):
+        return "complete"
+    if any(d.is_dir() for d in opt.glob("Opt-*")):
+        return "submitted"
+    record = opt / OPT_SUBMIT_RECORD
+    if record.is_file():
+        try:
+            submitted = json.loads(record.read_text(encoding="utf-8")).get("submitted")
+        except (OSError, ValueError, AttributeError):
+            submitted = True  # unreadable: assume queued rather than double up
+        return "submitted" if submitted else "prepared"
+    if any(opt.glob("*.sub")):
+        return "unknown"
+    return "none"
 
 
 def opt_setup(
@@ -88,8 +143,8 @@ def opt_setup(
         # write jobscript
         with open(sub_job_path, "w") as jobscript:
             jobscript.write(script_contents)
-        # submit job
-        hpc.submit_job(sub_job_path)
+        # submit job, and record it so a batch re-run does not queue it twice
+        _record_opt_submission(opt_folder_path, hpc.submit_job(sub_job_path))
     else:
         print("OVERLAPPING ATOMS IN POSCAR, OPTIMISATION WILL NOT CONTINUE.")
         print("CLEANING UP DIRECTORY.")
@@ -195,12 +250,22 @@ def reopt_setup(
     # increment label for the new stage
     new_label = fv.increment_label(max_label_folder)
 
+    # previous stage folder (source of INCAR/KPOINTS/POTCAR/POSCAR.Opt). It must
+    # have finished: checked before the new folder is made, because a half-built
+    # new stage would become the "latest" one and block every later reoptimisation
+    prev_folder_path = Path(parent_folder / f"{max_label_folder}_{stem}_optimisation")
+    if not fv.validate_opt_dir(prev_folder_path):
+        print(
+            f"Cannot reoptimise {parent_folder.name}: its latest stage "
+            f"{prev_folder_path.name} has not finished (no POSCAR.Opt). Wait for "
+            "it, restart it from the Optimisation menu if it stopped, or delete "
+            "it to reoptimise from the stage before."
+        )
+        return False
+
     # make the new opt folder, keeping the stem
     opt_folder_path = Path(parent_folder / f"{new_label}_{stem}_optimisation")
     os.makedirs(opt_folder_path, exist_ok=True)
-
-    # previous stage folder (source of INCAR/KPOINTS/POTCAR/POSCAR.Opt)
-    prev_folder_path = Path(parent_folder / f"{max_label_folder}_{stem}_optimisation")
 
     # copy INCAR from previous opt stage
     incar_path = prev_folder_path / "INCAR"
@@ -245,8 +310,8 @@ def reopt_setup(
         # write jobscript
         with open(sub_job_path, "w") as jobscript:
             jobscript.write(script_contents)
-        # submit job
-        hpc.submit_job(sub_job_path)
+        # submit job, and record it so a batch re-run does not queue it twice
+        _record_opt_submission(opt_folder_path, hpc.submit_job(sub_job_path))
     else:
         print("OVERLAPPING ATOMS IN POSCAR, OPTIMISATION WILL NOT CONTINUE.")
         print("CLEANING UP DIRECTORY.")
@@ -716,8 +781,8 @@ def opt_gas_setup(
         # write jobscript
         with open(sub_job_path, "w") as jobscript:
             jobscript.write(script_contents)
-        # submit job
-        hpc.submit_job(sub_job_path)
+        # submit job, and record it so a batch re-run does not queue it twice
+        _record_opt_submission(opt_folder_path, hpc.submit_job(sub_job_path))
     else:
         print("OVERLAPPING ATOMS IN POSCAR, OPTIMISATION WILL NOT CONTINUE.")
         print("CLEANING UP DIRECTORY.")

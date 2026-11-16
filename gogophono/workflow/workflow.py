@@ -277,6 +277,7 @@ def batch_optimise_calc(parent_dir, override, conv_values, resources):
         return
     say("Setting up optimisation simulations")
     success, failed, skipped = 0, 0, 0
+    done, queued = [], []
     for conv_file_path in progress(conv_file_list):
         conv_file_path = Path(conv_file_path)
         say(f"Running path {conv_file_path}")
@@ -286,6 +287,14 @@ def batch_optimise_calc(parent_dir, override, conv_values, resources):
         if not validate_conv_dir(conv_parent):
             skipped += 1
             print(f"NO CONVERGENCE DATA FOR {conv_file_path}! SKIPPING FILE")
+            continue
+        # a re-run of this step (e.g. after new structures were added) must not
+        # queue the existing ones again
+        if _skip_existing_optimisation(
+            conv_parent.parent / "1_structure_optimisation",
+            conv_parent.parent.name, done, queued,
+        ):
+            skipped += 1
             continue
 
         try:
@@ -309,6 +318,44 @@ def batch_optimise_calc(parent_dir, override, conv_values, resources):
         f"Optimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing_optimisations(done, queued)
+
+
+def _skip_existing_optimisation(opt_folder, name, done, queued):
+    """True (and noted in ``done`` / ``queued``) when ``opt_folder``'s
+    optimisation is finished or already in the queue; see
+    :func:`opt_process.optimisation_state`. A folder that was set up but never
+    submitted is redone."""
+    state = opt_process.optimisation_state(opt_folder)
+    if state == "complete":
+        done.append(name)
+        return True
+    if state == "submitted":
+        queued.append(name)
+        return True
+    if state == "unknown":
+        print(
+            f"{name}: an optimisation job script exists but there is no record of "
+            "its submission and no output yet - it may still be queued. SKIPPING. "
+            f"If it was never submitted, delete {opt_folder} and re-run this step."
+        )
+        queued.append(name)
+        return True
+    if state == "prepared":
+        say(f"{name}: optimisation set up but never submitted - redoing")
+    return False
+
+
+def _report_existing_optimisations(done, queued):
+    """Name the structures a batch optimisation left alone, and why."""
+    if done:
+        print(f"  Already optimised (left alone): {', '.join(sorted(done))}")
+    if queued:
+        print(
+            f"  Already submitted - queued, running or stopped (left alone): "
+            f"{', '.join(sorted(queued))}. A stopped one is restarted from the "
+            "Optimisation menu, not here."
+        )
 
 
 def batch_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resources):
@@ -328,12 +375,15 @@ def batch_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resources
             print(f"NO OPTIMISATION DATA FOR {opt_path}! SKIPPING FILE")
             continue
         try:
-            opt_process.reopt_setup(
+            # False: its latest stage has not finished (reopt_setup says so)
+            if opt_process.reopt_setup(
                 opt_path,
                 incar_tag_change,
                 incar_value_change,
                 resources,
-            )
+            ) is False:
+                skipped += 1
+                continue
             success += 1
         except Exception as exc:
             failed += 1
@@ -375,12 +425,15 @@ def batch_gas_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resou
             print(f"NO OPTIMISATION DATA FOR {opt_path}! SKIPPING")
             continue
         try:
-            opt_process.reopt_setup(
+            # False: its latest stage has not finished (reopt_setup says so)
+            if opt_process.reopt_setup(
                 opt_path,
                 incar_tag_change,
                 incar_value_change,
                 resources,
-            )
+            ) is False:
+                skipped += 1
+                continue
             success += 1
         except Exception as exc:
             failed += 1
@@ -398,6 +451,7 @@ def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
         return
     say("Setting up gas optimisation simulations")
     success, failed, skipped = 0, 0, 0
+    done, queued = [], []
     for gas_file_path in progress(gas_file_list):
         gas_file_path = Path(gas_file_path)
         say(f"Running path {gas_file_path}")
@@ -433,6 +487,15 @@ def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
                 )
                 continue
 
+        # the folder opt_gas_setup writes; leave finished / queued ones alone
+        gas_opt = (
+            Path(conv_parent).parent / GAS_DIR_NAME
+            / f"1_{gas_file_path.stem}_optimisation"
+        )
+        if _skip_existing_optimisation(gas_opt, gas_file_path.stem, done, queued):
+            skipped += 1
+            continue
+
         try:
             opt_process.opt_gas_setup(
                 gas_file_path,
@@ -448,6 +511,7 @@ def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
         f"Gas optimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing_optimisations(done, queued)
 
 
 def _optimised_structure_dirs(parent_dir, include_superseded=False):

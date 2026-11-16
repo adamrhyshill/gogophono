@@ -1924,6 +1924,113 @@ class InheritConvergenceTests(unittest.TestCase):
         )
 
 
+STO_POSCAR = """STO
+1.0
+3.905 0 0
+0 3.905 0
+0 0 3.905
+Sr Ti O
+1 1 3
+Direct
+0 0 0
+0.5 0.5 0.5
+0.5 0.5 0
+0.5 0 0.5
+0 0.5 0.5
+"""
+
+
+class OptimisationResubmitTests(unittest.TestCase):
+    """Re-running batch optimisation (e.g. after adding a soft-mode structure)
+    sets up only the new structures; reoptimisation can still be repeated."""
+
+    def setUp(self):
+        from gogophono.optimisation import opt_process
+        from gogophono.tools import vasp_parse as vp
+
+        self.opt_process, self.vp = opt_process, vp
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _converged(self, name):
+        conv = self.tmp / name / "0_convergence_test"
+        _write(conv / "full_convergence_data.csv", "x\n1\n")
+        _write(conv / "INCAR_CONV", "ENCUT=500\n")
+        self.vp.write_k_points(conv / "KPOINTS_CONV", [6, 6, 6], "KPOINTS_CONV")
+        return self.tmp / name / "1_structure_optimisation"
+
+    def test_optimisation_state(self):
+        state = self.opt_process.optimisation_state
+        opt = self.tmp / "a" / "1_structure_optimisation"
+        self.assertEqual(state(opt), "none")
+        _write(opt / "optimise_python_VASP.sub")
+        self.assertEqual(state(opt), "unknown")  # older run, no record
+        self.opt_process._record_opt_submission(opt, False)
+        self.assertEqual(state(opt), "prepared")
+        self.opt_process._record_opt_submission(opt, True)
+        self.assertEqual(state(opt), "submitted")
+        (opt / self.opt_process.OPT_SUBMIT_RECORD).unlink()
+        (opt / "Opt-001").mkdir()
+        self.assertEqual(state(opt), "submitted")  # running or stopped
+        _write(opt / "POSCAR.Opt", STO_POSCAR)
+        self.assertEqual(state(opt), "complete")
+
+    def test_only_new_or_never_submitted_structures_are_set_up(self):
+        _write(self._converged("done") / "POSCAR.Opt", STO_POSCAR)
+        (self._converged("running") / "Opt-001").mkdir(parents=True)
+        queued = self._converged("queued")
+        queued.mkdir()
+        self.opt_process._record_opt_submission(queued, True)
+        refused = self._converged("refused")
+        refused.mkdir()
+        self.opt_process._record_opt_submission(refused, False)
+        self._converged("new")
+
+        with mock.patch.object(self.opt_process, "opt_setup") as setup, \
+                mock.patch("builtins.print") as printed:
+            workflow.batch_optimise_calc(self.tmp, False, None, None)
+        set_up = sorted(Path(c.args[0]).parent.name for c in setup.call_args_list)
+        self.assertEqual(set_up, ["new", "refused"])
+        text = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+        self.assertIn("Already optimised (left alone): done", text)
+        self.assertIn("left alone): queued, running", text)
+
+    def test_reoptimisation_can_be_repeated(self):
+        opt = self.tmp / "STO" / "1_structure_optimisation"
+        _write(opt / "POSCAR.Opt", STO_POSCAR)
+        _write(opt / "INCAR", "ENCUT = 500\nIVDW = 11\n")
+        _write(opt / "KPOINTS", "k")
+        _write(opt / "POTCAR", "p")
+        hpc = self.opt_process.hpc
+        with mock.patch.object(hpc, "submit_job", return_value=True) as submit, \
+                mock.patch.object(hpc, "write_job_script", return_value="#!"), \
+                mock.patch.object(
+                    hpc, "resolve_resources_for_poscar", side_effect=lambda r, p: r
+                ), mock.patch("builtins.print"):
+            resources = hpc.JobResources(4, "1-0", 1)
+            workflow.batch_reopt_calc(self.tmp, ["IVDW"], [12], resources)
+            stage_a = self.tmp / "STO" / "1A_structure_optimisation"
+            self.assertEqual(self.opt_process.optimisation_state(stage_a), "submitted")
+            # 1A still running: refused, and no half-built 1B left to block later
+            workflow.batch_reopt_calc(self.tmp, ["IVDW"], [13], resources)
+            self.assertFalse((self.tmp / "STO" / "1B_structure_optimisation").exists())
+            # 1A finishes; reoptimising again builds on it
+            _write(stage_a / "POSCAR.Opt", STO_POSCAR)
+            workflow.batch_reopt_calc(self.tmp, ["IVDW"], [13], resources)
+        self.assertEqual(submit.call_count, 2)
+        for label, ivdw in (("1A", 12), ("1B", 13)):
+            folder = self.tmp / "STO" / f"{label}_structure_optimisation"
+            self.assertEqual(self.vp.parse_incar(folder / "INCAR")["IVDW"], ivdw)
+        # and a batch optimisation re-run touches none of it
+        _write(self.tmp / "STO" / "0_convergence_test" / "full_convergence_data.csv", "x")
+        _write(self.tmp / "STO" / "0_convergence_test" / "INCAR_CONV", "ENCUT=500\n")
+        _write(self.tmp / "STO" / "0_convergence_test" / "KPOINTS_CONV", "a\n0\nG\n6 6 6\n")
+        with mock.patch.object(self.opt_process, "opt_setup") as setup, \
+                mock.patch("builtins.print"):
+            workflow.batch_optimise_calc(self.tmp, False, None, None)
+        setup.assert_not_called()
+
+
 class SupersededStructureTests(unittest.TestCase):
     """A followed structure is replaced by its distortion in the batch stages."""
 
