@@ -139,14 +139,20 @@ sampled. For structures with a real soft mode, Batch phonons → *Follow soft
 modes* displaces each one along its softest mode (in the most symmetric
 direction of a degenerate mode, in a cell matching its q-point) and writes the
 result as a new structure folder beside it (`<name>_soft_<q>/POSCAR`, with
-`soft_mode_origin.json`). The next batch convergence → optimisation → phonons
-pass then takes it to the lower-symmetry phase. Imaginary modes that look
-numerical are not followed; the step says what to fix instead. You can choose
-to exclude each original in favour of its distortion: a `SUPERSEDED.json` marker
-in its folder makes every batch stage after optimisation skip it, while the
-progress report and results summary still list it as superseded. Batch phonons →
-*Superseded structures* lists the chains (`STO -> STO_soft_Gamma -> ...`) and
-restores any of them; deleting the marker does the same.
+`soft_mode_origin.json`). By default the distortion inherits its original's
+converged ENCUT and k-point *spacing* (a cell doubled along an axis gets half the
+k-points along it) as a ready `0_convergence_test` with
+`convergence_inherited.json`, so it skips the convergence test and goes straight
+to batch optimisation → phonons, which take it to the lower-symmetry phase.
+Answer no to that prompt (or delete the folder) to run a full convergence test,
+for example when the distortion could open or close a gap or change the
+magnetic order. Imaginary modes that look numerical are not followed; the step
+says what to fix instead. You can choose to exclude each original in favour of
+its distortion: a `SUPERSEDED.json` marker in its folder makes every batch stage
+after optimisation skip it, while the progress report and results summary still
+list it as superseded. Batch phonons → *Superseded structures* lists the chains
+(`STO -> STO_soft_Gamma -> ...`), restores any of them (deleting the marker does
+the same), and excludes again any included structure that has a distortion.
 
 The numbered menus are the single-structure toolbox: for inspecting and
 fixing one structure, and for options the batch steps do not offer, such as

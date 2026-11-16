@@ -1930,7 +1930,11 @@ def soft_mode_distortion(ph, q, amplitude=SOFT_MODE_AMPLITUDE):
 
 
 def follow_soft_mode(
-    opt_folder_path, stability=None, amplitude=SOFT_MODE_AMPLITUDE, supersede=False
+    opt_folder_path,
+    stability=None,
+    amplitude=SOFT_MODE_AMPLITUDE,
+    supersede=False,
+    inherit_convergence=True,
 ):
     """Write a structure displaced along the softest imaginary mode.
 
@@ -1946,12 +1950,22 @@ def follow_soft_mode(
     With ``supersede`` the original is marked as replaced by the new structure
     (:mod:`gogophono.tools.supersede`), so the batch stages skip it from then on.
 
+    With ``inherit_convergence`` (the default) the new structure also gets the
+    original's converged ENCUT and k-point spacing as a ready
+    ``0_convergence_test`` (:func:`gogophono.convergence.inherit.inherit_convergence`),
+    so it goes straight to batch optimisation without a convergence test of its
+    own; without it, it starts from the convergence test like any new structure.
+
     Never overwrites: an existing folder is reported and reused. Returns the new
     POSCAR's path, or None when there was nothing to follow or it failed.
     """
     new_poscar = _write_soft_mode_structure(opt_folder_path, stability, amplitude)
+    struct_dir = _phon_folder(opt_folder_path).parent
+    if new_poscar is not None and inherit_convergence:
+        from gogophono.convergence import inherit
+
+        inherit.inherit_convergence(struct_dir, new_poscar.parent)
     if new_poscar is not None and supersede:
-        struct_dir = _phon_folder(opt_folder_path).parent
         supersede_mod.mark_superseded(
             struct_dir, new_poscar.parent, "unstable: soft mode followed"
         )

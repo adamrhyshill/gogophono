@@ -10,6 +10,7 @@ As with test_gas_workflow, heavy third-party libraries the modules import at loa
 time are replaced with lightweight stand-ins only when they are not installed.
 """
 
+import json
 import sys
 import types
 import shutil
@@ -1752,7 +1753,8 @@ class BatchFollowSoftModesTests(unittest.TestCase):
 
         followed = []
 
-        def follow(opt_path, stability, amplitude, supersede):
+        def follow(opt_path, stability, amplitude, supersede, inherit_convergence):
+            self.assertTrue(inherit_convergence)  # the default
             followed.append((Path(opt_path).parent.name, supersede))
             return _write(tmp / "STO_soft_q0.5_0.5_0.5" / "POSCAR")
 
@@ -1780,6 +1782,146 @@ class BatchFollowSoftModesTests(unittest.TestCase):
         with mock.patch.object(phonopy_process, "harmonic_stability") as check:
             self.assertIsNone(workflow.batch_follow_soft_modes(tmp))
         check.assert_not_called()
+
+
+def _cubic_poscar(a, n_cells=1):
+    """A cubic perovskite POSCAR, ``n_cells`` repeats per axis (positions are
+    placeholders - only the lattice and the species line matter here)."""
+    count = n_cells ** 3
+    lines = [
+        "STO", "1.0",
+        f"{a * n_cells} 0 0", f"0 {a * n_cells} 0", f"0 0 {a * n_cells}",
+        "Sr Ti O", f"{count} {count} {3 * count}", "Direct",
+    ]
+    lines += ["0 0 0"] * (5 * count)
+    return "\n".join(lines) + "\n"
+
+
+class InheritConvergenceTests(unittest.TestCase):
+    """A soft-mode distortion reuses its parent's ENCUT and k-point spacing."""
+
+    def setUp(self):
+        from gogophono.convergence import inherit
+        from gogophono.tools import vasp_parse as vp
+
+        self.inherit, self.vp = inherit, vp
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        # the parent ran its optimisation at ENCUT 520, 8x8x8
+        opt = self.tmp / "STO" / "1_structure_optimisation"
+        _write(opt / "POSCAR.Opt", _cubic_poscar(3.905))
+        _write(opt / "INCAR", "ENCUT = 520\nISIF = 3\n")
+        _write(opt / "POTCAR", "Sr Ti O potcar")
+        vp.write_k_points(opt / "KPOINTS", [8, 8, 8], "KPOINTS")
+        # its R-point distortion: 2x2x2, relaxed a touch smaller than 2a
+        self.new = self.tmp / "STO_soft_q0.5_0.5_0.5"
+        _write(self.new / "POSCAR", _cubic_poscar(3.9, n_cells=2))
+        # write_incar needs the user's templates/config; keep the test hermetic
+        patcher = mock.patch.object(
+            vp, "write_incar",
+            lambda path, cutoff, name, stage, *a, **k: path.with_name(name).write_text(
+                f"ENCUT={cutoff}\n"
+            ),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_kmesh_keeps_the_spacing_not_the_mesh(self):
+        scale = self.inherit.scale_kmesh
+        self.assertEqual(scale([8, 8, 8], [1 / 3.905] * 3, [1 / 7.81] * 3), [4, 4, 4])
+        # relaxed a fraction of a percent smaller: no extra k-point
+        self.assertEqual(scale([8, 8, 8], [1 / 3.905] * 3, [1 / 7.80] * 3), [4, 4, 4])
+        # doubled along c only
+        self.assertEqual(
+            scale([8, 8, 8], [1 / 3.905] * 3, [1 / 3.905, 1 / 3.905, 1 / 7.81]),
+            [8, 8, 4],
+        )
+        # the parent's finest axis sets the spacing for every new axis
+        self.assertEqual(scale([8, 8, 5], [0.25, 0.25, 0.125], [0.25] * 3), [10, 10, 10])
+
+    def test_writes_a_convergence_folder_ready_for_optimisation(self):
+        from gogophono.io_menu.file_validation import validate_conv_dir
+        from gogophono.workflow import status_report
+
+        with mock.patch("builtins.print"):
+            record = self.inherit.inherit_convergence(self.tmp / "STO", self.new)
+        conv = self.new / "0_convergence_test"
+        self.assertEqual(record["kpoints"], [4, 4, 4])
+        self.assertEqual(record["parent_kpoints"], [8, 8, 8])
+        self.assertEqual(self.vp.parse_k_points(conv / "KPOINTS_CONV"), [4, 4, 4])
+        self.assertEqual((conv / "POTCAR").read_text(), "Sr Ti O potcar")
+        self.assertTrue(validate_conv_dir(conv))
+        # batch optimisation finds it; batch convergence leaves it alone
+        self.assertIn(
+            conv / self.inherit.INHERITED_MARKER,
+            workflow.find_files(self.tmp, "converge_ready"),
+        )
+        self.assertNotIn(self.new / "POSCAR", workflow.starting_poscars(self.tmp))
+        # the progress report counts it as done, but says it was inherited
+        text, done, total = status_report.convergence_status(conv)
+        self.assertTrue(text.startswith("INHERITED from STO"))
+        self.assertIn("8x8x8 -> 4x4x4", text)
+        self.assertEqual((done, total), (0, 0))
+        self.assertEqual(
+            status_report.processing_status(conv), "DONE - k-points 4x4x4, ENCUT 520 eV"
+        )
+
+    def test_batch_optimisation_uses_the_inherited_values(self):
+        with mock.patch("builtins.print"):
+            self.inherit.inherit_convergence(self.tmp / "STO", self.new)
+        with mock.patch.object(workflow.opt_process, "opt_setup") as setup, \
+                mock.patch("builtins.print"):
+            workflow.batch_optimise_calc(self.tmp, False, None, None)
+        setup.assert_called_once()
+        conv_dir, values = setup.call_args.args[:2]
+        self.assertEqual(Path(conv_dir), self.new / "0_convergence_test")
+        self.assertEqual(values, [4, 4, 4, 520])
+
+    def test_an_existing_convergence_folder_is_left_alone(self):
+        _write(self.new / "0_convergence_test" / "INCAR", "user's own")
+        with mock.patch("builtins.print"):
+            self.assertIsNone(
+                self.inherit.inherit_convergence(self.tmp / "STO", self.new)
+            )
+        self.assertFalse(
+            (self.new / "0_convergence_test" / "KPOINTS_CONV").exists()
+        )
+
+    def test_nothing_to_inherit_leaves_the_usual_convergence_test(self):
+        orphan = self.tmp / "orphan"
+        orphan.mkdir()
+        with mock.patch("builtins.print"):
+            self.assertIsNone(self.inherit.inherit_convergence(orphan, self.new))
+        self.assertFalse((self.new / "0_convergence_test").exists())
+        self.assertIn(self.new / "POSCAR", workflow.starting_poscars(self.tmp))
+
+    def test_different_species_need_a_new_potcar_and_a_failure_cleans_up(self):
+        _write(
+            self.new / "POSCAR",
+            _cubic_poscar(3.9, n_cells=2).replace("Sr Ti O", "Ba Ti O"),
+        )
+        with mock.patch.object(self.vp, "create_potcar", return_value=False) as make, \
+                mock.patch("builtins.print"):
+            self.assertIsNone(
+                self.inherit.inherit_convergence(self.tmp / "STO", self.new)
+            )
+        make.assert_called_once()
+        self.assertFalse((self.new / "0_convergence_test").exists())
+
+    def test_follow_soft_mode_inherits_unless_told_not_to(self):
+        stub = mock.patch.object(
+            phonopy_process, "_write_soft_mode_structure",
+            return_value=self.new / "POSCAR",
+        )
+        opt = self.tmp / "STO" / "1_structure_optimisation"
+        with stub, mock.patch("builtins.print"):
+            phonopy_process.follow_soft_mode(opt, stability={}, inherit_convergence=False)
+        self.assertFalse((self.new / "0_convergence_test").exists())
+        with stub, mock.patch("builtins.print"):
+            phonopy_process.follow_soft_mode(opt, stability={})
+        self.assertTrue(
+            (self.new / "0_convergence_test" / self.inherit.INHERITED_MARKER).is_file()
+        )
 
 
 class SupersededStructureTests(unittest.TestCase):
@@ -1854,6 +1996,53 @@ class SupersededStructureTests(unittest.TestCase):
         self.assertIn(
             "STO", [d.name for d in workflow._optimised_structure_dirs(self.tmp)]
         )
+
+    def _origin(self, child, parent):
+        _write(
+            child / phonopy_process.SOFT_MODE_RECORD,
+            json.dumps({"parent_structure": str(parent)}),
+        )
+
+    def test_a_restored_structure_can_be_excluded_again(self):
+        self._origin(self.tmp / "STO_soft_Gamma", self.tmp / "STO")
+        self.supersede.mark_superseded(
+            self.tmp / "STO", self.tmp / "STO_soft_Gamma", "soft mode followed"
+        )
+        with mock.patch("builtins.print"):
+            workflow.batch_superseded(self.tmp, restore=["STO"])
+        self.assertEqual(
+            workflow.soft_mode_replacements(self.tmp),
+            [(self.tmp / "STO", self.tmp / "STO_soft_Gamma")],
+        )
+        # listed as excludable
+        with mock.patch("builtins.print") as printed:
+            workflow.batch_superseded(self.tmp)
+        text = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+        self.assertIn("can be excluded again", text)
+        self.assertIn("STO   (distortion: STO_soft_Gamma)", text)
+
+        with mock.patch("builtins.print"):
+            marked = workflow.batch_superseded(self.tmp, exclude=["STO"])
+        self.assertEqual([d.name for d in marked], ["STO"])
+        self.assertEqual(
+            self.supersede.superseded_by(self.tmp / "STO")["superseded_by"],
+            "STO_soft_Gamma",
+        )
+        self.assertEqual(workflow.soft_mode_replacements(self.tmp), [])
+        self.assertNotIn(
+            "STO",
+            [d.name for d in workflow._optimised_structure_dirs(self.tmp)],
+        )
+
+    def test_replacements_found_from_a_single_structure_folder(self):
+        # recorded with a path relative to some other working directory
+        self._origin(self.tmp / "STO_soft_Gamma", "elsewhere/STO")
+        self.assertEqual(
+            workflow.soft_mode_replacements(self.tmp / "STO"),
+            [(self.tmp / "STO", self.tmp / "STO_soft_Gamma")],
+        )
+        # but a neighbour's distortion is not this structure's
+        self.assertEqual(workflow.soft_mode_replacements(self.tmp / "MgO"), [])
 
     def test_follow_soft_mode_can_mark_the_original(self):
         stub = mock.patch.object(

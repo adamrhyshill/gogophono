@@ -270,7 +270,9 @@ def batch_convergence_param_calc(parent_dir, safe_mode, threshold_cut, threshold
 
 def batch_optimise_calc(parent_dir, override, conv_values, resources):
     say("Running batch optimisation calculation")
-    conv_file_list = find_files(parent_dir, "converge_full")
+    # processed convergence tests, and structures that inherited their parent's
+    # converged settings (soft-mode distortions)
+    conv_file_list = find_files(parent_dir, "converge_ready")
     if not conv_file_list:
         return
     say("Setting up optimisation simulations")
@@ -533,8 +535,9 @@ def _print_all_superseded_note(parent_dir, skipped):
         )
     if not_optimised:
         print(
-            "  Replacements that are not optimised yet need Workflow -> 1. Batch "
-            "convergence and 2. Batch optimisation before the phonon stages."
+            "  Replacements that are not optimised yet need Workflow -> 2. Batch "
+            "optimisation before the phonon stages (and 1. Batch convergence "
+            "first, unless they inherited their original's convergence)."
         )
     print(
         "  To work on the originals instead, restore them with Batch phonons -> "
@@ -1004,7 +1007,10 @@ def _print_stability_table(rows, mesh):
 
 
 def batch_follow_soft_modes(
-    parent_dir, amplitude=phonopy_process.SOFT_MODE_AMPLITUDE, exclude_original=True
+    parent_dir,
+    amplitude=phonopy_process.SOFT_MODE_AMPLITUDE,
+    exclude_original=True,
+    inherit_convergence=True,
 ):
     """Write a distorted structure for every unstable structure in a batch.
 
@@ -1020,6 +1026,10 @@ def batch_follow_soft_modes(
     With ``exclude_original`` each followed structure is marked as superseded by
     its distortion, so the later batch stages (BORN, phono3py, QHA, analysis,
     ...) skip it - an already superseded one is not followed again.
+
+    With ``inherit_convergence`` each distorted structure reuses its original's
+    converged ENCUT and k-point spacing (see :mod:`gogophono.convergence.inherit`),
+    so it goes straight to batch optimisation.
 
     Returns the rows (structure, assessment, outcome), or None when no optimised
     structures were found.
@@ -1061,6 +1071,7 @@ def batch_follow_soft_modes(
             new_poscar = phonopy_process.follow_soft_mode(
                 opt_path, stability=result, amplitude=amplitude,
                 supersede=exclude_original,
+                inherit_convergence=inherit_convergence,
             )
         except Exception as exc:
             print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
@@ -1087,15 +1098,35 @@ def batch_follow_soft_modes(
             r for r in made
             if root not in Path(r["outcome"][3:]).resolve().parents
         ]
+        inherited = [
+            r for r in made
+            if (Path(r["outcome"][3:]) / CONV_DIR_NAME / "convergence_inherited.json").is_file()
+        ]
+        if inherited and len(inherited) == len(made):
+            series = (
+                "They inherited their original's ENCUT and k-point spacing, so "
+                "skip the convergence test: Workflow -> 2. Batch optimisation "
+                "(ISIF=3 lets the cell relax with the distortion), then 3. Batch "
+                "phonons"
+            )
+        else:
+            series = (
+                "Run them through the usual series - Workflow -> 1. Batch "
+                "convergence, 2. Batch optimisation (ISIF=3 lets the cell relax "
+                "with the distortion), 3. Batch phonons"
+            )
+            if inherited:
+                series += (
+                    f" ({len(inherited)} of them inherited their original's "
+                    "convergence and can go straight to optimisation)"
+                )
         print(
             "\nNext: the distorted structures are new structure folders (one "
-            "POSCAR each, plus soft_mode_origin.json). Run them through the "
-            "usual series - Workflow -> 1. Batch convergence, 2. Batch "
-            "optimisation (ISIF=3 lets the cell relax with the distortion), 3. "
-            "Batch phonons - then this stability check again. If a new soft mode "
-            "appears, follow it the same way; when the spectrum is stable, compare "
-            "its energy per atom with the parent's (Analysis -> polymorph "
-            "comparison) to confirm it went downhill."
+            f"POSCAR each, plus soft_mode_origin.json). {series} - then this "
+            "stability check again. If a new soft mode appears, follow it the same "
+            "way; when the spectrum is stable, compare its energy per atom with "
+            "the parent's (Analysis -> polymorph comparison) to confirm it went "
+            "downhill."
         )
         if exclude_original:
             print(
@@ -1112,29 +1143,89 @@ def batch_follow_soft_modes(
     return rows
 
 
-def batch_superseded(parent_dir, restore=None):
-    """List the superseded structures under ``parent_dir``; optionally restore.
+def soft_mode_replacements(parent_dir):
+    """Structures that have a soft-mode distortion but are not superseded by it.
+
+    Typically originals restored earlier. Returns ``[(original, replacement)]``
+    sorted by name, the replacement being the most recently written distortion
+    of that original. Distortions are found under ``parent_dir`` and beside it
+    (a single structure's folder has its distortions next to it).
+    """
+    root = _search_root(parent_dir)
+    inside = set(root.rglob(phonopy_process.SOFT_MODE_RECORD))
+    beside = set(root.parent.glob(f"*/{phonopy_process.SOFT_MODE_RECORD}")) - inside
+    latest = {}
+    for record_path in inside | beside:
+        child = record_path.parent
+        try:
+            parent = json.loads(record_path.read_text(encoding="utf-8"))[
+                "parent_structure"
+            ]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        original = Path(parent)
+        if not original.is_dir():
+            # recorded relative to another working directory: it sits beside
+            original = child.parent / original.name
+        if not original.is_dir() or supersede.superseded_by(original) is not None:
+            continue
+        key = original.resolve()
+        if record_path in beside and key != root.resolve():
+            continue  # a neighbouring folder's distortion, not this one's
+        stamp = record_path.stat().st_mtime
+        if key not in latest or stamp > latest[key][2]:
+            latest[key] = (original, child, stamp)
+    return sorted(
+        ((orig, child) for orig, child, _ in latest.values()),
+        key=lambda pair: pair[0].name,
+    )
+
+
+def batch_superseded(parent_dir, restore=None, exclude=None):
+    """List the superseded structures under ``parent_dir``; restore or re-exclude.
 
     ``restore`` is None (just list), ``"all"``, or a collection of structure
-    folder names to bring back into the batch stages. Each line shows the chain of
-    replacements, e.g. ``STO -> STO_soft_Gamma -> STO_soft_Gamma_soft_q0.5_0.5_0``,
-    so a structure followed more than once is easy to trace. Returns the
-    superseded folders still marked after any restore.
+    folder names to bring back into the batch stages. ``exclude`` does the
+    reverse for structures that have a soft-mode distortion but are currently
+    included (see :func:`soft_mode_replacements`, e.g. restored earlier): it marks
+    them as superseded by that distortion again. Each superseded line shows the
+    chain of replacements, e.g.
+    ``STO -> STO_soft_Gamma -> STO_soft_Gamma_soft_q0.5_0.5_0``, so a structure
+    followed more than once is easy to trace. Returns the superseded folders
+    still marked after any change.
     """
-    marked = supersede.find_superseded(parent_dir)
-    if not marked:
-        print(f"No superseded structures under {parent_dir}.")
-        return []
-
     if restore is not None:
         names = None if restore == "all" else set(restore)
-        for struct_dir in marked:
+        for struct_dir in supersede.find_superseded(parent_dir):
             if names is None or struct_dir.name in names:
                 supersede.restore(struct_dir)
                 print(f"Restored {struct_dir.name}: the batch stages include it again.")
-        marked = supersede.find_superseded(parent_dir)
-        if not marked:
-            return []
+    if exclude is not None:
+        names = None if exclude == "all" else set(exclude)
+        for original, replacement in soft_mode_replacements(parent_dir):
+            if names is None or original.name in names:
+                supersede.mark_superseded(
+                    original, replacement, "excluded in favour of its soft-mode distortion"
+                )
+                print(
+                    f"Excluded {original.name}: the batch stages skip it in favour "
+                    f"of {replacement.name}."
+                )
+
+    marked = supersede.find_superseded(parent_dir)
+    included = soft_mode_replacements(parent_dir)
+    if not marked and not included:
+        print(f"No superseded structures under {parent_dir}.")
+        return []
+    if included:
+        print(
+            "\nIncluded in the batch stages, though a soft-mode distortion of them "
+            "exists (can be excluded again):"
+        )
+        for original, replacement in included:
+            print(f"  {original.name}   (distortion: {replacement.name})")
+    if not marked:
+        return []
 
     print(f"\nSuperseded structures under {parent_dir} (skipped by batch stages):")
     for struct_dir in marked:

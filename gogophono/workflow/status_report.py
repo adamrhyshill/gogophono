@@ -196,8 +196,15 @@ def convergence_total(conv_dir):
 
 def convergence_status(conv_dir):
     """Return ``(text, done, total)`` describing the convergence run."""
+    from gogophono.convergence import inherit
+
     conv_dir = Path(conv_dir)
     csv_path = conv_dir / CONV_CSV_NAME
+    record = inherit.inherited_from(conv_dir)
+    if record is not None and not csv_path.is_file():
+        # a derived structure reusing its parent's settings: nothing to run, so
+        # it counts as done (0 of 0 tests)
+        return (inherit.describe_inherited(record), 0, 0)
     if not csv_path.is_file():
         # no results yet: either still queued, or died before writing any row
         if has_failure_signature(conv_dir):
@@ -683,9 +690,10 @@ def report_progress(parent_dir):
                 flag += f"  -> superseded by {replaced.get('superseded_by', '?')}"
             print(f"[{i}] {status['name']}{flag}")
             if replaced:
+                reason = replaced.get("reason") or "soft mode followed"
                 print(
                     f"    Superseded  : by {replaced.get('superseded_by', '?')} "
-                    "(soft mode followed; batch stages skip this structure)"
+                    f"({reason}; batch stages skip this structure)"
                 )
             print(f"    Convergence : {status['conv_text']}")
             print(f"    Processing  : {status['proc_text']}")

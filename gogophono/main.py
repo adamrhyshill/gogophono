@@ -90,6 +90,14 @@ from gogophono.phonopy_calcs.phonopy_process import (
 )
 import gogophono.workflow.workflow as workflow
 from gogophono.io_menu.hpc_scripts import prompt_job_resources
+
+# asked whenever a soft mode is followed (single structure or batch)
+INHERIT_CONVERGENCE_PROMPT = (
+    "Reuse the original's converged ENCUT and k-point spacing for the distorted "
+    "structure, skipping its convergence test? Fine for a small distortion; say no "
+    "if it could change the electronic character (a gap opening or closing) or "
+    "the magnetic order. (y/n): "
+)
 from gogophono.io_menu.config import load_workflow_config
 from gogophono.io_menu import output
 from gogophono.io_menu import mode
@@ -904,12 +912,20 @@ def phonopy_checks_menu(opt_path):
                     "Exclude this structure from later batch stages in favour of "
                     "the distorted one? It can be restored later. (y/n): "
                 )
-                new_poscar = follow_soft_mode(opt_path, supersede=exclude)
+                inherit = get_confirm(INHERIT_CONVERGENCE_PROMPT)
+                new_poscar = follow_soft_mode(
+                    opt_path, supersede=exclude, inherit_convergence=inherit
+                )
                 if new_poscar is not None:
+                    inherited = (
+                        new_poscar.parent / "0_convergence_test"
+                        / "convergence_inherited.json"
+                    ).is_file()
                     print(
-                        "Next: run the new folder through convergence, "
-                        "optimisation and phonons as a new structure, then check "
-                        "its stability again."
+                        "Next: run the new folder through "
+                        + ("optimisation" if inherited else "convergence, optimisation")
+                        + " and phonons as a new structure, then check its "
+                        "stability again."
                     )
                 pause()
             case "q":
@@ -1869,7 +1885,7 @@ def workflow_optimisation_menu():
                     pause()
                     continue
                 # bail before prompting if there are no completed convergence tests
-                if not workflow.find_files(parent_dir, "converge_full"):
+                if not workflow.find_files(parent_dir, "converge_ready"):
                     print(
                         "No processed convergence tests (full_convergence_data.csv) "
                         f"found under '{parent_dir}'. Run 'Batch compute convergence "
@@ -2009,7 +2025,7 @@ def workflow_phonon_menu():
         print("2. Batch force sets + force constants")
         print("3. Batch stability check (find structures with imaginary modes)")
         print("4. Follow soft modes (write distorted structures for unstable ones)")
-        print("5. Superseded structures (list / restore)")
+        print("5. Superseded structures (list / restore / exclude again)")
         print("\nq. Back to workflow menu")
         choice = input("\nChoose an option: ").strip().lower()
 
@@ -2093,8 +2109,8 @@ def workflow_phonon_menu():
                     "Each structure with a real soft mode is displaced along it "
                     "(largest move "
                     f"{SOFT_MODE_AMPLITUDE:g} A) and written as a "
-                    "new structure folder beside it, for the next batch "
-                    "convergence pass. Runs locally; nothing is submitted."
+                    "new structure folder beside it. Runs locally; nothing is "
+                    "submitted."
                 )
                 parent_dir = get_valid_dir(
                     "Parent dir (one structure, or a folder of many)"
@@ -2107,7 +2123,10 @@ def workflow_phonon_menu():
                     "phono3py, QHA, analysis) in favour of its distorted "
                     "structure? It can be restored later. (y/n): "
                 )
-                workflow.batch_follow_soft_modes(parent_dir, exclude_original=exclude)
+                inherit = get_confirm(INHERIT_CONVERGENCE_PROMPT)
+                workflow.batch_follow_soft_modes(
+                    parent_dir, exclude_original=exclude, inherit_convergence=inherit
+                )
                 pause()
             case "5":
                 print("Superseded structures")
@@ -2128,6 +2147,18 @@ def workflow_phonon_menu():
                         workflow.batch_superseded(
                             parent_dir,
                             restore="all" if names == ["all"] else names,
+                        )
+                if workflow.soft_mode_replacements(parent_dir) and get_confirm(
+                    "Exclude any included structure in favour of its soft-mode "
+                    "distortion? (y/n): "
+                ):
+                    names = input(
+                        "Structure names to exclude (space-separated), or 'all': "
+                    ).split()
+                    if names:
+                        workflow.batch_superseded(
+                            parent_dir,
+                            exclude="all" if names == ["all"] else names,
                         )
                 pause()
             case "q":
