@@ -1779,6 +1779,68 @@ class SupersededStructureTests(unittest.TestCase):
         text = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
         self.assertNotIn("every optimised structure here", text)
 
+    def test_the_progress_report_flags_unstable_and_superseded(self):
+        import json
+        import os
+        from gogophono.workflow import status_report
+
+        def record(name, **result):
+            phon = self.tmp / name / "2_phonopy_calcs"
+            (self.tmp / name / "0_convergence_test").mkdir(exist_ok=True)
+            _write(phon / "FORCE_SETS")
+            phonopy_process._write_stability_record(
+                phon, {"n_modes": 9, "mesh": [16] * 3, **result}
+            )
+
+        record("STO", n_imaginary=30, min_freq=-2.33, min_qpoint=[0, 0, 0],
+               gamma_min_freq=-2.33)
+        record("MgO", n_imaginary=0, min_freq=0.0, min_qpoint=[0, 0, 0])
+        record("STO_soft_Gamma", n_imaginary=3, min_freq=-0.8,
+               min_qpoint=[0.5, 0.5, 0.5], gamma_min_freq=0.0, min_commensurate=True)
+        self.supersede.mark_superseded(
+            self.tmp / "STO", self.tmp / "STO_soft_Gamma", "soft mode followed"
+        )
+        # STO_soft_Gamma's forces were recomputed after its check
+        forces = self.tmp / "STO_soft_Gamma" / "2_phonopy_calcs" / "FORCE_SETS"
+        stamp = json.loads(
+            (forces.parent / phonopy_process.PHONON_STABILITY_RECORD).read_text()
+        )["force_sets_mtime"]
+        os.utime(forces, (stamp + 60, stamp + 60))
+
+        with mock.patch("builtins.print") as printed:
+            status_report.report_progress(self.tmp)
+        text = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+
+        self.assertIn("STO  [!] UNSTABLE -> superseded by STO_soft_Gamma", text)
+        self.assertIn("UNSTABLE - Gamma optical: 30 imaginary, min -2.330 THz", text)
+        self.assertIn("MgO\n", text)  # stable: no flag on its header line
+        self.assertIn("Stability       : stable", text)
+        self.assertIn("STO_soft_Gamma  [?] stability check out of date", text)
+        self.assertIn("OUT OF DATE", text)
+        self.assertIn("Stability: 1/3 unstable", text)
+        self.assertNotIn("not yet replaced", text)
+
+    def test_a_structure_never_checked_says_so(self):
+        from gogophono.workflow import status_report
+
+        _write(self.tmp / "MgO" / "2_phonopy_calcs" / "FORCE_SETS")
+        status = status_report.stability_status(self.tmp / "MgO")
+        self.assertIn("not checked", status["text"])
+        self.assertFalse(status["unstable"])
+
+    def test_every_stability_check_leaves_a_record(self):
+        phon = self.tmp / "MgO" / "2_phonopy_calcs"
+        _write(phon / "FORCE_SETS")
+        result = {"n_imaginary": 0, "min_freq": 0.0, "n_modes": 9,
+                  "mesh": [4] * 3, "min_qpoint": [0, 0, 0]}
+        with mock.patch.object(
+            phonopy_process, "_compute_harmonic_stability", return_value=result
+        ):
+            phonopy_process.harmonic_stability(self.tmp / "MgO" / "1_structure_optimisation")
+        record = phonopy_process.read_stability_record(phon)
+        self.assertEqual(record["assessment"], "stable")
+        self.assertFalse(record["stale"])
+
     def test_an_unreadable_marker_still_excludes(self):
         _write(self.tmp / "STO" / self.supersede.SUPERSEDED_MARKER, "{not json")
         self.assertEqual(self.supersede.superseded_by(self.tmp / "STO")["superseded_by"], "?")

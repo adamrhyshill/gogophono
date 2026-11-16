@@ -1065,7 +1065,70 @@ def auto_stability_mesh(primitive_lattice, multiples, length=STABILITY_MESH_LENG
     return mesh
 
 
+# The latest stability verdict, written into the phonopy folder by every check
+# (single structure, batch, or the phono3py gate) so the progress report can show
+# it without recomputing phonons. Stamped with FORCE_SETS's modification time, so
+# a verdict on forces that have since been recomputed is reported as stale.
+PHONON_STABILITY_RECORD = "phonon_stability.json"
+
+
 def harmonic_stability(opt_folder_path, mesh=None):
+    """Sample the harmonic phonons and count the imaginary modes; see
+    :func:`_compute_harmonic_stability`. Each successful check also records its
+    verdict in :data:`PHONON_STABILITY_RECORD` for the progress report."""
+    result = _compute_harmonic_stability(opt_folder_path, mesh)
+    if result is not None:
+        _write_stability_record(_phon_folder(opt_folder_path), result)
+    return result
+
+
+def _write_stability_record(phon, result):
+    """Save a stability result (plus its assessment) for the progress report."""
+    import datetime
+
+    force_sets = phon / "FORCE_SETS"
+    record = {
+        **result,
+        "assessment": assess_stability(result)[0],
+        "checked": datetime.datetime.now().isoformat(timespec="seconds"),
+        "force_sets_mtime": (
+            force_sets.stat().st_mtime if force_sets.is_file() else None
+        ),
+    }
+    try:
+        with open(phon / PHONON_STABILITY_RECORD, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, indent=2)
+    except (OSError, TypeError, ValueError) as exc:
+        # the record is a convenience; never let it break the check itself
+        print(f"(could not record the stability verdict in {phon}: {exc})")
+
+
+def read_stability_record(phon):
+    """The recorded stability verdict for a phonopy folder, or None.
+
+    Adds ``stale`` (True when FORCE_SETS changed after the check). An unreadable
+    record counts as no record.
+    """
+    path = Path(phon) / PHONON_STABILITY_RECORD
+    if not path.is_file():
+        return None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or "n_imaginary" not in record:
+        return None
+    force_sets = Path(phon) / "FORCE_SETS"
+    stamp = record.get("force_sets_mtime")
+    record["stale"] = bool(
+        force_sets.is_file()
+        and stamp is not None
+        and abs(force_sets.stat().st_mtime - stamp) > 1e-3
+    )
+    return record
+
+
+def _compute_harmonic_stability(opt_folder_path, mesh=None):
     """Sample the harmonic phonons on ``mesh`` and count the imaginary modes.
 
     The quiet half of :func:`phonopy_stability_check`, for callers that act on

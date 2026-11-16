@@ -403,6 +403,9 @@ def phonopy_status(struct_dir):
     born_file = (phon_dir / "BORN").is_file()
     born_file_text = "DONE" if born_file else "pending"
 
+    # 6) the last recorded stability verdict (never recomputed here)
+    stability = stability_status(struct_dir) if force_sets else None
+
     return {
         "started": True,
         "disp_text": disp_text,
@@ -417,7 +420,70 @@ def phonopy_status(struct_dir):
         "born_calc_failed": born_calc_failed,
         "born_file_text": born_file_text,
         "born_file": born_file,
+        "stability_text": (
+            stability["text"] if stability else "pending (needs FORCE_SETS)"
+        ),
+        "unstable": bool(stability and stability["unstable"]),
+        "stability_stale": bool(stability and stability["stale"]),
         "failed": forces_failed or born_calc_failed,
+    }
+
+
+def stability_status(struct_dir):
+    """The last recorded harmonic stability verdict for a structure.
+
+    Read from the record every stability check leaves in the phonopy folder
+    (``phonon_stability.json``), falling back to the verdict the phono3py setup
+    gate recorded; nothing is recomputed. Returns ``{"text", "unstable",
+    "stale", "assessment"}``. ``unstable`` is only True for an up-to-date verdict;
+    ``stale`` means FORCE_SETS changed after the check.
+    """
+    import json
+
+    from gogophono.phonopy_calcs import phonopy_process as pp
+
+    record = pp.read_stability_record(Path(struct_dir) / PHON_DIR_NAME)
+    if record is None:
+        # older runs: the phono3py gate's record (no q-point or timestamp)
+        legacy = Path(struct_dir) / PHON3PY_DIR_NAME / "harmonic_stability.json"
+        try:
+            record = json.loads(legacy.read_text(encoding="utf-8"))
+            record["stale"] = False
+        except (OSError, ValueError):
+            record = None
+    if not isinstance(record, dict) or "n_imaginary" not in record:
+        return {
+            "text": "not checked (Workflow -> Batch phonons -> 3. stability check)",
+            "unstable": False,
+            "stale": False,
+            "assessment": None,
+        }
+
+    n_imag = record.get("n_imaginary", 0)
+    min_freq = record.get("min_freq")
+    label = record.get("assessment") or ("stable" if not n_imag else "unstable")
+    q = record.get("min_qpoint")
+    where = f" at q = ({', '.join(f'{x:g}' for x in q)})" if q else ""
+    freq = f"min {min_freq:.3f} THz" if min_freq is not None else "min unknown"
+    when = []
+    if record.get("mesh"):
+        when.append("x".join(str(n) for n in record["mesh"]))
+    if record.get("checked"):
+        when.append(record["checked"].replace("T", " ")[:16])
+    checked = f" [{', '.join(when)}]" if when else ""
+
+    if n_imag:
+        text = f"UNSTABLE - {label}: {n_imag} imaginary, {freq}{where}{checked}"
+    else:
+        text = f"stable ({freq}){checked}"
+    stale = bool(record.get("stale"))
+    if stale:
+        text += " - OUT OF DATE: forces recomputed since, rerun the check"
+    return {
+        "text": text,
+        "unstable": bool(n_imag) and not stale,
+        "stale": stale,
+        "assessment": label,
     }
 
 
@@ -582,6 +648,7 @@ def report_progress(parent_dir):
     if structures:
         print(f"\nCrystal structures ({len(structures)}):\n")
         n_conv = n_proc = n_opt = n_failed = 0
+        n_unstable = n_superseded = n_unreplaced = 0
         for i, struct in enumerate(structures, 1):
             try:
                 status = structure_status(struct)
@@ -594,8 +661,22 @@ def report_progress(parent_dir):
             n_failed += bool(status["failed"])
 
             flag = "  [!] has failures" if status["failed"] else ""
-            print(f"[{i}] {status['name']}{flag}")
+            phonopy = status["phonopy"]
             replaced = supersede.superseded_by(struct)
+            if phonopy.get("unstable"):
+                n_unstable += 1
+                flag += "  [!] UNSTABLE"
+                if replaced:
+                    n_superseded += 1
+                    flag += f" -> superseded by {replaced.get('superseded_by', '?')}"
+                else:
+                    n_unreplaced += 1
+            elif phonopy.get("stability_stale"):
+                flag += "  [?] stability check out of date"
+            elif replaced:
+                n_superseded += 1
+                flag += f"  -> superseded by {replaced.get('superseded_by', '?')}"
+            print(f"[{i}] {status['name']}{flag}")
             if replaced:
                 print(
                     f"    Superseded  : by {replaced.get('superseded_by', '?')} "
@@ -615,12 +696,12 @@ def report_progress(parent_dir):
             for name, text in opt["others"]:
                 print(f"        other: {name}: {text}")
 
-            phonopy = status["phonopy"]
             if phonopy["started"]:
                 print("    Phonopy:")
                 print(f"      Displacements   : {phonopy['disp_text']}")
                 print(f"      Force calcs     : {phonopy['force_text']}")
                 print(f"      Force sets      : {phonopy['force_sets_text']}")
+                print(f"      Stability       : {phonopy['stability_text']}")
                 print(f"      Dielectric calc : {phonopy['born_calc_text']}")
                 print(f"      Born file       : {phonopy['born_file_text']}")
             phono3py = status["phono3py"]
@@ -641,6 +722,17 @@ def report_progress(parent_dir):
             f"{n_proc}/{total} processed, {n_opt}/{total} optimised, "
             f"{n_failed}/{total} with failures."
         )
+        if n_unstable or n_superseded:
+            print(
+                f"Stability: {n_unstable}/{total} unstable (last recorded check), "
+                f"{n_superseded} superseded by a soft-mode distortion."
+            )
+            if n_unreplaced:
+                print(
+                    f"  {n_unreplaced} unstable structure(s) not yet replaced: "
+                    "Workflow -> Batch phonons -> 4. Follow soft modes writes their "
+                    "distorted structures."
+                )
 
     if gas_opts:
         print(f"\nGas-phase molecules ({len(gas_opts)}, optimisation only):\n")
