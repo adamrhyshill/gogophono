@@ -12,6 +12,7 @@ from gogophono.io_menu.file_validation import (
 )
 from gogophono.io_menu.output import say, progress
 from gogophono.tools import housekeeping
+from gogophono.tools import submission
 from gogophono.tools import supersede
 import gogophono.tools.vasp_parse as vp
 import csv
@@ -326,7 +327,22 @@ def _skip_existing_optimisation(opt_folder, name, done, queued):
     optimisation is finished or already in the queue; see
     :func:`opt_process.optimisation_state`. A folder that was set up but never
     submitted is redone."""
-    state = opt_process.optimisation_state(opt_folder)
+    return _skip_existing(
+        opt_process.optimisation_state(opt_folder), name, "optimisation",
+        opt_folder, done, queued,
+    )
+
+
+def _skip_existing(state, name, what, folder, done, queued):
+    """Whether a batch step should leave a structure alone, given its stage
+    ``state`` (see :func:`gogophono.tools.submission.job_state`).
+
+    Finished and submitted ones are skipped (noted in ``done`` / ``queued``, for
+    :func:`_report_existing`); a stage that was only prepared - a dry run or a
+    refused submission - is redone. Job scripts with no submission record and no
+    output (queued before submissions were recorded) are skipped with a note,
+    rather than risk queueing the same work twice.
+    """
     if state == "complete":
         done.append(name)
         return True
@@ -335,15 +351,27 @@ def _skip_existing_optimisation(opt_folder, name, done, queued):
         return True
     if state == "unknown":
         print(
-            f"{name}: an optimisation job script exists but there is no record of "
-            "its submission and no output yet - it may still be queued. SKIPPING. "
-            f"If it was never submitted, delete {opt_folder} and re-run this step."
+            f"{name}: a {what} job script exists but there is no record of its "
+            "submission and no output yet - it may still be queued. SKIPPING. If "
+            f"it was never submitted, delete {folder} and re-run this step."
         )
         queued.append(name)
         return True
     if state == "prepared":
-        say(f"{name}: optimisation set up but never submitted - redoing")
+        say(f"{name}: {what} set up but never submitted - redoing")
     return False
+
+
+def _report_existing(done, queued, done_text="Already finished"):
+    """Name the structures a batch step left alone, and why."""
+    if done:
+        print(f"  {done_text} (left alone): {', '.join(sorted(done))}")
+    if queued:
+        print(
+            f"  Already submitted - queued, running or stopped (left alone): "
+            f"{', '.join(sorted(queued))}. To redo one, delete its folder for this "
+            "stage and re-run."
+        )
 
 
 def _report_existing_optimisations(done, queued):
@@ -356,6 +384,67 @@ def _report_existing_optimisations(done, queued):
             f"{', '.join(sorted(queued))}. A stopped one is restarted from the "
             "Optimisation menu, not here."
         )
+
+
+def _phonopy_forces_state(struct_dir):
+    """Stage state of a structure's harmonic force calculations."""
+    phon = Path(struct_dir) / PHON_DIR_NAME
+    return submission.job_state(
+        phon,
+        "phonopy_forces_VASP*.sub",
+        done=(phon / "FORCE_SETS").is_file(),
+        has_output=phon.is_dir() and any(d.is_dir() for d in phon.glob("disp-*")),
+    )
+
+
+def _born_state(struct_dir):
+    """Stage state of a structure's dielectric / Born-charge calculation."""
+    phon = Path(struct_dir) / PHON_DIR_NAME
+    born = phon / "born_calc"
+    return submission.job_state(
+        born,
+        "phonopy_born_VASP.sub",
+        done=(phon / "BORN").is_file(),
+        has_output=(born / "vasprun.xml").is_file() or (born / "OUTCAR").is_file(),
+    )
+
+
+def _qha_volumes_state(qha_folder):
+    """Stage state of a structure's QHA volume calculations."""
+    vols = [d for d in Path(qha_folder).glob("vol_*") if d.is_dir()]
+    started = any(
+        (v / "OUTCAR").is_file() or (v / "vasprun.xml").is_file()
+        or any(v.glob("Opt-*"))
+        for v in vols
+    )
+    return submission.job_state(qha_folder, "vol_*/qha_vol_VASP.sub", has_output=started)
+
+
+def _qha_phonons_state(qha_folder):
+    """Stage state of a structure's QHA phonon force calculations."""
+    started = any(d.is_dir() for d in Path(qha_folder).glob("vol_*/phonon/disp-*"))
+    return submission.job_state(
+        qha_folder, "vol_*/phonon/qha_forces_VASP*.sub", has_output=started
+    )
+
+
+def _force_constants_current(struct_dir):
+    """True when FORCE_SETS and the force constants are already built from the
+    current displacements and forces (nothing newer to read)."""
+    phon = Path(struct_dir) / PHON_DIR_NAME
+    force_sets = phon / "FORCE_SETS"
+    if not (force_sets.is_file() and (phon / "force_constants.hdf5").is_file()):
+        return False
+    inputs = [phon / "phonopy_disp.yaml", *phon.glob("disp-*/vasprun.xml")]
+    newest = max((p.stat().st_mtime for p in inputs if p.is_file()), default=0.0)
+    return force_sets.stat().st_mtime >= newest
+
+
+def _born_current(struct_dir):
+    """True when the BORN file is already built from the current dielectric run."""
+    phon = Path(struct_dir) / PHON_DIR_NAME
+    born, run = phon / "BORN", phon / "born_calc" / "vasprun.xml"
+    return born.is_file() and born.stat().st_mtime >= run.stat().st_mtime
 
 
 def batch_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resources):
@@ -691,6 +780,7 @@ def batch_phonopy_setup(
         return
 
     success, failed, skipped = 0, 0, 0
+    done, queued, outdated = [], [], []
     for struct_dir in progress(struct_dirs):
         say(f"Running path {struct_dir}")
         # pick the latest optimisation folder exactly as the phonopy menu does,
@@ -699,6 +789,16 @@ def batch_phonopy_setup(
         if not validate_opt_dir(opt_path):
             skipped += 1
             print(f"NO OPTIMISATION DATA FOR {struct_dir}! SKIPPING")
+            continue
+        # a re-run (e.g. after new structures were added) leaves finished and
+        # queued force calculations alone
+        if _skip_existing(
+            _phonopy_forces_state(struct_dir), struct_dir.name, "phonopy force",
+            struct_dir / PHON_DIR_NAME, done, queued,
+        ):
+            skipped += 1
+            if _phonons_from_older_optimisation(struct_dir, opt_path):
+                outdated.append((struct_dir.name, opt_path.name))
             continue
 
         # choose this structure's supercell: an explicit override wins, else
@@ -737,6 +837,35 @@ def batch_phonopy_setup(
         f"Phonopy setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing(done, queued, "Phonons already computed")
+    if outdated:
+        print(
+            "\nNOTE: these structures' phonons were set up from an earlier "
+            "optimisation than their latest one (a reoptimisation finished since), "
+            "so they describe the old geometry:"
+        )
+        for name, latest in outdated:
+            print(f"  {name}  (latest: {latest})")
+        print(
+            f"  To redo them on the new geometry, move or delete their "
+            f"{PHON_DIR_NAME} folder and re-run this step. Left alone here so "
+            "finished results are never overwritten without asking."
+        )
+
+
+def _phonons_from_older_optimisation(struct_dir, opt_path):
+    """True when the phonon unit cell differs from the latest optimised cell.
+
+    phonopy_setup copies POSCAR.Opt to 2_phonopy_calcs/POSCAR, so a difference
+    means a reoptimisation (e.g. a changed IVDW) finished after the phonons
+    were set up.
+    """
+    phon_poscar = Path(struct_dir) / PHON_DIR_NAME / "POSCAR"
+    latest = Path(opt_path) / "POSCAR.Opt"
+    try:
+        return phon_poscar.read_bytes() != latest.read_bytes()
+    except OSError:
+        return False
 
 
 # Analysis tasks the batch plotting stage can run per structure. Each maps a
@@ -868,6 +997,7 @@ def batch_force_constants(parent_dir):
         return
 
     success, failed, skipped = 0, 0, 0
+    current = []
     for struct_dir in progress(struct_dirs):
         say(f"Running path {struct_dir}")
         if not (struct_dir / PHON_DIR_NAME).is_dir():
@@ -876,6 +1006,12 @@ def batch_force_constants(parent_dir):
                 f"NO PHONOPY FOLDER FOR {struct_dir}! Run 'Batch phonopy setup "
                 "+ force calcs' first. SKIPPING"
             )
+            continue
+        # already built from these forces: rebuilding would only change
+        # FORCE_SETS's timestamp (and mark its stability check out of date)
+        if _force_constants_current(struct_dir):
+            skipped += 1
+            current.append(struct_dir.name)
             continue
         opt_path = find_opt_final(struct_dir)
         try:
@@ -895,6 +1031,7 @@ def batch_force_constants(parent_dir):
         f"Force constants complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing(current, [], "Already up to date")
 
 
 STABILITY_CSV_NAME = "batch_phonon_stability.csv"
@@ -1327,6 +1464,7 @@ def batch_born_submit(parent_dir, resources, dry_run=False, method="auto"):
         return
 
     success, failed, skipped = 0, 0, 0
+    done, queued = [], []
     for struct_dir in progress(struct_dirs):
         say(f"Running path {struct_dir}")
         opt_path = find_opt_final(struct_dir)
@@ -1341,6 +1479,12 @@ def batch_born_submit(parent_dir, resources, dry_run=False, method="auto"):
                 "+ force calcs' first. SKIPPING"
             )
             continue
+        if _skip_existing(
+            _born_state(struct_dir), struct_dir.name, "dielectric",
+            struct_dir / PHON_DIR_NAME / "born_calc", done, queued,
+        ):
+            skipped += 1
+            continue
         try:
             # report the gap so metals (no Born charges) are visible in the log
             phonopy_process.report_band_gap(opt_path)
@@ -1353,6 +1497,7 @@ def batch_born_submit(parent_dir, resources, dry_run=False, method="auto"):
         f"Batch BORN submission complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing(done, queued, "BORN file already built")
 
 
 def batch_born_generate(parent_dir):
@@ -1375,7 +1520,7 @@ def batch_born_generate(parent_dir):
         return
 
     success, failed, skipped = 0, 0, 0
-    still_needed = []
+    still_needed, current = [], []
     for struct_dir in progress(struct_dirs):
         say(f"Running path {struct_dir}")
         opt_path = find_opt_final(struct_dir)
@@ -1385,6 +1530,10 @@ def batch_born_generate(parent_dir):
             status, gap = phonopy_process.born_status(opt_path)
             if status == "missing":
                 still_needed.append((struct_dir.name, gap))
+            continue
+        if _born_current(struct_dir):
+            skipped += 1
+            current.append(struct_dir.name)
             continue
         try:
             if phonopy_process.phonopy_born_generate(opt_path) is None:
@@ -1398,6 +1547,7 @@ def batch_born_generate(parent_dir):
         f"Batch BORN generation complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing(current, [], "Already up to date")
     if still_needed:
         print(
             "\nGapped structures with no finished dielectric calculation (their "
@@ -1608,6 +1758,7 @@ def batch_kappa_submit(
 
     success, failed, skipped = 0, 0, 0
     no_born, no_selection = [], []
+    done, queued = [], []
     for struct_dir in progress(struct_dirs):
         say(f"Running path {struct_dir}")
         phon3 = struct_dir / PHON3PY_DIR_NAME
@@ -1635,6 +1786,21 @@ def batch_kappa_submit(
                 continue
             meshes = [selection["mesh"]]
 
+        # a re-run submits only the meshes with no result and none in the queue
+        meshes, done_m, queued_m = phono3py_process.kappa_meshes_to_run(
+            opt_path, meshes, mode
+        )
+        if not meshes:
+            skipped += 1
+            (done if not queued_m else queued).append(struct_dir.name)
+            continue
+        if done_m or queued_m:
+            print(
+                f"{struct_dir.name}: {len(done_m)} mesh(es) already done and "
+                f"{len(queued_m)} already submitted - submitting the other "
+                f"{len(meshes)}."
+            )
+
         try:
             if phono3py_process.phono3py_kappa_submit(
                 opt_path,
@@ -1655,6 +1821,7 @@ def batch_kappa_submit(
         f"Conductivity submission complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing(done, queued, "Every mesh already computed")
     if no_born:
         print(
             "\nSkipped - gapped but no BORN file (generate it: Workflow -> BORN "
@@ -1847,12 +2014,20 @@ def batch_qha_setup(parent_dir, strains, relax, resources, dry_run=False):
         return
 
     success, failed, skipped = 0, 0, 0
+    done, queued = [], []
     for struct_dir in progress(struct_dirs):
         say(f"Running path {struct_dir}")
         opt_path = find_opt_final(struct_dir)
         if not validate_opt_dir(opt_path):
             skipped += 1
             print(f"NO OPTIMISATION DATA FOR {struct_dir}! SKIPPING")
+            continue
+        qha_folder = phonopy_process._qha_folder(opt_path)
+        if _skip_existing(
+            _qha_volumes_state(qha_folder), struct_dir.name, "QHA volume",
+            qha_folder, done, queued,
+        ):
+            skipped += 1
             continue
         try:
             phonopy_process.phonopy_qha_setup(
@@ -1866,6 +2041,12 @@ def batch_qha_setup(parent_dir, strains, relax, resources, dry_run=False):
         f"Batch QHA setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing(done, queued)
+    if done or queued:
+        print(
+            "  (A different strain grid for one of them needs its qha_calcs "
+            "folder moved or deleted first.)"
+        )
 
 
 def batch_qha_phonons(parent_dir, target_length, resources, dry_run=False):
@@ -1881,12 +2062,20 @@ def batch_qha_phonons(parent_dir, target_length, resources, dry_run=False):
         return
 
     success, failed, skipped = 0, 0, 0
+    done, queued = [], []
     for struct_dir in progress(struct_dirs):
         say(f"Running path {struct_dir}")
         opt_path = find_opt_final(struct_dir)
         if not validate_opt_dir(opt_path):
             skipped += 1
             print(f"NO OPTIMISATION DATA FOR {struct_dir}! SKIPPING")
+            continue
+        qha_folder = phonopy_process._qha_folder(opt_path)
+        if _skip_existing(
+            _qha_phonons_state(qha_folder), struct_dir.name, "QHA phonon",
+            qha_folder, done, queued,
+        ):
+            skipped += 1
             continue
         disp_values = phonopy_process.supercell_for_target_length(
             opt_path / "POSCAR.Opt", target_length
@@ -1907,6 +2096,7 @@ def batch_qha_phonons(parent_dir, target_length, resources, dry_run=False):
         f"Batch QHA phonons complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing(done, queued)
 
 
 def batch_qha_process(parent_dir, mesh=(20, 20, 20)):

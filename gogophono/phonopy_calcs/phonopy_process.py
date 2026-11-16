@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 from gogophono.io_menu.file_validation import validate_file, get_file_path
 from gogophono.phonopy_calcs import CalcPOP as calc_pop
+from gogophono.tools import submission
 from gogophono.tools import supersede as supersede_mod
 import gogophono.tools.vasp_parse as vp
 import gogophono.io_menu.hpc_scripts as hpc
@@ -424,10 +425,15 @@ def _submit_or_dry(sub_job_path, dry_run):
     can be validated without spending HPC time. Returns False when a real
     submission was refused, True otherwise.
     """
+    # every outcome is recorded beside the script, so a re-run of the batch step
+    # can tell a queued job from one that was only prepared (tools/submission.py)
     if dry_run:
         print(f"[DRY RUN] prepared but not submitted: {sub_job_path}")
+        submission.record_submission(sub_job_path, False, dry_run=True)
         return True
-    return hpc.submit_job(sub_job_path) is not False
+    queued = hpc.submit_job(sub_job_path) is not False
+    submission.record_submission(sub_job_path, queued)
+    return queued
 
 
 def phonopy_forces_submit(

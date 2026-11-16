@@ -1262,14 +1262,16 @@ def _kappa_label(mode):
     return f"_{suffix}" if suffix else ""
 
 
-def _kappa_config_name(mode):
+def _kappa_config_name(mode, n=1):
     """The job config a treatment's array reads its meshes from.
 
     One per treatment: a single shared kappa_job.json would be rewritten by the
     next submission while an earlier array was still queued, and that array's
     remaining tasks would then run the new meshes / flags instead of their own.
+    For the same reason a later submission of the same treatment, while meshes of
+    an earlier one are still pending, gets its own numbered file (``n`` > 1).
     """
-    return f"kappa_job_{mode}.json"
+    return f"kappa_job_{mode}.json" if n == 1 else f"kappa_job_{mode}_{n}.json"
 
 
 # kappa-m<digits>[.<name>].hdf5 - phono3py's naming, with the optional '-o' name
@@ -1584,6 +1586,13 @@ def phono3py_kappa_submit(
     if fallback:
         config["fallback"] = fallback
     config_name = _kappa_config_name(mode)
+    if (phon3 / config_name).exists() and _queued_kappa_meshes(phon3, mode):
+        # an earlier array of this treatment may still be waiting: its tasks read
+        # their mesh from this file when they start, so give the new array its own
+        n = 2
+        while (phon3 / _kappa_config_name(mode, n)).exists():
+            n += 1
+        config_name = _kappa_config_name(mode, n)
     with open(phon3 / config_name, "w") as handle:
         json.dump(config, handle, indent=2)
 
@@ -1613,7 +1622,64 @@ def phono3py_kappa_submit(
         f"array (max {KAPPA_ARRAY_MAX_CONCURRENT} running concurrently).\n"
         f"  meshes: {mesh_list}"
     )
-    return _submit_or_dry(sub_job_path, dry_run) is not False
+    queued = _submit_or_dry(sub_job_path, dry_run) is not False
+    if queued and not dry_run:
+        _record_kappa_meshes(phon3, mode, meshes)
+    return queued
+
+
+# Written by phono3py_kappa_submit: every mesh queued per treatment, so a re-run
+# of the batch submission does not queue a mesh that is waiting or running.
+def _kappa_record_name(mode):
+    return f"kappa_submitted_{mode}.json"
+
+
+def _submitted_kappa_meshes(phon3, mode):
+    try:
+        data = json.loads((Path(phon3) / _kappa_record_name(mode)).read_text())
+        return [list(m) for m in data.get("meshes", [])]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+
+
+def _record_kappa_meshes(phon3, mode, meshes):
+    known = _submitted_kappa_meshes(phon3, mode)
+    known += [list(m) for m in meshes if list(m) not in known]
+    try:
+        (Path(phon3) / _kappa_record_name(mode)).write_text(
+            json.dumps({"meshes": known}, indent=2)
+        )
+    except OSError:
+        pass
+
+
+def _queued_kappa_meshes(phon3, mode):
+    """Meshes submitted for ``mode`` whose kappa file is not there yet."""
+    return [
+        m for m in _submitted_kappa_meshes(phon3, mode)
+        if not (Path(phon3) / _kappa_filename(m, mode)).exists()
+    ]
+
+
+def kappa_meshes_to_run(opt_folder_path, meshes, mode="rta"):
+    """Split ``meshes`` into ``(to_run, done, queued)`` for one treatment.
+
+    ``done``: the mesh's kappa file exists. ``queued``: submitted before and
+    still without its file (waiting, running, or stopped). Only ``to_run``
+    needs a new submission - what a batch re-run sends.
+    """
+    phon3 = _phon3_folder(opt_folder_path)
+    queued_set = [list(m) for m in _queued_kappa_meshes(phon3, mode)]
+    to_run, done, queued = [], [], []
+    for mesh in meshes:
+        mesh = list(mesh)
+        if (phon3 / _kappa_filename(mesh, mode)).exists():
+            done.append(mesh)
+        elif mesh in queued_set:
+            queued.append(mesh)
+        else:
+            to_run.append(mesh)
+    return to_run, done, queued
 
 
 # Which dataset in a kappa file IS the lattice thermal conductivity, per

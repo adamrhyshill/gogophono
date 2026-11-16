@@ -195,10 +195,19 @@ before using HPC time.
 | VASP jobs                   | cores and nodes sized from the atom count and the system's `resources:` block |
 | phono3py conductivity runs  | one whole node, every core as an OpenMP thread (their memory depends on the q-mesh, not the atom count) |
 
-**Batch steps can be re-run as jobs finish.** Each one picks up only the
-structures that are ready for it. Structures that are already done, or whose
-jobs have been queued, are skipped. A phono3py setup that was only prepared
-(a dry run, or a refused submission) is redone on the next pass.
+**Batch steps can be re-run as jobs finish, or after adding structures.** Each
+one picks up only the structures that are ready for it and still need it, so
+adding a structure (a new POSCAR, or a soft-mode distortion) and re-running the
+same batch steps on the whole folder runs just the new one. Structures that are
+already done, or whose jobs have been queued, are skipped and listed at the end;
+for kappa runs this is per mesh. Every submission leaves a `<script>.submitted`
+record beside its job script, which is how a queued job with no output yet is
+told apart from one that was only prepared: a dry run or a refused submission
+is redone on the next pass. To redo a finished stage, move or delete its folder.
+Reoptimisation is the exception, on purpose: each run makes a new stage (1A, 1B,
+...) from the latest finished one. When a reoptimisation finishes after a
+structure's phonons were computed, batch phonopy setup names it, so you can
+remove its `2_phonopy_calcs` and redo them on the new geometry.
 
 ## phonopy / phono3py versions
 

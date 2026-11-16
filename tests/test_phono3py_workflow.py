@@ -1170,6 +1170,38 @@ class BornInheritanceTests(InheritanceFixture):
             (self.phon3 / "BORN").read_text(encoding="utf-8"), "born-data"
         )
 
+    def test_a_second_array_gets_its_own_config_while_the_first_is_pending(self):
+        _write_disp_yaml(self.phon3 / "phono3py_disp.yaml", _diag([2, 2, 2]))
+        for name in ("fc2.hdf5", "fc3.hdf5"):
+            (self.phon3 / name).write_text("x", encoding="utf-8")
+        (self.phon3 / "BORN").write_text("born-data", encoding="utf-8")
+
+        def submit(meshes):
+            with mock.patch.object(
+                p3.hpc, "write_job_script", return_value="#!/bin/bash\n"
+            ), mock.patch.object(p3.shutil, "copy"), mock.patch.object(
+                p3, "_submit_or_dry", return_value=True
+            ), self._gap(2.5):
+                self.assertTrue(p3.phono3py_kappa_submit(self.opt, meshes))
+
+        submit([[7, 7, 7]])
+        submit([[9, 9, 9]])  # 7^3 still pending: must not rewrite its config
+        first = json.loads((self.phon3 / "kappa_job_rta.json").read_text())
+        second = json.loads((self.phon3 / "kappa_job_rta_2.json").read_text())
+        self.assertEqual(first["meshes"], [[7, 7, 7]])
+        self.assertEqual(second["meshes"], [[9, 9, 9]])
+        self.assertEqual(
+            p3._submitted_kappa_meshes(self.phon3, "rta"), [[7, 7, 7], [9, 9, 9]]
+        )
+        # once both have results, the original name is reused
+        for mesh in ([7, 7, 7], [9, 9, 9]):
+            (self.phon3 / p3._kappa_filename(mesh)).write_text("x")
+        submit([[11, 11, 11]])
+        self.assertEqual(
+            json.loads((self.phon3 / "kappa_job_rta.json").read_text())["meshes"],
+            [[11, 11, 11]],
+        )
+
 
 
 # ---------------------------------------------------------------------------
@@ -2025,6 +2057,27 @@ class BatchKappaSubmitTests(BatchPhono3pyFixture):
                 self.tmp, p3.hpc.JobResources(12, "1-0", 1), **kwargs
             )
         return submit, self.printed(out)
+
+    def test_a_rerun_submits_only_meshes_with_no_result_and_none_queued(self):
+        alpha, beta = self.structs
+        # alpha: 8^3 finished, 12^3 queued earlier -> nothing left to submit
+        (self.phon3(alpha) / p3._kappa_filename([8, 8, 8])).write_text("x")
+        p3._record_kappa_meshes(self.phon3(alpha), "rta", [[12, 12, 12]])
+        # beta: 8^3 finished only -> just 12^3
+        (self.phon3(beta) / p3._kappa_filename([8, 8, 8])).write_text("x")
+        submit, text = self._run(sizes=[8, 12])
+        self.assertEqual(submit.call_count, 1)
+        self.assertEqual(Path(submit.call_args[0][0]).parent, beta)
+        self.assertEqual(submit.call_args[0][1], [[12, 12, 12]])
+        self.assertIn("left alone): alpha", text)
+
+    def test_a_queued_mesh_of_another_treatment_does_not_count(self):
+        alpha, _ = self.structs
+        p3._record_kappa_meshes(self.phon3(alpha), "rta", [[20, 20, 20]])
+        self.assertEqual(
+            p3.kappa_meshes_to_run(self.opt(alpha), [[20, 20, 20]], "lbte"),
+            ([[20, 20, 20]], [], []),
+        )
 
     def test_a_sweep_gets_each_structures_scaled_meshes(self):
         submit, _ = self._run(sizes=[8, 12])

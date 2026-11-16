@@ -2031,6 +2031,147 @@ class OptimisationResubmitTests(unittest.TestCase):
         setup.assert_not_called()
 
 
+class BatchRerunTests(unittest.TestCase):
+    """Re-running a batch stage (e.g. after adding a soft-mode structure) only
+    sets up the structures that still need it."""
+
+    def setUp(self):
+        from gogophono.tools import submission
+
+        self.submission = submission
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _struct(self, name):
+        _write(self.tmp / name / "1_structure_optimisation" / "POSCAR.Opt", STO_POSCAR)
+        phon = self.tmp / name / "2_phonopy_calcs"
+        phon.mkdir(parents=True, exist_ok=True)
+        return phon
+
+    def test_job_state(self):
+        state = self.submission.job_state
+        folder = self.tmp / "f"
+        self.assertEqual(state(folder, "*.sub"), "none")
+        script = _write(folder / "job.sub")
+        self.assertEqual(state(folder, "*.sub"), "unknown")  # pre-record run
+        self.submission.record_submission(script, False, dry_run=True)
+        self.assertEqual(state(folder, "*.sub"), "prepared")
+        self.submission.record_submission(script, True)
+        self.assertEqual(state(folder, "*.sub"), "submitted")
+        self.assertEqual(state(self.tmp / "g", "*.sub", has_output=True), "submitted")
+        self.assertEqual(state(folder, "*.sub", done=True), "complete")
+
+    def test_submit_or_dry_records_the_outcome(self):
+        script = _write(self.tmp / "job.sub")
+        with mock.patch("builtins.print"):
+            phonopy_process._submit_or_dry(script, dry_run=True)
+        self.assertEqual(self.submission.job_state(self.tmp, "*.sub"), "prepared")
+        with mock.patch.object(phonopy_process.hpc, "submit_job", return_value=False):
+            phonopy_process._submit_or_dry(script, dry_run=False)
+        self.assertEqual(self.submission.job_state(self.tmp, "*.sub"), "prepared")
+        with mock.patch.object(phonopy_process.hpc, "submit_job", return_value=True):
+            phonopy_process._submit_or_dry(script, dry_run=False)
+        self.assertEqual(self.submission.job_state(self.tmp, "*.sub"), "submitted")
+
+    def test_phonopy_setup_runs_only_new_or_never_queued_structures(self):
+        done = self._struct("done")
+        _write(done / "FORCE_SETS")
+        _write(done / "POSCAR", STO_POSCAR)  # same geometry as POSCAR.Opt
+        (self._struct("running") / "disp-001").mkdir()
+        queued = _write(self._struct("queued") / "phonopy_forces_VASP.sub")
+        self.submission.record_submission(queued, True)
+        dry = _write(self._struct("dry") / "phonopy_forces_VASP.sub")
+        self.submission.record_submission(dry, False, dry_run=True)
+        self._struct("new")
+        old = self._struct("reoptimised")
+        _write(old / "FORCE_SETS")
+        _write(old / "POSCAR", STO_POSCAR.replace("3.905", "3.800"))
+
+        calls = []
+        with mock.patch.object(
+            phonopy_process, "supercell_for_target_length", return_value=[2, 2, 2]
+        ), mock.patch.object(
+            phonopy_process, "phonopy_setup",
+            lambda disp, opt, exists, *a, **k: calls.append(Path(opt).parent.name),
+        ), mock.patch.object(phonopy_process, "phonopy_forces_submit"), \
+                mock.patch.object(workflow, "progress", lambda it, **k: it), \
+                mock.patch("builtins.print") as printed:
+            workflow.batch_phonopy_setup(self.tmp, 15.0, None)
+        self.assertEqual(sorted(calls), ["dry", "new"])
+        text = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+        self.assertIn("Phonons already computed (left alone): done, reoptimised", text)
+        self.assertIn("left alone): queued, running", text)
+        # finished phonons of an older geometry are flagged, not redone
+        self.assertIn("reoptimised  (latest: 1_structure_optimisation)", text)
+        self.assertNotIn("done  (latest", text)
+
+    def test_force_constants_are_rebuilt_only_from_newer_forces(self):
+        import os
+
+        current = self._struct("current")
+        for name in ("phonopy_disp.yaml", "disp-001/vasprun.xml"):
+            _write(current / name)
+        for name in ("FORCE_SETS", "force_constants.hdf5"):
+            _write(current / name)
+        stale = self._struct("stale")
+        for name in ("phonopy_disp.yaml", "FORCE_SETS", "force_constants.hdf5"):
+            _write(stale / name)
+        late = _write(stale / "disp-002" / "vasprun.xml")  # a rerun finished since
+        os.utime(late, (late.stat().st_mtime + 60,) * 2)
+
+        with mock.patch.object(phonopy_process, "phonopy_force_sets") as fs, \
+                mock.patch.object(phonopy_process, "phonopy_force_constants"), \
+                mock.patch("builtins.print"):
+            workflow.batch_force_constants(self.tmp)
+        self.assertEqual(
+            [Path(c.args[0]).parent.name for c in fs.call_args_list], ["stale"]
+        )
+
+    def test_born_submission_and_generation_skip_finished_ones(self):
+        import os
+
+        built = self._struct("built")
+        _write(built / "born_calc" / "vasprun.xml")
+        born = _write(built / "BORN")
+        os.utime(born, (born.stat().st_mtime + 60,) * 2)
+        _write(self._struct("running") / "born_calc" / "OUTCAR")
+        self._struct("new")
+
+        with mock.patch.object(phonopy_process, "report_band_gap"), \
+                mock.patch.object(phonopy_process, "phonopy_born_submit") as submit, \
+                mock.patch("builtins.print"):
+            workflow.batch_born_submit(self.tmp, None)
+        self.assertEqual(
+            [Path(c.args[0]).parent.name for c in submit.call_args_list], ["new"]
+        )
+
+        with mock.patch.object(phonopy_process, "phonopy_born_generate") as gen, \
+                mock.patch.object(
+                    phonopy_process, "born_status", return_value=("present", 2.0)
+                ), mock.patch("builtins.print"):
+            workflow.batch_born_generate(self.tmp)
+        gen.assert_not_called()  # 'built' is current; 'running' has no vasprun
+
+    def test_qha_stages_skip_structures_already_submitted(self):
+        for name in ("old", "new"):
+            self._struct(name)
+        vol = self.tmp / "old" / "qha_calcs" / "vol_01_m4"
+        self.submission.record_submission(_write(vol / "qha_vol_VASP.sub"), True)
+        self.submission.record_submission(
+            _write(vol / "phonon" / "qha_forces_VASP.sub"), True
+        )
+        with mock.patch.object(phonopy_process, "phonopy_qha_setup") as setup, \
+                mock.patch.object(phonopy_process, "phonopy_qha_phonons") as phon, \
+                mock.patch.object(
+                    phonopy_process, "supercell_for_target_length",
+                    return_value=[2, 2, 2],
+                ), mock.patch("builtins.print"):
+            workflow.batch_qha_setup(self.tmp, [-4, 0, 4], False, None)
+            workflow.batch_qha_phonons(self.tmp, 15.0, None)
+        for call_list in (setup.call_args_list, phon.call_args_list):
+            self.assertEqual([Path(c.args[0]).parent.name for c in call_list], ["new"])
+
+
 class SupersededStructureTests(unittest.TestCase):
     """A followed structure is replaced by its distortion in the batch stages."""
 
