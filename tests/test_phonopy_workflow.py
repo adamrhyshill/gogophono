@@ -1465,5 +1465,324 @@ class PopFrequencyTests(unittest.TestCase):
         self.assertIn("pop_frequency_ir_weighted: 11.6667", text)
 
 
+def _phonopy_available():
+    try:
+        import phonopy  # noqa: F401
+        import spglib  # noqa: F401
+
+        return _numpy_available()
+    except Exception:
+        return False
+
+
+@unittest.skipUnless(_phonopy_available(), "phonopy/spglib not installed")
+class SoftModeDistortionTests(unittest.TestCase):
+    """soft_mode_distortion on a two-atom cubic cell (CsCl-like, a = 4 A)."""
+
+    def _fake_ph(self, freqs, eigvecs):
+        import numpy as np
+        from phonopy.structure.atoms import PhonopyAtoms
+
+        unit = PhonopyAtoms(
+            symbols=["Cs", "Cl"], cell=np.eye(3) * 4.0,
+            scaled_positions=[[0, 0, 0], [0.5, 0.5, 0.5]],
+        )
+        ph = mock.MagicMock()
+        ph.unitcell = unit
+        ph.primitive = unit
+        ph.qpoints.frequencies = np.array([freqs])
+        ph.qpoints.eigenvectors = np.array([eigvecs])
+        return ph
+
+    def test_a_degenerate_polar_mode_is_followed_along_one_axis(self):
+        import numpy as np
+
+        # three degenerate Gamma optical modes (Cs and Cl moving apart along x,
+        # y, z), handed back by the "eigensolver" as an arbitrary rotated mix -
+        # taken as is, that mix is a triclinic-looking polarisation
+        ex, ey, ez = (np.zeros(6) for _ in range(3))
+        for e, axis in ((ex, 0), (ey, 1), (ez, 2)):
+            e[axis], e[3 + axis] = 1 / np.sqrt(2), -1 / np.sqrt(2)
+        rotation, _ = np.linalg.qr(np.random.default_rng(3).normal(size=(3, 3)))
+        optical = np.column_stack([ex, ey, ez]) @ rotation
+        eigvecs = np.zeros((6, 6), dtype=complex)
+        eigvecs[:, :3] = optical
+        eigvecs[:, 3:] = np.eye(6)[:, :3]  # filler for the "acoustic" bands
+        freqs = [-1.5, -1.5, -1.5, 0.0, 0.0, 0.0]
+        ph = self._fake_ph(freqs, eigvecs)
+
+        atoms, info = phonopy_process.soft_mode_distortion(ph, [0, 0, 0], amplitude=0.1)
+
+        self.assertEqual(info["degeneracy"], 3)
+        self.assertEqual(info["repeat"], [1, 1, 1])
+        self.assertEqual(info["space_group"], "P4mm")
+        moves = np.asarray(atoms.positions) - np.array([[0, 0, 0], [2, 2, 2]])
+        self.assertAlmostEqual(np.linalg.norm(moves, axis=1).max(), 0.1)
+
+    def test_a_zone_boundary_mode_doubles_the_cell(self):
+        import numpy as np
+
+        # Cs moving along y, alternating sign between neighbouring cells along x
+        eigvecs = np.zeros((6, 6), dtype=complex)
+        eigvecs[1, 0] = 1.0
+        eigvecs[:, 1:] = np.eye(6)[:, 1:]
+        freqs = [-2.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+        ph = self._fake_ph(freqs, eigvecs)
+
+        atoms, info = phonopy_process.soft_mode_distortion(ph, [0.5, 0, 0])
+
+        self.assertEqual(info["repeat"], [2, 1, 1])
+        self.assertEqual(info["degeneracy"], 1)
+        symbols = list(atoms.symbols)
+        cs = np.asarray(atoms.positions)[[i for i, s in enumerate(symbols) if s == "Cs"]]
+        dy = sorted(cs[:, 1] - np.rint(cs[:, 1] / 4.0) * 4.0)
+        self.assertAlmostEqual(dy[0], -phonopy_process.SOFT_MODE_AMPLITUDE)
+        self.assertAlmostEqual(dy[1], phonopy_process.SOFT_MODE_AMPLITUDE)
+
+
+class FollowSoftModeTests(unittest.TestCase):
+    SOFT = {"min_freq": -2.8, "n_imaginary": 30, "n_modes": 900, "mesh": [16] * 3,
+            "min_qpoint": [0.5, 0.5, 0.5], "gamma_min_freq": 0.0,
+            "min_commensurate": True}
+    NOISE = {"min_freq": -0.1, "n_imaginary": 3, "n_modes": 900, "mesh": [16] * 3,
+             "min_qpoint": [0.0625, 0, 0], "gamma_min_freq": 0.0,
+             "min_commensurate": False}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.opt = _make_opt(self.tmp / "STO")
+        _write(self.tmp / "STO" / "2_phonopy_calcs" / "FORCE_SETS")
+
+    def _distortion(self):
+        atoms = mock.MagicMock()
+        atoms.symbols = ["Sr"] * 8
+        info = {"frequency": -2.8, "degeneracy": 3, "repeat": [2, 2, 2],
+                "space_group": "I4/mcm"}
+        return atoms, info
+
+    def _follow(self, stability):
+        written = []
+        fake_vasp = types.ModuleType("phonopy.interface.vasp")
+        fake_vasp.write_vasp = lambda path, atoms: (
+            written.append(path), Path(path).write_text("POSCAR")
+        )
+        with mock.patch.dict(sys.modules, {
+            "phonopy": types.ModuleType("phonopy"),
+            "phonopy.interface": types.ModuleType("phonopy.interface"),
+            "phonopy.interface.vasp": fake_vasp,
+        }), mock.patch.object(phonopy_process, "_load_harmonic"), \
+                mock.patch.object(phonopy_process, "soft_mode_distortion",
+                                  return_value=self._distortion()) as distort:
+            result = phonopy_process.follow_soft_mode(self.opt, stability=stability)
+        return result, written, distort
+
+    def test_a_soft_mode_becomes_a_new_structure_folder_beside_the_original(self):
+        import json
+
+        poscar, written, distort = self._follow(self.SOFT)
+
+        self.assertEqual(poscar, self.tmp / "STO_soft_q0.5_0.5_0.5" / "POSCAR")
+        self.assertTrue(poscar.exists())
+        self.assertEqual(distort.call_args.args[1], [0.5, 0.5, 0.5])
+        record = json.loads(
+            (poscar.parent / phonopy_process.SOFT_MODE_RECORD).read_text()
+        )
+        self.assertEqual(record["space_group"], "I4/mcm")
+        self.assertEqual(record["cell_repeat"], [2, 2, 2])
+        # one POSCAR in its own folder: the next convergence pass picks it up
+        self.assertIn(poscar, workflow.starting_poscars(self.tmp))
+
+    def test_an_existing_folder_is_never_overwritten(self):
+        target = _write(self.tmp / "STO_soft_q0.5_0.5_0.5" / "POSCAR", "mine")
+        poscar, written, distort = self._follow(self.SOFT)
+        self.assertEqual(poscar, target)
+        self.assertEqual(target.read_text(), "mine")
+        distort.assert_not_called()
+
+    def test_noise_is_not_followed(self):
+        poscar, written, distort = self._follow(self.NOISE)
+        self.assertIsNone(poscar)
+        distort.assert_not_called()
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["STO"])
+
+    def test_a_gamma_optical_mode_is_followed_at_gamma(self):
+        gamma = {**self.SOFT, "min_qpoint": [0.0, 0.0, 0.0], "min_freq": -2.3,
+                 "gamma_min_freq": -2.3}
+        poscar, _, distort = self._follow(gamma)
+        self.assertEqual(poscar.parent.name, "STO_soft_Gamma")
+        self.assertEqual(distort.call_args.args[1], [0.0, 0.0, 0.0])
+
+
+class BatchFollowSoftModesTests(unittest.TestCase):
+    def test_only_real_soft_modes_are_followed(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        results = {
+            "STO": FollowSoftModeTests.SOFT,
+            "noisy": FollowSoftModeTests.NOISE,
+            "Si": {"min_freq": 0.0, "n_imaginary": 0, "n_modes": 9,
+                   "mesh": [21] * 3, "min_qpoint": [0, 0, 0]},
+        }
+        for name in [*results, "pending"]:
+            _make_opt(tmp / name)
+            if name != "pending":
+                _write(tmp / name / "2_phonopy_calcs" / "FORCE_SETS")
+
+        followed = []
+
+        def follow(opt_path, stability, amplitude, supersede):
+            followed.append((Path(opt_path).parent.name, supersede))
+            return _write(tmp / "STO_soft_q0.5_0.5_0.5" / "POSCAR")
+
+        with mock.patch.object(
+            phonopy_process, "harmonic_stability",
+            lambda opt_path: results[Path(opt_path).parent.name],
+        ), mock.patch.object(phonopy_process, "follow_soft_mode", follow):
+            rows = workflow.batch_follow_soft_modes(tmp)
+
+        self.assertEqual(followed, [("STO", True)])
+        by_name = {r["structure"]: r for r in rows}
+        self.assertEqual(set(by_name), {"STO", "noisy"})
+        self.assertTrue(by_name["STO"]["outcome"].startswith("->"))
+        self.assertIn("not followed", by_name["noisy"]["outcome"])
+
+    def test_a_superseded_structure_is_not_followed_again(self):
+        from gogophono.tools import supersede
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        _make_opt(tmp / "STO")
+        _write(tmp / "STO" / "2_phonopy_calcs" / "FORCE_SETS")
+        supersede.mark_superseded(tmp / "STO", tmp / "STO_soft_Gamma", "test")
+
+        with mock.patch.object(phonopy_process, "harmonic_stability") as check:
+            self.assertIsNone(workflow.batch_follow_soft_modes(tmp))
+        check.assert_not_called()
+
+
+class SupersededStructureTests(unittest.TestCase):
+    """A followed structure is replaced by its distortion in the batch stages."""
+
+    def setUp(self):
+        from gogophono.tools import supersede
+
+        self.supersede = supersede
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        for name in ("STO", "STO_soft_Gamma", "MgO"):
+            _make_opt(self.tmp / name)
+
+    def test_batch_stages_skip_a_superseded_structure_and_say_so(self):
+        self.supersede.mark_superseded(
+            self.tmp / "STO", self.tmp / "STO_soft_Gamma", "soft mode followed"
+        )
+        with mock.patch("builtins.print") as printed:
+            dirs = workflow._optimised_structure_dirs(self.tmp)
+        self.assertEqual([d.name for d in dirs], ["MgO", "STO_soft_Gamma"])
+        self.assertIn("STO -> STO_soft_Gamma", printed.call_args.args[0])
+        # cleanup / summary style callers can still see it
+        self.assertEqual(
+            len(workflow._optimised_structure_dirs(self.tmp, include_superseded=True)),
+            3,
+        )
+
+    def test_every_later_batch_stage_skips_it(self):
+        # the batch stages after optimisation all find structures through
+        # _optimised_structure_dirs; spot-check two of them end to end
+        self.supersede.mark_superseded(
+            self.tmp / "STO", self.tmp / "STO_soft_Gamma", "soft mode followed"
+        )
+        for name in ("STO", "STO_soft_Gamma"):
+            _write(self.tmp / name / "2_phonopy_calcs" / "FORCE_SETS")
+        seen = []
+        with mock.patch.object(
+            phonopy_process, "harmonic_stability",
+            lambda opt_path, mesh=None: seen.append(Path(opt_path).parent.name),
+        ):
+            workflow.batch_stability_check(self.tmp)
+        self.assertEqual(seen, ["STO_soft_Gamma"])
+
+        with mock.patch.object(phonopy_process, "phonopy_force_sets") as fs, \
+                mock.patch.object(phonopy_process, "phonopy_force_constants"):
+            fs.return_value = None
+            workflow.batch_force_constants(self.tmp)
+        self.assertNotIn(
+            "STO", [Path(c.args[0]).parent.name for c in fs.call_args_list]
+        )
+
+    def test_list_shows_the_chain_and_restore_brings_it_back(self):
+        self.supersede.mark_superseded(
+            self.tmp / "STO", self.tmp / "STO_soft_Gamma", "soft mode followed"
+        )
+        _make_opt(self.tmp / "STO_soft_Gamma_soft_q0.5_0_0")
+        self.supersede.mark_superseded(
+            self.tmp / "STO_soft_Gamma", self.tmp / "STO_soft_Gamma_soft_q0.5_0_0",
+            "soft mode followed",
+        )
+        with mock.patch("builtins.print") as printed:
+            marked = workflow.batch_superseded(self.tmp)
+        self.assertEqual(len(marked), 2)
+        text = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+        self.assertIn("STO -> STO_soft_Gamma -> STO_soft_Gamma_soft_q0.5_0_0", text)
+
+        with mock.patch("builtins.print"):
+            left = workflow.batch_superseded(self.tmp, restore=["STO"])
+        self.assertEqual([d.name for d in left], ["STO_soft_Gamma"])
+        self.assertIsNone(self.supersede.superseded_by(self.tmp / "STO"))
+        self.assertIn(
+            "STO", [d.name for d in workflow._optimised_structure_dirs(self.tmp)]
+        )
+
+    def test_follow_soft_mode_can_mark_the_original(self):
+        stub = mock.patch.object(
+            phonopy_process, "_write_soft_mode_structure",
+            return_value=self.tmp / "STO_soft_Gamma" / "POSCAR",
+        )
+        with stub:
+            phonopy_process.follow_soft_mode(
+                self.tmp / "STO" / "1_structure_optimisation", stability={},
+            )
+        self.assertIsNone(self.supersede.superseded_by(self.tmp / "STO"))
+        with stub:
+            phonopy_process.follow_soft_mode(
+                self.tmp / "STO" / "1_structure_optimisation", stability={},
+                supersede=True,
+            )
+        record = self.supersede.superseded_by(self.tmp / "STO")
+        self.assertEqual(record["superseded_by"], "STO_soft_Gamma")
+
+    def test_a_batch_where_everything_is_superseded_explains_why(self):
+        # run on the original's own folder, as for a single structure: its
+        # replacement sits beside it, outside, and is not optimised yet
+        root = self.tmp / "single"
+        _make_opt(root / "STO")
+        _write(root / "STO_soft_Gamma" / "POSCAR")
+        self.supersede.mark_superseded(
+            root / "STO", root / "STO_soft_Gamma", "soft mode followed"
+        )
+        with mock.patch("builtins.print") as printed:
+            dirs = workflow._optimised_structure_dirs(root / "STO")
+        self.assertEqual(dirs, [])
+        text = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+        self.assertIn("every optimised structure here has been superseded", text)
+        self.assertIn("STO -> STO_soft_Gamma (outside", text)
+        self.assertIn("not optimised yet", text)
+        self.assertIn(f"Point the batch steps at {root.resolve()}", text)
+
+    def test_no_note_while_something_is_left_to_run(self):
+        self.supersede.mark_superseded(
+            self.tmp / "STO", self.tmp / "STO_soft_Gamma", "soft mode followed"
+        )
+        with mock.patch("builtins.print") as printed:
+            workflow._optimised_structure_dirs(self.tmp)
+        text = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+        self.assertNotIn("every optimised structure here", text)
+
+    def test_an_unreadable_marker_still_excludes(self):
+        _write(self.tmp / "STO" / self.supersede.SUPERSEDED_MARKER, "{not json")
+        self.assertEqual(self.supersede.superseded_by(self.tmp / "STO")["superseded_by"], "?")
+
+
 if __name__ == "__main__":
     unittest.main()

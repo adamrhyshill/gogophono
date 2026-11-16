@@ -12,6 +12,7 @@ from gogophono.io_menu.file_validation import (
 )
 from gogophono.io_menu.output import say, progress
 from gogophono.tools import housekeeping
+from gogophono.tools import supersede
 import gogophono.tools.vasp_parse as vp
 import csv
 import json
@@ -447,7 +448,7 @@ def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
     )
 
 
-def _optimised_structure_dirs(parent_dir):
+def _optimised_structure_dirs(parent_dir, include_superseded=False):
     """Structure folders under ``parent_dir`` that hold a completed optimisation.
 
     ``POSCAR.Opt`` lives at ``<struct>/<label>_structure_optimisation/POSCAR.Opt``,
@@ -456,10 +457,89 @@ def _optimised_structure_dirs(parent_dir):
     and sorted for a stable batch order. Gas-phase reference molecules
     (``Gas_mols``) are excluded - phonons of an isolated molecule are not the
     high-throughput target and they are reported separately elsewhere.
+
+    Superseded structures (replaced by their soft-mode distortion - see
+    :mod:`gogophono.tools.supersede`) are left out too, with a note naming them,
+    unless ``include_superseded``. Every batch stage after optimisation finds its
+    structures here, so this is the one place that excludes them.
     """
     opt_file_list = find_files(parent_dir, "opt")
-    struct_dirs = {Path(f).parent.parent for f in opt_file_list}
-    return sorted(d for d in struct_dirs if d.name != GAS_DIR_NAME)
+    struct_dirs = sorted(
+        d
+        for d in {Path(f).parent.parent for f in opt_file_list}
+        if d.name != GAS_DIR_NAME
+    )
+    if include_superseded:
+        return struct_dirs
+    kept, skipped = [], []
+    for d in struct_dirs:
+        record = supersede.superseded_by(d)
+        if record is None:
+            kept.append(d)
+        else:
+            skipped.append((d, record.get("superseded_by", "?")))
+    if skipped:
+        print(
+            f"Skipping {len(skipped)} superseded structure(s), replaced by their "
+            "soft-mode distortion: "
+            + ", ".join(f"{d.name} -> {new}" for d, new in skipped)
+            + ". (Batch phonons -> Superseded structures to restore.)"
+        )
+    if skipped and not kept:
+        _print_all_superseded_note(parent_dir, skipped)
+    return kept
+
+
+def _print_all_superseded_note(parent_dir, skipped):
+    """Explain an empty batch where every structure has been superseded.
+
+    Without this the step's own "no completed optimisations" line reads as if
+    nothing had ever been optimised. Says where each replacement stands - not
+    optimised yet, or outside the folder the step was pointed at (the usual case
+    when a single structure's own folder was given, as its replacement is written
+    beside it) - and what to do about it.
+    """
+    root = _search_root(parent_dir).resolve()
+    not_optimised, outside = [], []
+    lines = []
+    for struct_dir, new_name in skipped:
+        new_dir = struct_dir.parent / new_name
+        if not new_dir.is_dir():
+            state = "folder not found"
+        else:
+            is_outside = root != new_dir.resolve() and root not in new_dir.resolve().parents
+            optimised = any(new_dir.rglob("POSCAR.Opt"))
+            states = []
+            if is_outside:
+                outside.append(new_dir)
+                states.append(f"outside {root}")
+            if not optimised:
+                not_optimised.append(new_dir)
+                states.append("not optimised yet")
+            state = ", ".join(states) if states else "optimised"
+        lines.append(f"  {struct_dir.name} -> {new_name} ({state})")
+
+    print(
+        "NOTE: every optimised structure here has been superseded by its "
+        "soft-mode distortion, so this step has nothing of its own to run on."
+    )
+    for line in lines:
+        print(line)
+    if outside:
+        parents = sorted({str(d.parent) for d in outside})
+        print(
+            "  The replacements sit beside the originals, outside the folder given. "
+            f"Point the batch steps at {' or '.join(parents)} to include them."
+        )
+    if not_optimised:
+        print(
+            "  Replacements that are not optimised yet need Workflow -> 1. Batch "
+            "convergence and 2. Batch optimisation before the phonon stages."
+        )
+    print(
+        "  To work on the originals instead, restore them with Batch phonons -> "
+        "5. Superseded structures (or delete their SUPERSEDED.json)."
+    )
 
 
 def _load_triplet_overrides(csv_path):
@@ -803,7 +883,8 @@ def batch_stability_check(parent_dir, mesh=None):
                 row.update(
                     {
                         "status": "unstable" if result["n_imaginary"] else "stable",
-                        "min_freq_THz": round(result["min_freq"], 4),
+                        # + 0.0 turns a numerical -0.0 into 0.0
+                        "min_freq_THz": round(result["min_freq"], 4) + 0.0,
                         "n_imaginary": result["n_imaginary"],
                         "n_modes": result["n_modes"],
                         "min_qpoint": " ".join(f"{x:g}" for x in result["min_qpoint"]),
@@ -891,6 +972,167 @@ def _print_stability_table(rows, mesh):
             "Run Phonopy -> Checks -> stability check on a structure for its full "
             "explanation. " + phonopy_process.CONFIRM_ADVICE
         )
+        followable = [
+            r["structure"] for r in rows
+            if r["assessment"] in phonopy_process.FOLLOWABLE_ASSESSMENTS
+        ]
+        if followable:
+            print(
+                f"\n{', '.join(followable)}: real soft mode(s). Batch phonons -> "
+                "4. Follow soft modes writes the distorted structure for each, "
+                "ready for the next batch convergence pass."
+            )
+
+
+def batch_follow_soft_modes(
+    parent_dir, amplitude=phonopy_process.SOFT_MODE_AMPLITUDE, exclude_original=True
+):
+    """Write a distorted structure for every unstable structure in a batch.
+
+    For each optimised structure under ``parent_dir`` with harmonic forces, runs
+    the stability check and, where the softest mode is worth following (a real
+    soft mode - see :data:`phonopy_process.FOLLOWABLE_ASSESSMENTS`), writes the
+    structure displaced along it as a new structure folder beside the original
+    (:func:`phonopy_process.follow_soft_mode`). Those folders hold a single
+    POSCAR, so the next batch convergence pass picks them up as new structures.
+    Structures whose imaginary modes look numerical are listed with what to fix
+    instead. Runs locally; nothing is submitted.
+
+    With ``exclude_original`` each followed structure is marked as superseded by
+    its distortion, so the later batch stages (BORN, phono3py, QHA, analysis,
+    ...) skip it - an already superseded one is not followed again.
+
+    Returns the rows (structure, assessment, outcome), or None when no optimised
+    structures were found.
+    """
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        print(f"No completed optimisations found under {parent_dir}.")
+        return None
+
+    rows, n_stable, n_pending = [], 0, 0
+    for struct_dir in progress(struct_dirs):
+        if not (struct_dir / PHON_DIR_NAME / "FORCE_SETS").is_file():
+            n_pending += 1
+            continue
+        opt_path = find_opt_final(struct_dir)
+        try:
+            result = phonopy_process.harmonic_stability(opt_path)
+        except Exception as exc:
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+            result = None
+        if result is None:
+            rows.append({"structure": struct_dir.name, "assessment": "failed",
+                         "outcome": "stability check failed"})
+            continue
+        label, _ = phonopy_process.assess_stability(result)
+        if label == "stable":
+            n_stable += 1
+            continue
+        if label not in phonopy_process.FOLLOWABLE_ASSESSMENTS:
+            rows.append({
+                "structure": struct_dir.name,
+                "assessment": label,
+                "outcome": "not followed: "
+                + phonopy_process.NOT_FOLLOWABLE_ADVICE[label],
+            })
+            continue
+        say(f"Following the soft mode of {struct_dir.name}")
+        try:
+            new_poscar = phonopy_process.follow_soft_mode(
+                opt_path, stability=result, amplitude=amplitude,
+                supersede=exclude_original,
+            )
+        except Exception as exc:
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+            new_poscar = None
+        rows.append({
+            "structure": struct_dir.name,
+            "assessment": label,
+            "outcome": (
+                f"-> {new_poscar.parent}" if new_poscar else "failed to build"
+            ),
+        })
+
+    print(
+        f"\n{len(rows)} unstable or failed, {n_stable} stable, {n_pending} not ready "
+        "(no FORCE_SETS)."
+    )
+    for r in rows:
+        print(f"  {r['structure']}: [{r['assessment']}] {r['outcome']}")
+
+    made = [r for r in rows if r["outcome"].startswith("->")]
+    if made:
+        root = _search_root(parent_dir).resolve()
+        outside = [
+            r for r in made
+            if root not in Path(r["outcome"][3:]).resolve().parents
+        ]
+        print(
+            "\nNext: the distorted structures are new structure folders (one "
+            "POSCAR each, plus soft_mode_origin.json). Run them through the "
+            "usual series - Workflow -> 1. Batch convergence, 2. Batch "
+            "optimisation (ISIF=3 lets the cell relax with the distortion), 3. "
+            "Batch phonons - then this stability check again. If a new soft mode "
+            "appears, follow it the same way; when the spectrum is stable, compare "
+            "its energy per atom with the parent's (Analysis -> polymorph "
+            "comparison) to confirm it went downhill."
+        )
+        if exclude_original:
+            print(
+                "The originals are marked as superseded, so the later batch stages "
+                "(BORN, phono3py, QHA, analysis) skip them and run on the distorted "
+                "structures instead. Batch phonons -> Superseded structures lists "
+                "them and can bring them back."
+            )
+        if outside:
+            print(
+                f"NOTE: {len(outside)} of them sit outside {root} (it was a single "
+                "structure's folder), so point the batch steps at its parent folder."
+            )
+    return rows
+
+
+def batch_superseded(parent_dir, restore=None):
+    """List the superseded structures under ``parent_dir``; optionally restore.
+
+    ``restore`` is None (just list), ``"all"``, or a collection of structure
+    folder names to bring back into the batch stages. Each line shows the chain of
+    replacements, e.g. ``STO -> STO_soft_Gamma -> STO_soft_Gamma_soft_q0.5_0.5_0``,
+    so a structure followed more than once is easy to trace. Returns the
+    superseded folders still marked after any restore.
+    """
+    marked = supersede.find_superseded(parent_dir)
+    if not marked:
+        print(f"No superseded structures under {parent_dir}.")
+        return []
+
+    if restore is not None:
+        names = None if restore == "all" else set(restore)
+        for struct_dir in marked:
+            if names is None or struct_dir.name in names:
+                supersede.restore(struct_dir)
+                print(f"Restored {struct_dir.name}: the batch stages include it again.")
+        marked = supersede.find_superseded(parent_dir)
+        if not marked:
+            return []
+
+    print(f"\nSuperseded structures under {parent_dir} (skipped by batch stages):")
+    for struct_dir in marked:
+        chain, current, seen = [struct_dir.name], struct_dir, {struct_dir}
+        while True:
+            record = supersede.superseded_by(current)
+            if record is None:
+                break
+            nxt = current.parent / record.get("superseded_by", "?")
+            chain.append(nxt.name)
+            if nxt in seen or not nxt.is_dir():
+                break
+            seen.add(nxt)
+            current = nxt
+        reason = supersede.superseded_by(struct_dir).get("reason", "")
+        print(f"  {' -> '.join(chain)}" + (f"   ({reason})" if reason else ""))
+    return marked
 
 
 def batch_born_submit(parent_dir, resources, dry_run=False, method="auto"):
@@ -1586,6 +1828,10 @@ def batch_results_summary(parent_dir, check_stability=False):
             )
         except Exception:
             row["E_lattice_kJ_per_mol"] = ""
+
+        # replaced by its soft-mode distortion (the batch stages skip it)
+        record = supersede.superseded_by(struct_dir)
+        row["superseded_by"] = record.get("superseded_by", "?") if record else ""
 
         rows.append(row)
 

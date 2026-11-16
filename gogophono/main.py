@@ -58,10 +58,12 @@ from gogophono.phonopy_calcs.phonopy_process import (
     phonopy_qha_phonons,
     phonopy_qha_process,
     phonopy_stability_check,
+    follow_soft_mode,
     report_qha_results,
     phonopy_gruneisen,
     PHON_DIR_NAME,
     PHON3PY_DIR_NAME,
+    SOFT_MODE_AMPLITUDE,
 )
 from gogophono.phono3py_calcs.phono3py_process import (
     harmonic_dim,
@@ -881,6 +883,7 @@ def phonopy_checks_menu(opt_path):
         clear_screen()
         print("\n--- Phonopy: Checks ---")
         print("1. Phonon stability check (imaginary modes)")
+        print("2. Follow the soft mode (write a distorted structure)")
         print("\nq. Back to phonopy menu")
         print(f"\n{_path_line(opt_path)}")
 
@@ -892,6 +895,22 @@ def phonopy_checks_menu(opt_path):
                 # sample the frequencies on a mesh and flag any imaginary modes;
                 # needs FORCE_SETS from the force-generation steps
                 phonopy_stability_check(opt_path, get_stability_mesh())
+                pause()
+            case "2":
+                print("Follow the soft mode:")
+                # displace along the softest real imaginary mode and write the
+                # result as a new structure folder beside this one
+                exclude = get_confirm(
+                    "Exclude this structure from later batch stages in favour of "
+                    "the distorted one? It can be restored later. (y/n): "
+                )
+                new_poscar = follow_soft_mode(opt_path, supersede=exclude)
+                if new_poscar is not None:
+                    print(
+                        "Next: run the new folder through convergence, "
+                        "optimisation and phonons as a new structure, then check "
+                        "its stability again."
+                    )
                 pause()
             case "q":
                 break
@@ -1989,6 +2008,8 @@ def workflow_phonon_menu():
         print("1. Batch phonopy setup + force calcs")
         print("2. Batch force sets + force constants")
         print("3. Batch stability check (find structures with imaginary modes)")
+        print("4. Follow soft modes (write distorted structures for unstable ones)")
+        print("5. Superseded structures (list / restore)")
         print("\nq. Back to workflow menu")
         choice = input("\nChoose an option: ").strip().lower()
 
@@ -2065,6 +2086,49 @@ def workflow_phonon_menu():
                     continue
                 # local phonopy runs, unstable structures listed first + CSV
                 workflow.batch_stability_check(parent_dir, get_stability_mesh())
+                pause()
+            case "4":
+                print("Follow soft modes")
+                print(
+                    "Each structure with a real soft mode is displaced along it "
+                    "(largest move "
+                    f"{SOFT_MODE_AMPLITUDE:g} A) and written as a "
+                    "new structure folder beside it, for the next batch "
+                    "convergence pass. Runs locally; nothing is submitted."
+                )
+                parent_dir = get_valid_dir(
+                    "Parent dir (one structure, or a folder of many)"
+                )
+                if parent_dir is None:
+                    pause()
+                    continue
+                exclude = get_confirm(
+                    "Exclude each original from later batch stages (BORN, "
+                    "phono3py, QHA, analysis) in favour of its distorted "
+                    "structure? It can be restored later. (y/n): "
+                )
+                workflow.batch_follow_soft_modes(parent_dir, exclude_original=exclude)
+                pause()
+            case "5":
+                print("Superseded structures")
+                parent_dir = get_valid_dir(
+                    "Parent dir (one structure, or a folder of many)"
+                )
+                if parent_dir is None:
+                    pause()
+                    continue
+                marked = workflow.batch_superseded(parent_dir)
+                if marked and get_confirm(
+                    "Restore any of them to the batch stages? (y/n): "
+                ):
+                    names = input(
+                        "Structure names to restore (space-separated), or 'all': "
+                    ).split()
+                    if names:
+                        workflow.batch_superseded(
+                            parent_dir,
+                            restore="all" if names == ["all"] else names,
+                        )
                 pause()
             case "q":
                 break
@@ -2515,7 +2579,7 @@ def workflow_menu():
         print("2. Batch optimisation (optimise / reoptimise / gas)")
         print(
             "3. Batch phonons (displacements + forces / force constants / "
-            "stability check)"
+            "stability check / follow soft modes)"
         )
         print("\n Alongside 3 (submit once 3's setup has made the phonon folders):")
         print("4. Batch BORN / dielectric (submit / generate BORN)")

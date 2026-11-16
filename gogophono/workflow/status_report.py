@@ -33,6 +33,7 @@ import os
 from pathlib import Path
 
 import gogophono.tools.vasp_parse as vp
+from gogophono.tools import supersede
 from gogophono.convergence.conv_process import get_conv_val
 from gogophono.io_menu.file_validation import (
     validate_conv_dir,
@@ -594,6 +595,12 @@ def report_progress(parent_dir):
 
             flag = "  [!] has failures" if status["failed"] else ""
             print(f"[{i}] {status['name']}{flag}")
+            replaced = supersede.superseded_by(struct)
+            if replaced:
+                print(
+                    f"    Superseded  : by {replaced.get('superseded_by', '?')} "
+                    "(soft mode followed; batch stages skip this structure)"
+                )
             print(f"    Convergence : {status['conv_text']}")
             print(f"    Processing  : {status['proc_text']}")
 

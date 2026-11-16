@@ -1,3 +1,4 @@
+import json
 import math
 import os
 import shutil
@@ -5,6 +6,7 @@ import shutil
 from pathlib import Path
 from gogophono.io_menu.file_validation import validate_file, get_file_path
 from gogophono.phonopy_calcs import CalcPOP as calc_pop
+from gogophono.tools import supersede as supersede_mod
 import gogophono.tools.vasp_parse as vp
 import gogophono.io_menu.hpc_scripts as hpc
 import pandas as pd
@@ -1114,11 +1116,7 @@ def harmonic_stability(opt_folder_path, mesh=None):
         return None
 
     try:
-        ph = phonopy.load(
-            str(phon / "phonopy_disp.yaml"),
-            force_sets_filename=str(phon / "FORCE_SETS"),
-            is_nac=(phon / "BORN").exists(),
-        )
+        ph = _load_harmonic(phonopy, phon)
         # how the supercell relates to the primitive cell the mesh is built on:
         # needed for the automatic mesh and to tell exact q-points from
         # interpolated ones. Not fatal for an explicit mesh if it fails.
@@ -1171,6 +1169,15 @@ def harmonic_stability(opt_folder_path, mesh=None):
         }
         result = fine
     return result
+
+
+def _load_harmonic(phonopy, phon):
+    """The harmonic phonopy object from a phonopy folder (NAC when BORN is there)."""
+    return phonopy.load(
+        str(phon / "phonopy_disp.yaml"),
+        force_sets_filename=str(phon / "FORCE_SETS"),
+        is_nac=(phon / "BORN").exists(),
+    )
 
 
 def _sample_stability_mesh(ph, mesh, smat, multiples):
@@ -1537,8 +1544,306 @@ def phonopy_stability_check(opt_folder_path, mesh=None):
     if result is None:
         return None
 
-    print_stability_report(result)
+    label = print_stability_report(result)
+    if label in FOLLOWABLE_ASSESSMENTS:
+        print(
+            "  - To build the distorted structure automatically: Phonopy -> Checks "
+            "-> Follow the soft mode (or Workflow -> Batch phonons -> Follow soft "
+            "modes for a whole folder)."
+        )
     return result["min_freq"]
+
+
+# ---------------------------------------------------------------------------
+# Following a soft mode to a lower-symmetry structure
+# ---------------------------------------------------------------------------
+
+# Largest single-atom displacement (A) of the distorted structure. Big enough
+# that the optimiser sees a clear force down the soft mode, small enough to stay
+# in the basin the harmonic mode describes; the optimisation sets the final size.
+SOFT_MODE_AMPLITUDE = 0.1
+
+# The verdicts worth following: a soft mode at a q-point the force constants
+# describe properly. Noise near Gamma and an acoustic dip call for better
+# numerics or a better relaxation instead, and an interpolated minimum may not
+# be real - following any of those would chase an artefact.
+FOLLOWABLE_ASSESSMENTS = ("Gamma optical", "soft mode", "weak soft mode")
+
+# Written into each distorted structure's folder: where it came from.
+SOFT_MODE_RECORD = "soft_mode_origin.json"
+
+# Most primitive-cell repeats a followed q-point may need per axis.
+_MAX_REPEAT = 12
+
+NOT_FOLLOWABLE_ADVICE = {
+    "stable": "the spectrum is stable - nothing to follow.",
+    "noise near Gamma?": (
+        "the dip looks numerical, so a distortion would chase noise. Tighten "
+        "EDIFF or enlarge the supercell and recompute the forces instead."
+    ),
+    "acoustic near Gamma": (
+        "an acoustic instability near Gamma usually means the cell is not fully "
+        "relaxed. Re-optimise (ISIF=3, tighter EDIFFG) and recompute the phonons."
+    ),
+    "interpolation?": (
+        "the softest mode is only interpolated and may not be real. Confirm it "
+        "with a larger supercell before following it."
+    ),
+    "unstable": "the softest q-point is unknown - rerun the stability check.",
+}
+
+
+def _soft_mode_q(result, label):
+    """The q-point to follow: the softest mode, or Gamma for a zone-centre one
+    whose overall minimum sits at an interpolated point."""
+    q = result["min_qpoint"]
+    if label == "Gamma optical" and result.get("min_commensurate") is False:
+        return [0.0, 0.0, 0.0]
+    return [float(x) for x in q]
+
+
+def _soft_mode_tag(q):
+    """Folder suffix for a followed q-point: Gamma, or the q-point folded to [0, 1)."""
+    folded = [round(x % 1.0, 4) % 1.0 for x in q]
+    if all(abs(x) < 1e-6 for x in folded):
+        return "Gamma"
+    return "q" + "_".join(f"{x:g}" for x in folded)
+
+
+def soft_mode_distortion(ph, q, amplitude=SOFT_MODE_AMPLITUDE):
+    """Displace the unit cell along the softest mode at ``q``.
+
+    ``q`` is in reduced coordinates of the primitive reciprocal lattice (as
+    phonopy reports it). The distorted cell repeats the unit cell ``repeat``
+    times per axis, the smallest diagonal repeat in which the mode's phase
+    exp(2 pi i q.r) is periodic. Each atom moves by Re[e_k exp(2 pi i q.r)] /
+    sqrt(m) (phonopy's convention: e_k the eigenvector on the matching primitive
+    atom, r its Cartesian position), with the global phase picked so the largest
+    component is real, scaled so the largest displacement is ``amplitude`` A.
+
+    A degenerate mode (e.g. the three partners of a cubic soft mode) comes out of
+    the eigensolver as an arbitrary mix, which would give a needlessly triclinic
+    structure. So the degenerate subspace is searched instead: each atom-axis
+    unit displacement is projected onto it, and the resulting direction with the
+    most symmetry operations is taken - the single-axis polarisation or tilt.
+
+    Returns ``(atoms, info)``: the distorted PhonopyAtoms and a dict with the
+    mode's ``frequency`` (THz), its ``degeneracy``, the ``repeat`` and the
+    distorted structure's ``space_group``.
+    """
+    from fractions import Fraction
+
+    import numpy as np
+    import spglib
+    from phonopy.structure.atoms import PhonopyAtoms
+    from phonopy.structure.cells import get_supercell
+
+    q = np.asarray(q, dtype=float)
+    ph.run_qpoints([q], with_eigenvectors=True)
+    freqs = np.asarray(ph.qpoints.frequencies[0])
+    eigvecs = np.asarray(ph.qpoints.eigenvectors[0])
+    freq = float(freqs.min())
+    partners = np.abs(freqs - freq) < 0.01
+    degeneracy = int(partners.sum())
+    subspace = eigvecs[:, partners]  # (3 n_prim, degeneracy)
+
+    prim_lat = np.asarray(ph.primitive.cell, dtype=float)
+    unit = ph.unitcell
+    unit_lat = np.asarray(unit.cell, dtype=float)
+    q_cart = q @ np.linalg.inv(prim_lat).T  # sum_i q_i b_i, without the 2*pi
+    q_unit = unit_lat @ q_cart  # q in the unit cell's reduced coordinates
+    repeat = [
+        Fraction(float(x)).limit_denominator(_MAX_REPEAT).denominator for x in q_unit
+    ]
+    if not np.allclose(q_unit * repeat, np.rint(q_unit * repeat), atol=1e-3):
+        raise ValueError(
+            f"q = {q.tolist()} needs more than {_MAX_REPEAT} unit cells per axis"
+        )
+
+    cell = get_supercell(unit, np.diag(repeat))
+    positions = np.asarray(cell.positions, dtype=float)
+    masses = np.asarray(cell.masses, dtype=float)
+    symbols = list(cell.symbols)
+
+    # each atom's primitive-cell counterpart (same species, a lattice vector away)
+    inv_prim = np.linalg.inv(prim_lat)
+    prim_frac = np.asarray(ph.primitive.scaled_positions, dtype=float)
+    prim_symbols = list(ph.primitive.symbols)
+    prim_index = []
+    for j, r in enumerate(positions):
+        diff = r @ inv_prim - prim_frac
+        offsets = np.abs(diff - np.rint(diff)).max(axis=1)
+        matches = [
+            k for k in np.argsort(offsets)
+            if offsets[k] < 1e-3 and prim_symbols[k] == symbols[j]
+        ]
+        if not matches:
+            raise ValueError(f"atom {j} ({symbols[j]}) has no primitive-cell match")
+        prim_index.append(int(matches[0]))
+    # per-atom Bloch phase and mass weighting, shared by every candidate
+    weight = np.exp(2j * np.pi * (positions @ q_cart)) / np.sqrt(masses)
+    lattice = np.asarray(cell.cell, dtype=float)
+    numbers = np.asarray(cell.numbers)
+
+    def displacements(vec):
+        disp = np.array(
+            [vec[3 * k: 3 * k + 3] for k in prim_index]
+        ) * weight[:, None]
+        flat = disp.ravel()
+        biggest = flat[np.abs(flat).argmax()]
+        real = (disp * np.conj(biggest) / abs(biggest)).real
+        largest = np.linalg.norm(real, axis=1).max()
+        if largest < 1e-8:
+            return None
+        return real * (amplitude / largest)
+
+    def n_symmetry_ops(new_positions):
+        frac = new_positions @ np.linalg.inv(lattice)
+        data = spglib.get_symmetry_dataset((lattice, frac, numbers), symprec=1e-3)
+        if data is None:
+            return 1, "P1"
+        return len(data.rotations), data.international
+
+    if degeneracy == 1:
+        candidates = [subspace[:, 0]]
+    else:
+        # project every atom-axis unit displacement onto the degenerate subspace;
+        # keep each distinct direction once (up to an overall phase)
+        projector = subspace @ subspace.conj().T
+        candidates = []
+        for column in projector.T:
+            norm = np.linalg.norm(column)
+            if norm < 1e-6:
+                continue
+            vec = column / norm
+            if any(abs(np.vdot(c, vec)) > 1 - 1e-6 for c in candidates):
+                continue
+            candidates.append(vec)
+
+    best = None
+    for vec in candidates:
+        real = displacements(vec)
+        if real is None:
+            continue
+        n_ops, symbol = n_symmetry_ops(positions + real)
+        if best is None or n_ops > best[0]:
+            best = (n_ops, symbol, real)
+    if best is None:
+        raise ValueError("the soft mode has no real displacement pattern")
+    _, space_group, real = best
+
+    distorted = PhonopyAtoms(
+        symbols=symbols, cell=lattice, positions=positions + real, masses=masses
+    )
+    return distorted, {
+        "frequency": freq,
+        "degeneracy": degeneracy,
+        "repeat": repeat,
+        "space_group": space_group,
+    }
+
+
+def follow_soft_mode(
+    opt_folder_path, stability=None, amplitude=SOFT_MODE_AMPLITUDE, supersede=False
+):
+    """Write a structure displaced along the softest imaginary mode.
+
+    Takes the :func:`harmonic_stability` result (computed here when not given),
+    and when its assessment is worth following (see
+    :data:`FOLLOWABLE_ASSESSMENTS`) displaces the optimised cell along that mode
+    (:func:`soft_mode_distortion`) and writes it as a new structure folder beside
+    the original - ``<structure>_soft_<q>/POSCAR``, with the provenance in
+    :data:`SOFT_MODE_RECORD` - where the batch workflow picks it up as a new
+    structure (convergence, optimisation, phonons). The relaxed result is the
+    lower-symmetry phase the soft mode points to, or a step towards it.
+
+    With ``supersede`` the original is marked as replaced by the new structure
+    (:mod:`gogophono.tools.supersede`), so the batch stages skip it from then on.
+
+    Never overwrites: an existing folder is reported and reused. Returns the new
+    POSCAR's path, or None when there was nothing to follow or it failed.
+    """
+    new_poscar = _write_soft_mode_structure(opt_folder_path, stability, amplitude)
+    if new_poscar is not None and supersede:
+        struct_dir = _phon_folder(opt_folder_path).parent
+        supersede_mod.mark_superseded(
+            struct_dir, new_poscar.parent, "unstable: soft mode followed"
+        )
+        print(
+            f"  {struct_dir.name} is now marked as superseded by "
+            f"{new_poscar.parent.name}: later batch stages skip it (delete "
+            f"{supersede_mod.SUPERSEDED_MARKER} in it, or use Batch phonons -> "
+            "Superseded structures, to bring it back)."
+        )
+    return new_poscar
+
+
+def _write_soft_mode_structure(opt_folder_path, stability, amplitude):
+    """The body of :func:`follow_soft_mode`, without the superseding."""
+    phon = _phon_folder(opt_folder_path)
+    if stability is None:
+        stability = harmonic_stability(opt_folder_path)
+    if stability is None:
+        print(f"Cannot follow a soft mode: no harmonic phonons in {phon} yet.")
+        return None
+
+    label, _ = assess_stability(stability)
+    if label not in FOLLOWABLE_ASSESSMENTS:
+        print(f"Not following a soft mode ({label}): {NOT_FOLLOWABLE_ADVICE[label]}")
+        return None
+
+    struct_dir = phon.parent
+    q = _soft_mode_q(stability, label)
+    new_dir = struct_dir.parent / f"{struct_dir.name}_soft_{_soft_mode_tag(q)}"
+    new_poscar = new_dir / "POSCAR"
+    if new_poscar.exists():
+        print(
+            f"{new_poscar} already exists (this soft mode was followed before) - "
+            "left as it is."
+        )
+        return new_poscar
+
+    try:
+        import phonopy
+        from phonopy.interface.vasp import write_vasp
+
+        ph = _load_harmonic(phonopy, phon)
+        distorted, info = soft_mode_distortion(ph, q, amplitude)
+        new_dir.mkdir(parents=True, exist_ok=True)
+        write_vasp(str(new_poscar), distorted)
+    except Exception as exc:
+        print(f"ERROR: could not build the distorted structure ({exc}).")
+        return None
+
+    record = {
+        "parent_structure": str(struct_dir),
+        "assessment": label,
+        "q_point": q,
+        "frequency_THz": round(info["frequency"], 4),
+        "degeneracy": info["degeneracy"],
+        "cell_repeat": info["repeat"],
+        "space_group": info["space_group"],
+        "max_displacement_A": amplitude,
+        "n_atoms": len(distorted.symbols),
+    }
+    with open(new_dir / SOFT_MODE_RECORD, "w", encoding="utf-8") as handle:
+        json.dump(record, handle, indent=2)
+
+    rep = "x".join(str(n) for n in info["repeat"])
+    print(
+        f"Followed the {info['frequency']:.3f} THz mode at q = {_format_q(q)}: "
+        f"{rep} unit cells ({len(distorted.symbols)} atoms, space group "
+        f"{info['space_group']}), largest displacement {amplitude:g} A."
+    )
+    print(f"  Written to {new_poscar}")
+    if info["degeneracy"] > 1:
+        print(
+            f"  The mode is {info['degeneracy']}-fold degenerate: of its "
+            "combinations, the most symmetric was taken (typically polarisation "
+            "or tilt about one axis). Lower-symmetry combinations (about two or "
+            "three axes) are separate candidates if the ground state matters."
+        )
+    return new_poscar
 
 
 def phonopy_band_plot(opt_folder_path):
