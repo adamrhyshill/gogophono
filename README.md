@@ -126,7 +126,12 @@ folder of many structures or on a single structure's own folder. Steps can be
 re-run as jobs finish (see below). To find the structures that need attention,
 use Batch phonons → *Batch stability check*: it lists the structures with
 imaginary modes first, softest first, with the q-point of each one's softest
-mode, and writes `batch_phonon_stability.csv`.
+mode and an assessment of what it most likely means (numerical noise near
+Gamma, a real zone-centre or zone-boundary soft mode, or an interpolation
+artefact), and writes `batch_phonon_stability.csv`. Leave the mesh prompt blank
+and each structure gets its own Gamma-centred mesh, sized to its cell and a
+multiple of its supercell, so every q-point the supercell computes exactly is
+sampled.
 
 The numbered menus are the single-structure toolbox: for inspecting and
 fixing one structure, and for options the batch steps do not offer, such as

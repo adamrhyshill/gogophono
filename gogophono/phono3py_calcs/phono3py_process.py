@@ -36,18 +36,20 @@ import gogophono.tools.vasp_parse as vp
 import pandas as pd
 from gogophono.phonopy_calcs.phonopy_process import (
     ANALYSIS_SUBDIRS,
-    IMAGINARY_TOL_THZ,
     PHON_DIR_NAME,
     PHON3PY_DIR_NAME,
     _analysis_folder,
+    _format_q,
     _phon_folder,
     _require_postprocess_inputs,
     _run_phonopy_load,
     _submit_array_jobs,
     _submit_or_dry,
     _valid_disp_values,
+    assess_stability,
     born_status,
     harmonic_stability,
+    print_stability_report,
 )
 
 # Cap on how many pair-displacement array tasks run concurrently. An fc3
@@ -437,9 +439,16 @@ def report_harmonic_inheritance(opt_folder_path):
             f"(min {stability['min_freq']:.3f} THz)"
         )
     else:
+        label, _ = assess_stability(stability)
         print(
             f"  stability        UNSTABLE - {stability['n_imaginary']} imaginary "
             f"mode(s), min {stability['min_freq']:.3f} THz"
+            + (
+                f" at q = {_format_q(stability['min_qpoint'])}"
+                if stability.get("min_qpoint")
+                else ""
+            )
+            + f" ({label}; run the stability check for details)"
         )
 
     return {
@@ -591,10 +600,9 @@ def check_harmonic_stability(opt_folder_path, allow_unstable=False):
         )
         return True, stability
 
+    print("Harmonic spectrum:")
+    print_stability_report(stability, indent="    ")
     print(
-        f"*** {stability['n_imaginary']} of {stability['n_modes']} harmonic mode(s) "
-        f"are imaginary (below -{IMAGINARY_TOL_THZ} THz; minimum "
-        f"{stability['min_freq']:.3f} THz). ***\n"
         "    phono3py drops imaginary modes from kappa, so the result is "
         "incomplete and its mesh convergence erratic. Usually the structure "
         "should be followed down the soft mode to its stable phase first."

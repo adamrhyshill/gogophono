@@ -395,6 +395,18 @@ class BatchStabilityCheckTests(unittest.TestCase):
         bad = rows[0]
         self.assertEqual(bad["min_qpoint"], "0.5 0.5 0")
         self.assertEqual(bad["BORN"], "yes")
+        self.assertEqual(bad["mesh"], "4x4x4")
+        self.assertEqual(bad["assessment"], "soft mode")
+        # a dip exactly at Gamma is an optical mode there, not acoustic noise
+        self.assertEqual(rows[1]["assessment"], "Gamma optical")
+
+    def test_the_key_explains_the_assessments_in_the_table(self):
+        with mock.patch("builtins.print") as printed:
+            workflow.batch_stability_check(self.tmp)
+        text = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+        self.assertIn("automatic Gamma-centred mesh", text)
+        self.assertIn(phonopy_process.STABILITY_NOTES["soft mode"], text)
+        self.assertNotIn(phonopy_process.STABILITY_NOTES["interpolation?"], text)
 
     def test_the_table_is_written_to_csv(self):
         workflow.batch_stability_check(self.tmp, (4, 4, 4))
@@ -420,18 +432,249 @@ class HarmonicStabilityTests(unittest.TestCase):
         _write(tmp / "a" / "2_phonopy_calcs" / "FORCE_SETS")
 
         fake_ph = mock.MagicMock()
-        fake_ph.get_mesh_dict.return_value = {
-            "qpoints": np.array([[0, 0, 0], [0.5, 0, 0]]),
-            "frequencies": np.array([[0.0, 0.0, 5.0], [-1.5, 2.0, 6.0]]),
-        }
+        fake_ph.primitive.cell = np.eye(3) * 4.0
+        fake_ph.supercell.cell = np.diag([8.0, 4.0, 4.0])  # 2x1x1
+        fake_ph.mesh.qpoints = np.array([[0, 0, 0], [0.25, 0, 0], [0.5, 0, 0]])
+        fake_ph.mesh.frequencies = np.array(
+            [[0.0, 0.0, 5.0], [0.5, 1.0, 5.5], [-1.5, 2.0, 6.0]]
+        )
         fake_phonopy = types.ModuleType("phonopy")
         fake_phonopy.load = lambda *a, **k: fake_ph
         with mock.patch.dict(sys.modules, {"phonopy": fake_phonopy}):
-            result = phonopy_process.harmonic_stability(opt, (2, 1, 1))
+            result = phonopy_process.harmonic_stability(opt, (4, 1, 1))
 
+        fake_ph.run_mesh.assert_called_once_with([4, 1, 1], is_gamma_center=True)
         self.assertEqual(result["min_qpoint"], [0.5, 0.0, 0.0])
         self.assertEqual(result["n_imaginary"], 1)
         self.assertAlmostEqual(result["min_freq"], -1.5)
+        self.assertAlmostEqual(result["gamma_min_freq"], 0.0)
+        self.assertFalse(result["auto_mesh"])
+        self.assertEqual(result["supercell_multiples"], [2, 1, 1])
+        # q = 1/2 is one of the 2x1x1 supercell's exact points; 1/4 is not
+        self.assertTrue(result["min_commensurate"])
+        self.assertAlmostEqual(result["commensurate_min_freq"], -1.5)
+        self.assertEqual(phonopy_process.assess_stability(result)[0], "soft mode")
+
+    def test_no_mesh_picks_one_from_the_cell_and_supercell(self):
+        import numpy as np
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        opt = _make_opt(tmp / "a")
+        _write(tmp / "a" / "2_phonopy_calcs" / "phonopy_disp.yaml")
+        _write(tmp / "a" / "2_phonopy_calcs" / "FORCE_SETS")
+
+        fake_ph = mock.MagicMock()
+        fake_ph.primitive.cell = np.eye(3) * 3.905
+        fake_ph.supercell.cell = np.eye(3) * 3.905 * 3  # 3x3x3
+        fake_ph.mesh.qpoints = np.zeros((1, 3))
+        fake_ph.mesh.frequencies = np.zeros((1, 3))
+        fake_phonopy = types.ModuleType("phonopy")
+        fake_phonopy.load = lambda *a, **k: fake_ph
+        with mock.patch.dict(sys.modules, {"phonopy": fake_phonopy}):
+            result = phonopy_process.harmonic_stability(opt)
+
+        # 60 A * (1/3.905) ~ 15.4 -> 15, already a multiple of 3
+        self.assertEqual(result["mesh"], [15, 15, 15])
+        self.assertTrue(result["auto_mesh"])
+        self.assertNotIn("refined_from", result)
+
+    def _run_two_pass(self, coarse, fine):
+        """harmonic_stability with a fake phonopy whose grid depends on the mesh."""
+        import numpy as np
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        opt = _make_opt(tmp / "a")
+        _write(tmp / "a" / "2_phonopy_calcs" / "phonopy_disp.yaml")
+        _write(tmp / "a" / "2_phonopy_calcs" / "FORCE_SETS")
+
+        fake_ph = mock.MagicMock()
+        fake_ph.primitive.cell = np.eye(3) * 4.0
+        fake_ph.supercell.cell = np.eye(3) * 8.0  # 2x2x2
+        grids = {4: coarse, 8: fine}
+
+        def run_mesh(mesh, is_gamma_center):
+            q, f = grids[mesh[0]]
+            fake_ph.mesh.qpoints, fake_ph.mesh.frequencies = np.array(q), np.array(f)
+
+        fake_ph.run_mesh.side_effect = run_mesh
+        fake_phonopy = types.ModuleType("phonopy")
+        fake_phonopy.load = lambda *a, **k: fake_ph
+        with mock.patch.dict(sys.modules, {"phonopy": fake_phonopy}):
+            result = phonopy_process.harmonic_stability(opt, (4, 4, 4))
+        return fake_ph, result
+
+    def test_a_borderline_result_is_resampled_at_double_density(self):
+        # coarse: a shallow dip at an interpolated point (1/4 is not exact for
+        # 2x2x2). fine: the pocket between grid points is deeper.
+        fake_ph, result = self._run_two_pass(
+            coarse=([[0, 0, 0], [0.25, 0.25, 0.25], [0.5, 0, 0]],
+                    [[0.0, 3.0], [-0.4, 3.0], [1.0, 3.0]]),
+            fine=([[0, 0, 0], [0.25, 0.25, 0.25], [0.375, 0.375, 0.375], [0.5, 0, 0]],
+                  [[0.0, 3.0], [-0.4, 3.0], [-1.1, 3.0], [1.0, 3.0]]),
+        )
+        self.assertEqual(
+            [c.args[0] for c in fake_ph.run_mesh.call_args_list], [[4, 4, 4], [8, 8, 8]]
+        )
+        self.assertEqual(result["mesh"], [8, 8, 8])
+        self.assertAlmostEqual(result["min_freq"], -1.1)
+        self.assertEqual(result["refined_from"]["mesh"], [4, 4, 4])
+        self.assertEqual(result["refined_from"]["assessment"], "interpolation?")
+        label, lines = phonopy_process.assess_stability(result)
+        self.assertTrue(any("re-checked on a finer 8x8x8" in line for line in lines))
+        self.assertTrue(any("-0.400 THz" in line and "-1.100 THz" in line
+                            for line in lines))
+
+    def test_a_clear_soft_mode_is_not_resampled(self):
+        fake_ph, result = self._run_two_pass(
+            coarse=([[0, 0, 0], [0.5, 0.5, 0.5]], [[0.0, 3.0], [-2.8, 3.0]]),
+            fine=None,
+        )
+        fake_ph.run_mesh.assert_called_once()
+        self.assertNotIn("refined_from", result)
+        self.assertEqual(phonopy_process.assess_stability(result)[0], "soft mode")
+
+
+class StabilityMeshTests(unittest.TestCase):
+    def test_diagonal_supercell_multiples_are_its_multipliers(self):
+        import numpy as np
+
+        prim = np.diag([4.0, 5.0, 6.0])
+        smat = phonopy_process._supercell_in_primitive(prim, np.diag([8.0, 15.0, 6.0]))
+        self.assertEqual(phonopy_process._commensurate_multiples(smat), [2, 3, 1])
+
+    def test_conventional_supercell_of_an_fcc_primitive_cell(self):
+        import numpy as np
+
+        # fcc primitive vectors; a 2x2x2 conventional supercell is not diagonal
+        # in that basis, and its exact q-points need multiples of 4 per axis
+        a = 4.0
+        prim = 0.5 * a * np.array([[0, 1, 1], [1, 0, 1], [1, 1, 0]])
+        smat = phonopy_process._supercell_in_primitive(prim, np.eye(3) * 2 * a)
+        self.assertEqual(phonopy_process._commensurate_multiples(smat), [4, 4, 4])
+
+    def test_mesh_is_a_multiple_of_the_supercell_and_at_least_two_of_them(self):
+        import numpy as np
+
+        # 4 A cell, 2x2x2: ~15 -> 16. 20 A cell, 1x1x1: ~3 -> 3. 20 A, 4x: -> 8
+        self.assertEqual(
+            phonopy_process.auto_stability_mesh(np.eye(3) * 4.0, [2, 2, 2]), [16] * 3
+        )
+        self.assertEqual(
+            phonopy_process.auto_stability_mesh(np.diag([20.0, 20.0, 20.0]), [1, 1, 4]),
+            [3, 3, 8],
+        )
+
+
+class AssessStabilityTests(unittest.TestCase):
+    BASE = {"n_imaginary": 3, "n_modes": 300, "mesh": [16, 16, 16]}
+
+    def _label(self, **kw):
+        return phonopy_process.assess_stability({**self.BASE, **kw})[0]
+
+    def test_stable(self):
+        self.assertEqual(
+            phonopy_process.assess_stability(
+                {**self.BASE, "n_imaginary": 0, "min_freq": -0.01,
+                 "min_qpoint": [0, 0, 0]}
+            ),
+            ("stable", []),
+        )
+
+    def test_imaginary_at_gamma_itself_is_an_optical_instability(self):
+        self.assertEqual(
+            self._label(min_freq=-1.2, min_qpoint=[0, 0, 0], gamma_min_freq=-1.2),
+            "Gamma optical",
+        )
+
+    def test_shallow_dip_beside_gamma_is_probably_noise(self):
+        self.assertEqual(
+            self._label(min_freq=-0.12, min_qpoint=[0.0625, 0, 0],
+                        gamma_min_freq=0.0, min_commensurate=False),
+            "noise near Gamma?",
+        )
+
+    def test_deep_dip_beside_gamma_is_acoustic(self):
+        self.assertEqual(
+            self._label(min_freq=-1.0, min_qpoint=[0.0625, 0, 0], gamma_min_freq=0.0),
+            "acoustic near Gamma",
+        )
+
+    def test_zone_boundary_soft_mode_and_the_cell_it_needs(self):
+        label, lines = phonopy_process.assess_stability(
+            {**self.BASE, "min_freq": -2.8, "min_qpoint": [0.5, 0.5, 0.5],
+             "gamma_min_freq": 0.0, "min_commensurate": True}
+        )
+        self.assertEqual(label, "soft mode")
+        self.assertTrue(any("2x2x2 primitive cells" in line for line in lines))
+
+    def test_shallow_soft_mode_is_weak(self):
+        self.assertEqual(
+            self._label(min_freq=-0.2, min_qpoint=[0.5, 0, 0], gamma_min_freq=0.0,
+                        min_commensurate=True),
+            "weak soft mode",
+        )
+
+    def test_imaginary_only_between_exact_points_is_interpolation(self):
+        label, lines = phonopy_process.assess_stability(
+            {**self.BASE, "min_freq": -0.8, "min_qpoint": [0.375, 0, 0],
+             "gamma_min_freq": 0.0, "min_commensurate": False,
+             "commensurate_min_freq": 0.1}
+        )
+        self.assertEqual(label, "interpolation?")
+        self.assertTrue(any("larger supercell" in line for line in lines))
+
+    def test_a_mesh_that_skips_exact_points_is_flagged_not_trusted(self):
+        # cubic SrTiO3 on 15x15x15 with a 2x2x2 supercell: R = (1/2,1/2,1/2) is
+        # skipped, so the minimum lands beside it and every *sampled* exact point
+        # (only Gamma) is stable - which must not read as "artefact"
+        label, lines = phonopy_process.assess_stability(
+            {**self.BASE, "min_freq": -2.66, "min_qpoint": [0.4667] * 3,
+             "gamma_min_freq": 0.0, "min_commensurate": False,
+             "commensurate_min_freq": 0.0, "mesh": [15, 15, 15],
+             "supercell_multiples": [2, 2, 2], "mesh_has_exact_points": False}
+        )
+        self.assertEqual(label, "interpolation?")
+        self.assertTrue(any("not a multiple of 2x2x2" in line for line in lines))
+        self.assertFalse(any("Every exactly computed" in line for line in lines))
+
+    def test_noise_that_stays_shallow_when_refined_says_so(self):
+        label, lines = phonopy_process.assess_stability(
+            {**self.BASE, "min_freq": -0.15, "min_qpoint": [0.03125, 0, 0],
+             "gamma_min_freq": 0.0, "mesh": [32, 32, 32],
+             "refined_from": {"mesh": [16, 16, 16], "min_freq": -0.1,
+                              "min_qpoint": [0.0625, 0, 0],
+                              "assessment": "noise near Gamma?"}}
+        )
+        self.assertEqual(label, "noise near Gamma?")
+        self.assertIn("consistent with numerical noise", lines[-1])
+
+    def test_an_unmoved_minimum_is_reported_as_robust(self):
+        _, lines = phonopy_process.assess_stability(
+            {**self.BASE, "min_freq": -0.2, "min_qpoint": [0.5, 0, 0],
+             "gamma_min_freq": 0.0, "min_commensurate": True, "mesh": [16, 16, 16],
+             "refined_from": {"mesh": [8, 8, 8], "min_freq": -0.2,
+                              "min_qpoint": [0.5, 0, 0],
+                              "assessment": "weak soft mode"}}
+        )
+        self.assertIn("did not move", lines[-1])
+
+    def test_a_result_without_a_qpoint_still_gets_a_verdict(self):
+        self.assertEqual(self._label(min_freq=-2.8), "unstable")
+
+    def test_every_label_has_a_note(self):
+        for result in [
+            {"min_freq": -1.2, "min_qpoint": [0, 0, 0]},
+            {"min_freq": -0.1, "min_qpoint": [0.05, 0, 0]},
+            {"min_freq": -1.0, "min_qpoint": [0.05, 0, 0]},
+            {"min_freq": -2.0, "min_qpoint": [0.5, 0, 0]},
+            {"min_freq": -0.1, "min_qpoint": [0.5, 0, 0]},
+            {"min_freq": -2.0, "min_qpoint": [0.4, 0, 0], "min_commensurate": False},
+            {"min_freq": -2.0},
+        ]:
+            label = self._label(**result)
+            self.assertIn(label, phonopy_process.STABILITY_NOTES)
 
 
 class BatchPhonopyAnalysisTests(unittest.TestCase):

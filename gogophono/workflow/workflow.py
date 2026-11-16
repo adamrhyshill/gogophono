@@ -756,16 +756,18 @@ STABILITY_CSV_NAME = "batch_phonon_stability.csv"
 _STABILITY_ORDER = {"unstable": 0, "failed": 1, "stable": 2, "not ready": 3}
 
 
-def batch_stability_check(parent_dir, mesh=(20, 20, 20)):
+def batch_stability_check(parent_dir, mesh=None):
     """Find the dynamically unstable structures across a batch.
 
     For every optimised structure under ``parent_dir`` with harmonic forces
     (FORCE_SETS), samples the phonons on ``mesh`` and counts the imaginary
     modes (:func:`phonopy_process.harmonic_stability`) - run locally, nothing
-    is submitted. Prints a table with the unstable structures first, softest
-    first, and writes it to ``batch_phonon_stability.csv`` in ``parent_dir``.
-    Returns the rows (one dict per structure), or None when no optimised
-    structures were found.
+    is submitted. ``mesh`` None picks each structure's own mesh from its cell and
+    supercell. Prints a table with the unstable structures first, softest first,
+    each with an assessment of what its imaginary modes most likely mean
+    (:func:`phonopy_process.assess_stability`), and writes it to
+    ``batch_phonon_stability.csv`` in ``parent_dir``. Returns the rows (one dict
+    per structure), or None when no optimised structures were found.
     """
     struct_dirs = _optimised_structure_dirs(parent_dir)
     if not struct_dirs:
@@ -783,6 +785,8 @@ def batch_stability_check(parent_dir, mesh=(20, 20, 20)):
             "n_modes": "",
             "min_qpoint": "",
             "BORN": "yes" if (phon / "BORN").is_file() else "no",
+            "assessment": "",
+            "mesh": "",
         }
         if (phon / "FORCE_SETS").is_file():
             say(f"Checking {struct_dir}")
@@ -803,6 +807,8 @@ def batch_stability_check(parent_dir, mesh=(20, 20, 20)):
                         "n_imaginary": result["n_imaginary"],
                         "n_modes": result["n_modes"],
                         "min_qpoint": " ".join(f"{x:g}" for x in result["min_qpoint"]),
+                        "assessment": phonopy_process.assess_stability(result)[0],
+                        "mesh": _stability_mesh_label(result),
                     }
                 )
         rows.append(row)
@@ -826,17 +832,40 @@ def batch_stability_check(parent_dir, mesh=(20, 20, 20)):
     return rows
 
 
+def _stability_mesh_label(result):
+    """The mesh a result came from; "coarse->fine" when it was re-sampled."""
+    fine = "x".join(str(n) for n in result["mesh"])
+    refined = result.get("refined_from")
+    if not refined:
+        return fine
+    return "x".join(str(n) for n in refined["mesh"]) + "->" + fine
+
+
 def _print_stability_table(rows, mesh):
     """Print the batch stability rows as an aligned table, plus a key."""
     width = max(len("structure"), *(len(r["structure"]) for r in rows))
-    print(f"\nPhonon stability on a {'x'.join(map(str, mesh))} mesh:")
+    q_width = max(len("q of min"), *(len(r["min_qpoint"]) for r in rows))
+    m_width = max(len("mesh"), *(len(r["mesh"]) for r in rows))
+    if mesh is None:
+        print(
+            "\nPhonon stability (automatic Gamma-centred mesh per structure, a "
+            "multiple of its supercell so the exactly computed q-points are "
+            "included):"
+        )
+    else:
+        print(f"\nPhonon stability on a Gamma-centred {'x'.join(map(str, mesh))} mesh:")
     print(f"  {'structure':<{width}}  {'status':<9}  {'min (THz)':>9}  "
-          f"{'n imag':>6}  q of min")
+          f"{'n imag':>6}  {'q of min':<{q_width}}  {'mesh':<{m_width}}  assessment")
     for r in rows:
         print(
             f"  {r['structure']:<{width}}  {r['status']:<9}  "
             f"{str(r['min_freq_THz']):>9}  {str(r['n_imaginary']):>6}  "
-            f"{r['min_qpoint']}"
+            f"{r['min_qpoint']:<{q_width}}  {r['mesh']:<{m_width}}  {r['assessment']}"
+        )
+    if any("->" in r["mesh"] for r in rows):
+        print(
+            "  (a->b: borderline on mesh a, so re-sampled at double density on b; "
+            "the row reports b.)"
         )
 
     counts = {s: sum(r["status"] == s for r in rows) for s in _STABILITY_ORDER}
@@ -847,11 +876,20 @@ def _print_stability_table(rows, mesh):
     )
     if counts["unstable"]:
         print(
-            f"Imaginary = below -{phonopy_process.IMAGINARY_TOL_THZ} THz. A small "
-            "dip at q = 0 0 0 is often numerical (supercell size, force "
-            "convergence, acoustic sum rule); a larger one, or one away from "
-            "Gamma, usually means the structure is at a saddle point - follow "
-            "the soft mode at that q to a lower-symmetry minimum."
+            f"\nImaginary = below -{phonopy_process.IMAGINARY_TOL_THZ} THz; q is in "
+            "reduced coordinates of the primitive reciprocal lattice. What each "
+            "assessment means:"
+        )
+        seen = []
+        for r in rows:
+            if r["status"] == "unstable" and r["assessment"] not in seen:
+                seen.append(r["assessment"])
+        for label in seen:
+            note = phonopy_process.STABILITY_NOTES.get(label, "")
+            print(f"  {label}: {note}")
+        print(
+            "Run Phonopy -> Checks -> stability check on a structure for its full "
+            "explanation. " + phonopy_process.CONFIRM_ADVICE
         )
 
 

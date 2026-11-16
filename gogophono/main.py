@@ -188,6 +188,30 @@ def get_positive_int(prompt="Enter a positive int value: "):
         print("Invalid input. Please enter a number greater than zero.")
 
 
+# the q-mesh for the imaginary-mode check. Blank (the default) lets each
+# structure's mesh be picked from its cell and supercell, with borderline results
+# re-sampled at double density automatically; one number gives NxNxN, three give
+# an explicit mesh.
+def get_stability_mesh():
+    prompt = (
+        "Sampling mesh - Enter for automatic (from the cell and supercell), "
+        "N for NxNxN, or 'a b c': "
+    )
+    while True:
+        parts = input(prompt).replace("x", " ").split()
+        if not parts:
+            return None
+        try:
+            values = [int(p) for p in parts]
+        except ValueError:
+            print("Invalid input. Enter nothing, one number, or three numbers.")
+            continue
+        if len(values) not in (1, 3) or min(values) <= 0:
+            print("Invalid input. Enter one or three numbers greater than zero.")
+            continue
+        return tuple(values * 3) if len(values) == 1 else tuple(values)
+
+
 # loop for user confirmation
 def get_confirm(prompt):
     while True:
@@ -867,8 +891,7 @@ def phonopy_checks_menu(opt_path):
                 print("Phonon stability check:")
                 # sample the frequencies on a mesh and flag any imaginary modes;
                 # needs FORCE_SETS from the force-generation steps
-                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                phonopy_stability_check(opt_path, (mesh, mesh, mesh))
+                phonopy_stability_check(opt_path, get_stability_mesh())
                 pause()
             case "q":
                 break
@@ -2041,10 +2064,7 @@ def workflow_phonon_menu():
                     pause()
                     continue
                 # local phonopy runs, unstable structures listed first + CSV
-                mesh = get_positive_int(
-                    "Enter sampling mesh (e.g. 20 for 20x20x20): "
-                )
-                workflow.batch_stability_check(parent_dir, (mesh, mesh, mesh))
+                workflow.batch_stability_check(parent_dir, get_stability_mesh())
                 pause()
             case "q":
                 break

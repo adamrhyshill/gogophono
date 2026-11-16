@@ -988,8 +988,82 @@ def _band_yaml_to_csv(yaml_path):
 # would flag every structure.
 IMAGINARY_TOL_THZ = 0.05
 
+# Density of the automatic stability mesh, in phonopy's length convention: about
+# length * |b_i| points along reciprocal axis i (|b_i| without the 2*pi). 60 A
+# gives ~15 points per axis on a 4 A cubic cell and ~6 on a 10 A one. The check is
+# a Fourier interpolation (no DFT), so this only sets how finely the zone is
+# scanned - the supercell sets how trustworthy each frequency is.
+STABILITY_MESH_LENGTH = 60.0
 
-def harmonic_stability(opt_folder_path, mesh=(20, 20, 20)):
+# A soft mode near (not at) Gamma shallower than this (THz) is most likely the
+# acoustic branches dipping from numerical noise rather than a real instability.
+SMALL_DIP_THZ = 0.3
+
+# How close to Gamma (in reduced coordinates, every axis) counts as "near Gamma".
+NEAR_GAMMA_Q = 0.15
+
+
+def _supercell_in_primitive(primitive_lattice, supercell_lattice):
+    """The supercell's lattice vectors in units of the primitive cell's (rows).
+
+    Both lattices are row-vector matrices (phonopy's ``cell``). Works for any
+    primitive/supercell pair, including a conventional supercell of an fcc/bcc
+    primitive cell, whose supercell matrix is not diagonal in the primitive basis.
+    """
+    import numpy as np
+
+    smat = np.asarray(supercell_lattice) @ np.linalg.inv(np.asarray(primitive_lattice))
+    rounded = np.rint(smat)
+    if not np.allclose(smat, rounded, atol=1e-4):
+        raise ValueError("supercell is not a lattice multiple of the primitive cell")
+    return rounded.astype(int)
+
+
+def _commensurate_multiples(smat):
+    """Per-axis grid multiples that contain every q-point commensurate with ``smat``.
+
+    The supercell computes the dynamical matrix exactly only at q-points where
+    every supercell vector R gives exp(2 pi i q.R) = 1, i.e. ``smat @ q`` is
+    integer, so q = inv(smat) @ k for integer k. A Gamma-centred grid of N_i points
+    on axis i holds all of them when N_i * inv(smat)[i, j] is an integer for every
+    j - so N_i is the lcm of that row's denominators. For a diagonal supercell
+    this is just the supercell multiplier on each axis.
+    """
+    from fractions import Fraction
+    import numpy as np
+
+    det = abs(int(round(np.linalg.det(smat))))
+    inv = np.linalg.inv(smat)
+    multiples = []
+    for row in inv:
+        lcm = 1
+        for x in row:
+            denom = Fraction(float(x)).limit_denominator(max(det, 1)).denominator
+            lcm = lcm * denom // math.gcd(lcm, denom)
+        multiples.append(lcm)
+    return multiples
+
+
+def auto_stability_mesh(primitive_lattice, multiples, length=STABILITY_MESH_LENGTH):
+    """The automatic stability mesh for a primitive cell and its supercell multiples.
+
+    Each axis gets about ``length * |b_i|`` points (so the scan has the same
+    q-spacing whatever the cell shape), rounded up to a multiple of the
+    supercell's commensurate multiple on that axis - so every q-point the
+    supercell computes exactly is on the grid - and at least two of those, so the
+    points between them are sampled too.
+    """
+    import numpy as np
+
+    recip_lengths = np.linalg.norm(np.linalg.inv(np.asarray(primitive_lattice)), axis=0)
+    mesh = []
+    for b, m in zip(recip_lengths, multiples):
+        base = max(1, int(round(length * b)))
+        mesh.append(int(m * max(2, math.ceil(base / m))))
+    return mesh
+
+
+def harmonic_stability(opt_folder_path, mesh=None):
     """Sample the harmonic phonons on ``mesh`` and count the imaginary modes.
 
     The quiet half of :func:`phonopy_stability_check`, for callers that act on
@@ -999,11 +1073,32 @@ def harmonic_stability(opt_folder_path, mesh=(20, 20, 20)):
     ``phonopy_disp.yaml`` + ``FORCE_SETS`` with the phonopy API (NAC switched on
     when a BORN file is present, as phonopy-load does).
 
-    Returns ``{"min_freq", "n_imaginary", "n_modes", "mesh", "min_qpoint"}``
-    (frequencies in THz; ``min_qpoint`` the reduced q-point of the softest mode,
-    which separates a Gamma-point dip from a zone-boundary instability), or None
-    when the harmonic data is not there yet or phonopy fails - the caller
-    decides whether "could not check" is fatal.
+    ``mesh`` None (the default) picks one from the cell and supercell (see
+    :func:`auto_stability_mesh`); an explicit three-integer mesh is used as given.
+    Either way the grid is Gamma-centred: phonopy's default Monkhorst-Pack grid
+    shifts an even mesh off Gamma and off the zone boundary, which are exactly
+    where instabilities tend to sit.
+
+    Returns a dict, or None when the harmonic data is not there yet or phonopy
+    fails - the caller decides whether "could not check" is fatal:
+
+    - ``min_freq``, ``n_imaginary``, ``n_modes``, ``mesh``, ``auto_mesh``
+    - ``min_qpoint``: reduced q-point of the softest mode (primitive basis)
+    - ``gamma_min_freq``: lowest frequency at Gamma itself
+    - ``supercell_multiples``: per-axis grid multiples holding the supercell's
+      exact q-points (None if the supercell could not be related to the cell)
+    - ``min_commensurate``: whether the softest mode sits on one of those exact
+      q-points (True/False), or None when unknown
+    - ``commensurate_min_freq``: lowest frequency over the exact q-points on the
+      grid, or None when unknown
+    - ``refined_from``: present only when the first pass was borderline (see
+      :data:`REFINE_ASSESSMENTS`) and the mesh was re-sampled at double density;
+      the coarse pass's ``mesh``, ``min_freq``, ``min_qpoint``, ``assessment``
+      and ``mesh_has_exact_points``. Everything else then describes the finer
+      pass, whose grid contains every coarse point, so it can only find the same
+      minimum or a deeper one.
+
+    All frequencies are in THz; see :func:`assess_stability` for what they mean.
     """
     phon = _phon_folder(opt_folder_path)
     if not (
@@ -1024,23 +1119,103 @@ def harmonic_stability(opt_folder_path, mesh=(20, 20, 20)):
             force_sets_filename=str(phon / "FORCE_SETS"),
             is_nac=(phon / "BORN").exists(),
         )
-        ph.run_mesh(list(mesh))
-        mesh_dict = ph.get_mesh_dict()
-        frequencies = np.asarray(mesh_dict["frequencies"])
-        qpoints = np.asarray(mesh_dict["qpoints"])
+        # how the supercell relates to the primitive cell the mesh is built on:
+        # needed for the automatic mesh and to tell exact q-points from
+        # interpolated ones. Not fatal for an explicit mesh if it fails.
+        try:
+            prim = np.asarray(ph.primitive.cell, dtype=float)
+            smat = _supercell_in_primitive(prim, np.asarray(ph.supercell.cell, dtype=float))
+            multiples = _commensurate_multiples(smat)
+        except Exception:
+            prim = smat = multiples = None
+
+        auto = mesh is None
+        if auto:
+            if multiples is None:
+                print(
+                    "WARNING: could not relate the supercell to the primitive cell; "
+                    "falling back to a 20x20x20 mesh."
+                )
+                mesh = (20, 20, 20)
+            else:
+                mesh = auto_stability_mesh(prim, multiples)
+
+        result = _sample_stability_mesh(ph, mesh, smat, multiples)
     except Exception as exc:
         print(f"ERROR: could not compute the phonon mesh ({exc}).")
         return None
+    result["auto_mesh"] = auto
+
+    # a borderline verdict gets a second, finer look. Doubling every axis keeps
+    # the coarse grid (and its exact q-points) inside the fine one, so the fine
+    # pass only adds points: it can catch a narrow pocket between coarse points,
+    # or show a shallow dip by Gamma deepening as it is sampled closer.
+    label, _ = assess_stability(result)
+    if label in REFINE_ASSESSMENTS:
+        fine_mesh = [2 * n for n in result["mesh"]]
+        try:
+            fine = _sample_stability_mesh(ph, fine_mesh, smat, multiples)
+        except Exception as exc:
+            print(
+                f"WARNING: could not re-sample on a finer {_format_mesh(fine_mesh)} "
+                f"mesh ({exc}); reporting the {_format_mesh(result['mesh'])} pass."
+            )
+            return result
+        fine["auto_mesh"] = auto
+        fine["refined_from"] = {
+            "mesh": result["mesh"],
+            "min_freq": result["min_freq"],
+            "min_qpoint": result["min_qpoint"],
+            "assessment": label,
+            "mesh_has_exact_points": result["mesh_has_exact_points"],
+        }
+        result = fine
+    return result
+
+
+def _sample_stability_mesh(ph, mesh, smat, multiples):
+    """Run one Gamma-centred mesh and summarise it (see :func:`harmonic_stability`)."""
+    import numpy as np
+
+    ph.run_mesh(list(mesh), is_gamma_center=True)
+    frequencies = np.asarray(ph.mesh.frequencies)
+    qpoints = np.asarray(ph.mesh.qpoints)
 
     # frequencies is (n_q, n_bands); the row of the minimum is its q-point
     min_row = int(np.unravel_index(frequencies.argmin(), frequencies.shape)[0])
+
+    at_gamma = np.all(np.abs(qpoints) < 1e-6, axis=1)
+    gamma_min = float(frequencies[at_gamma].min()) if at_gamma.any() else None
+
+    min_commensurate = commensurate_min = None
+    if smat is not None:
+        kq = qpoints @ smat.T  # smat @ q for every row
+        exact = np.all(np.abs(kq - np.rint(kq)) < 1e-6, axis=1)
+        min_commensurate = bool(exact[min_row])
+        if exact.any():
+            commensurate_min = float(frequencies[exact].min())
+
     return {
         "min_freq": float(frequencies.min()),
         "n_imaginary": int((frequencies < -IMAGINARY_TOL_THZ).sum()),
         "n_modes": int(frequencies.size),
         "mesh": [int(n) for n in mesh],
         "min_qpoint": [round(float(x), 4) for x in qpoints[min_row]],
+        "gamma_min_freq": gamma_min,
+        "supercell_multiples": multiples,
+        "min_commensurate": min_commensurate,
+        "commensurate_min_freq": commensurate_min,
+        "mesh_has_exact_points": (
+            None
+            if multiples is None
+            else all(int(n) % m == 0 for n, m in zip(mesh, multiples))
+        ),
     }
+
+
+def _thz(x):
+    """Format a frequency, without printing -0.000 for numerical zeros."""
+    return f"{round(x, 3) + 0.0:.3f}"
 
 
 def _format_q(qpoint):
@@ -1050,15 +1225,308 @@ def _format_q(qpoint):
     return "(" + ", ".join(f"{x:g}" for x in qpoint) + ")"
 
 
-def phonopy_stability_check(opt_folder_path, mesh=(20, 20, 20)):
+def _format_mesh(mesh):
+    return "x".join(str(n) for n in mesh)
+
+
+# The verdicts assess_stability gives, with what each one means in general. The
+# batch table prints the ones that appear as its key; the single-structure
+# check prints the specific explanation instead.
+STABILITY_NOTES = {
+    "stable": "No imaginary modes beyond numerical tolerance.",
+    "Gamma optical": (
+        "An optical mode is imaginary at Gamma itself. The acoustic modes there are "
+        "pinned to zero by the acoustic sum rule, so this is a real zone-centre "
+        "instability (often a polar / ferroelectric-type distortion): the "
+        "structure is at a saddle point. Displace along the mode within the same "
+        "cell and re-optimise."
+    ),
+    "noise near Gamma?": (
+        "A shallow dip of the acoustic branches close to Gamma - most often "
+        "numerical: a supercell too small for the force constants to decay, loose "
+        "force convergence (EDIFF), or a small acoustic-sum-rule violation. "
+        "Usually harmless; tighten EDIFF or enlarge the supercell to make it go away."
+    ),
+    "acoustic near Gamma": (
+        "The acoustic branches are strongly imaginary close to Gamma. That is a "
+        "long-wavelength (elastic) instability: usually the cell is not at its "
+        "relaxed minimum (residual stress - check the optimisation converged with "
+        "ISIF=3) or the forces are badly converged, rarely a genuine elastic "
+        "instability."
+    ),
+    "soft mode": (
+        "Imaginary at a q-point the supercell computes exactly, away from Gamma - "
+        "a genuine instability of these force constants. The structure is at a "
+        "saddle point; the distortion that lowers the energy needs a cell "
+        "commensurate with that q (e.g. doubled where q = 1/2), e.g. octahedral "
+        "tilts at zone-boundary points."
+    ),
+    "weak soft mode": (
+        "Slightly imaginary at a q-point the supercell computes exactly. Could be a "
+        "shallow double well or numerical noise - tighten EDIFF and check a "
+        "larger supercell before following it."
+    ),
+    "interpolation?": (
+        "Imaginary only between the q-points the supercell computes exactly, so the "
+        "frequency there is a Fourier interpolation. It may be an artefact of "
+        "force constants truncated by the supercell, or a real long-wavelength "
+        "instability; a larger supercell decides which."
+    ),
+    "unstable": "Imaginary modes found; rerun the stability check for details.",
+}
+
+# Verdicts that hinge on what the grid happened to sample, so harmonic_stability
+# re-samples them at double density: a pocket between grid points ("interpolation?",
+# "weak soft mode") or a dip whose depth depends on how close to Gamma the grid
+# gets ("noise near Gamma?"). Clean spectra and clear instabilities skip it.
+REFINE_ASSESSMENTS = ("interpolation?", "weak soft mode", "noise near Gamma?")
+
+
+def _near_gamma(q):
+    return all(abs(x) <= NEAR_GAMMA_Q for x in q)
+
+
+def _repeat_for_q(q):
+    """Primitive-cell repeats a distortion with wavevector q needs on each axis."""
+    from fractions import Fraction
+
+    return [Fraction(float(x)).limit_denominator(24).denominator for x in q]
+
+
+def assess_stability(result):
+    """Classify a :func:`harmonic_stability` result and explain it.
+
+    Returns ``(label, lines)``: ``label`` is a key of :data:`STABILITY_NOTES`,
+    ``lines`` the explanation for this structure (empty when stable). Keys that
+    an older or partial result lacks are treated as unknown.
+    """
+    if not result["n_imaginary"]:
+        return "stable", []
+
+    min_freq = result["min_freq"]
+    q = result.get("min_qpoint")
+    if q is None:
+        return "unstable", [
+            f"Minimum {min_freq:.3f} THz; the q-point of the softest mode was not "
+            "recorded, so rerun the stability check for a full assessment."
+        ]
+    at_gamma = all(abs(x) < 1e-6 for x in q)
+    gamma_min = result.get("gamma_min_freq")
+    if gamma_min is None and at_gamma:
+        gamma_min = min_freq
+    exact = result.get("min_commensurate")
+    exact_min = result.get("commensurate_min_freq")
+    tol = IMAGINARY_TOL_THZ
+    qs = _format_q(q)
+
+    if gamma_min is not None and gamma_min < -tol:
+        label = "Gamma optical"
+        lines = [
+            f"An optical mode is imaginary at Gamma ({gamma_min:.3f} THz). The "
+            "acoustic sum rule pins the acoustic modes there to zero, so this is "
+            "a real zone-centre instability (often a polar / ferroelectric-type "
+            "distortion), not numerical noise.",
+            "The structure is at a saddle point: displace along this mode in the "
+            "same cell and re-optimise to reach the lower-symmetry minimum.",
+        ]
+        if not at_gamma:
+            lines.append(
+                f"(The softest mode overall is at q = {qs}, {min_freq:.3f} THz, so "
+                "the instability also extends away from Gamma.)"
+            )
+    elif _near_gamma(q) and abs(min_freq) < SMALL_DIP_THZ:
+        label = "noise near Gamma?"
+        lines = [
+            f"The only dip is shallow ({min_freq:.3f} THz) and close to Gamma "
+            f"(q = {qs}), on the acoustic branches - Gamma itself is clean.",
+            "That is most often numerical: a supercell too small for the force "
+            "constants to decay, loose force convergence (EDIFF), or a small "
+            "acoustic-sum-rule violation. Usually harmless for thermal properties; "
+            "tighten EDIFF or enlarge the supercell to confirm it goes away.",
+        ]
+    elif _near_gamma(q):
+        label = "acoustic near Gamma"
+        lines = [
+            f"The acoustic branches are strongly imaginary near Gamma "
+            f"({min_freq:.3f} THz at q = {qs}) while Gamma itself is clean.",
+            "That is a long-wavelength (elastic) instability. Most often the cell "
+            "is not at its relaxed minimum (residual stress - check the "
+            "optimisation converged with ISIF=3) or the forces are badly "
+            "converged; only rarely is the material genuinely elastically unstable.",
+        ]
+    elif exact is False:
+        label = "interpolation?"
+        lines = [
+            f"The softest mode ({min_freq:.3f} THz at q = {qs}) lies between the "
+            "q-points the supercell computes exactly, so its frequency is a "
+            "Fourier interpolation.",
+        ]
+        multiples = result.get("supercell_multiples")
+        if result.get("mesh_has_exact_points") is False:
+            lines.append(
+                f"But this {_format_mesh(result['mesh'])} mesh is not a multiple of "
+                f"{_format_mesh(multiples)}, so it skips some of the exactly "
+                "computed q-points - the real minimum may sit on one of them (e.g. "
+                "the zone boundary, q = 1/2). Rerun with the automatic mesh before "
+                "reading anything into this."
+            )
+        elif exact_min is not None and exact_min >= -tol:
+            lines.append(
+                "Every exactly computed q-point is stable (lowest "
+                f"{_thz(exact_min)} THz), so this may be an interpolation artefact "
+                "of force constants truncated by the supercell - or a real "
+                "instability with a wavelength longer than the supercell. A larger "
+                "supercell decides which."
+            )
+        else:
+            lines.append(
+                "Exactly computed q-points are imaginary too (lowest "
+                f"{_thz(exact_min)} THz), so the instability is real; the interpolated "
+                "minimum just marks where it is deepest."
+                if exact_min is not None
+                else "Check with a larger supercell before acting on it."
+            )
+    else:
+        repeat = _repeat_for_q(q)
+        weak = abs(min_freq) < SMALL_DIP_THZ
+        label = "weak soft mode" if weak else "soft mode"
+        where = "a q-point the supercell computes exactly" if exact else "a q-point"
+        lines = [
+            f"Imaginary mode at {where}: {min_freq:.3f} THz at q = {qs}, away "
+            "from Gamma.",
+        ]
+        if weak:
+            lines.append(
+                "It is shallow, so it could be a weak double well or numerical "
+                "noise - tighten EDIFF and check a larger supercell before "
+                "following it."
+            )
+        else:
+            lines.append(
+                "This is a genuine instability of these force constants: the "
+                "structure is at a saddle point (zone-boundary modes like this are "
+                "typically octahedral tilts or antiferro-distortions)."
+            )
+        lines.append(
+            "Following it needs a cell repeating every "
+            f"{repeat[0]}x{repeat[1]}x{repeat[2]} primitive cells (q is in reduced "
+            "coordinates of the primitive reciprocal lattice): displace along the "
+            "mode in that cell and re-optimise."
+        )
+
+    refined = result.get("refined_from")
+    if refined:
+        lines.append(_refinement_line(refined, result, label))
+    return label, lines
+
+
+def _refinement_line(refined, result, label):
+    """What the finer pass of a borderline result showed."""
+    coarse, fine = _format_mesh(refined["mesh"]), _format_mesh(result["mesh"])
+    q = result["min_qpoint"]
+    unmoved = (
+        abs(refined["min_freq"] - result["min_freq"]) < 0.01
+        and all(abs(a - b) < 1e-3 for a, b in zip(refined["min_qpoint"], q))
+    )
+    start = f"Borderline on the {coarse} mesh, so re-checked on a finer {fine} one: "
+    if unmoved:
+        return start + (
+            f"the minimum did not move ({result['min_freq']:.3f} THz at the same q), "
+            "so it is not an artefact of where the coarse grid happened to sample."
+        )
+    text = start + (
+        f"the minimum went from {refined['min_freq']:.3f} THz at q = "
+        f"{_format_q(refined['min_qpoint'])} to {result['min_freq']:.3f} THz at "
+        f"q = {_format_q(q)}"
+    )
+    if label != refined["assessment"]:
+        text += f", changing the assessment from '{refined['assessment']}'"
+    elif label == "noise near Gamma?":
+        text += (
+            " - it stays shallow even sampled closer to Gamma, consistent with "
+            "numerical noise"
+        )
+    return text + ". The report above uses the finer mesh."
+
+
+def describe_stability_mesh(result):
+    """Which mesh was used and why, plus any borderline re-sampling."""
+    # describe the first pass's mesh; a refinement is appended after it
+    first = result.get("refined_from") or result
+    mesh = _format_mesh(first["mesh"])
+    multiples = result.get("supercell_multiples")
+    if not result.get("auto_mesh"):
+        text = f"Mesh {mesh} (Gamma-centred, as requested)."
+        if first.get("mesh_has_exact_points") is False:
+            text += (
+                f" NOTE: not a multiple of the supercell's {_format_mesh(multiples)}, "
+                "so some q-points the supercell computes exactly (often the zone "
+                "boundary) are skipped - leave the mesh blank for an automatic one "
+                "that has them."
+            )
+    else:
+        why = (
+            f"; a multiple of {_format_mesh(multiples)} so every q-point the "
+            "supercell computes exactly is on the grid"
+            if multiples
+            else ""
+        )
+        text = (
+            f"Mesh {mesh} (automatic, Gamma-centred: ~{STABILITY_MESH_LENGTH:g} A "
+            f"density{why})."
+        )
+    if result.get("refined_from"):
+        text += (
+            f" The result was borderline ('{first['assessment']}'), so it was "
+            f"re-sampled on a finer {_format_mesh(result['mesh'])} mesh."
+        )
+    return text
+
+
+def print_stability_report(result, indent=""):
+    """Print the verdict and explanation for one :func:`harmonic_stability` result."""
+    tol = IMAGINARY_TOL_THZ
+    print(f"{indent}{describe_stability_mesh(result)}")
+    where = (
+        f" at q = {_format_q(result['min_qpoint'])}" if result.get("min_qpoint") else ""
+    )
+    print(f"{indent}Minimum frequency: {result['min_freq']:.4f} THz{where}")
+    label, lines = assess_stability(result)
+    if label == "stable":
+        print(
+            f"{indent}No imaginary modes beyond -{tol} THz - the structure looks "
+            "dynamically STABLE."
+        )
+        return label
+    print(
+        f"{indent}*** {result['n_imaginary']} of {result['n_modes']} mode(s) are "
+        f"imaginary (below -{tol} THz) - assessment: {label} ***"
+    )
+    for line in lines:
+        print(f"{indent}  - {line}")
+    print(f"{indent}  - {CONFIRM_ADVICE}")
+    return label
+
+
+# How to confirm a verdict. A different q-mesh cannot: every mesh reads the same
+# force constants, so it only changes which q-points are looked at. Whether an
+# interpolated or near-Gamma dip is real is settled by a larger supercell.
+CONFIRM_ADVICE = (
+    "To confirm: look at the band structure (Analysis menu) to see whether a whole "
+    "branch goes soft or only a spike near Gamma. Anything not on a q-point the "
+    "supercell computes exactly is settled by a larger supercell (new forces), "
+    "not by a different mesh - every mesh reads the same force constants."
+)
+
+
+def phonopy_stability_check(opt_folder_path, mesh=None):
     """Check the phonon spectrum for imaginary (unstable) modes.
 
     Rebuilds the force constants from ``phonopy_disp.yaml`` + ``FORCE_SETS`` with
-    the phonopy Python API, samples the frequencies on ``mesh`` and reports the
-    minimum frequency and how many modes fall below zero. A dynamically stable
-    structure has no imaginary modes; the three acoustic branches dip very
-    slightly negative at Gamma purely from numerics, so a small tolerance is used
-    before a mode is called genuinely imaginary. Returns the minimum frequency in
+    the phonopy Python API, samples the frequencies on ``mesh`` (automatic from
+    the cell and supercell when None) and reports the minimum frequency, how many
+    modes fall below the tolerance, and what the pattern of imaginary modes most
+    likely means (see :func:`assess_stability`). Returns the minimum frequency in
     THz, or None on failure.
     """
     phon = _phon_folder(opt_folder_path)
@@ -1069,27 +1537,8 @@ def phonopy_stability_check(opt_folder_path, mesh=(20, 20, 20)):
     if result is None:
         return None
 
-    min_freq = result["min_freq"]
-    n_imag = result["n_imaginary"]
-    tol = IMAGINARY_TOL_THZ
-
-    print(
-        f"Minimum frequency on the {mesh} mesh: {min_freq:.4f} THz "
-        f"at q = {_format_q(result['min_qpoint'])}"
-    )
-    if n_imag == 0:
-        print(
-            "No imaginary modes beyond numerical tolerance - the structure looks "
-            "dynamically STABLE."
-        )
-    else:
-        print(
-            f"*** {n_imag} imaginary mode(s) below -{tol} THz - the structure is "
-            "dynamically UNSTABLE at this level. It may be at a saddle point; "
-            "consider following the soft mode to a lower-symmetry minimum, or "
-            "check the supercell size and force convergence. ***"
-        )
-    return min_freq
+    print_stability_report(result)
+    return result["min_freq"]
 
 
 def phonopy_band_plot(opt_folder_path):
