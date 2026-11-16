@@ -40,6 +40,7 @@ from gogophono.phonopy_calcs.phonopy_process import (
     PHON3PY_DIR_NAME,
     _analysis_folder,
     _format_q,
+    describe_imaginary_extent,
     _phon_folder,
     _require_postprocess_inputs,
     _run_phonopy_load,
@@ -441,8 +442,8 @@ def report_harmonic_inheritance(opt_folder_path):
     else:
         label, _ = assess_stability(stability)
         print(
-            f"  stability        UNSTABLE - {stability['n_imaginary']} imaginary "
-            f"mode(s), min {stability['min_freq']:.3f} THz"
+            f"  stability        UNSTABLE - {describe_imaginary_extent(stability)}, "
+            f"min {stability['min_freq']:.3f} THz"
             + (
                 f" at q = {_format_q(stability['min_qpoint'])}"
                 if stability.get("min_qpoint")
@@ -2011,9 +2012,10 @@ def phono3py_kappa_collect(
                 stability = json.load(handle)
             if stability.get("n_imaginary", 0) > 0:
                 print(
-                    f"NOTE: the harmonic spectrum has {stability['n_imaginary']} "
-                    "imaginary mode(s), which phono3py leaves out of kappa - "
-                    "expect erratic convergence and an incomplete kappa."
+                    "NOTE: the harmonic spectrum is unstable "
+                    f"({describe_imaginary_extent(stability)}); phono3py leaves "
+                    "imaginary modes out of kappa - expect erratic convergence "
+                    "and an incomplete kappa."
                 )
         except (OSError, ValueError):
             pass

@@ -861,8 +861,8 @@ def batch_stability_check(parent_dir, mesh=None):
             "structure": struct_dir.name,
             "status": "not ready",
             "min_freq_THz": "",
-            "n_imaginary": "",
-            "n_modes": "",
+            "imaginary_bands": "",
+            "zone_imaginary": "",
             "min_qpoint": "",
             "BORN": "yes" if (phon / "BORN").is_file() else "no",
             "assessment": "",
@@ -885,8 +885,7 @@ def batch_stability_check(parent_dir, mesh=None):
                         "status": "unstable" if result["n_imaginary"] else "stable",
                         # + 0.0 turns a numerical -0.0 into 0.0
                         "min_freq_THz": round(result["min_freq"], 4) + 0.0,
-                        "n_imaginary": result["n_imaginary"],
-                        "n_modes": result["n_modes"],
+                        **_imaginary_columns(result),
                         "min_qpoint": " ".join(f"{x:g}" for x in result["min_qpoint"]),
                         "assessment": phonopy_process.assess_stability(result)[0],
                         "mesh": _stability_mesh_label(result),
@@ -913,6 +912,22 @@ def batch_stability_check(parent_dir, mesh=None):
     return rows
 
 
+def _imaginary_columns(result):
+    """Batch-table columns for how widespread the imaginary modes are: the most
+    bands imaginary at one q-point ("2/15") and the share of the zone ("12%")."""
+    bands = result.get("imaginary_bands")
+    fraction = result.get("imaginary_zone_fraction")
+    if bands is None or fraction is None:
+        # a result without the counts (should not happen for a fresh check)
+        return {"imaginary_bands": "?" if result["n_imaginary"] else 0,
+                "zone_imaginary": ""}
+    n_bands = result.get("n_bands")
+    return {
+        "imaginary_bands": f"{bands}/{n_bands}" if n_bands else bands,
+        "zone_imaginary": phonopy_process.zone_percent(fraction),
+    }
+
+
 def _stability_mesh_label(result):
     """The mesh a result came from; "coarse->fine" when it was re-sampled."""
     fine = "x".join(str(n) for n in result["mesh"])
@@ -936,11 +951,13 @@ def _print_stability_table(rows, mesh):
     else:
         print(f"\nPhonon stability on a Gamma-centred {'x'.join(map(str, mesh))} mesh:")
     print(f"  {'structure':<{width}}  {'status':<9}  {'min (THz)':>9}  "
-          f"{'n imag':>6}  {'q of min':<{q_width}}  {'mesh':<{m_width}}  assessment")
+          f"{'bands':>6}  {'zone':>4}  {'q of min':<{q_width}}  "
+          f"{'mesh':<{m_width}}  assessment")
     for r in rows:
         print(
             f"  {r['structure']:<{width}}  {r['status']:<9}  "
-            f"{str(r['min_freq_THz']):>9}  {str(r['n_imaginary']):>6}  "
+            f"{str(r['min_freq_THz']):>9}  {str(r['imaginary_bands']):>6}  "
+            f"{str(r['zone_imaginary']):>4}  "
             f"{r['min_qpoint']:<{q_width}}  {r['mesh']:<{m_width}}  {r['assessment']}"
         )
     if any("->" in r["mesh"] for r in rows):
@@ -957,9 +974,11 @@ def _print_stability_table(rows, mesh):
     )
     if counts["unstable"]:
         print(
-            f"\nImaginary = below -{phonopy_process.IMAGINARY_TOL_THZ} THz; q is in "
-            "reduced coordinates of the primitive reciprocal lattice. What each "
-            "assessment means:"
+            f"\nImaginary = below -{phonopy_process.IMAGINARY_TOL_THZ} THz. bands: "
+            "the most bands imaginary at any one q-point, of the total; zone: the "
+            "share of the Brillouin zone with an imaginary band. q is in reduced "
+            "coordinates of the primitive reciprocal lattice. What each assessment "
+            "means:"
         )
         seen = []
         for r in rows:
@@ -1350,8 +1369,8 @@ def batch_phono3py_setup(
         )
         for name, stability in unstable:
             print(
-                f"  {name}  ({stability['n_imaginary']} imaginary, min "
-                f"{stability['min_freq']:.3f} THz)"
+                f"  {name}  ({phonopy_process.describe_imaginary_extent(stability)}, "
+                f"min {stability['min_freq']:.3f} THz)"
             )
 
 

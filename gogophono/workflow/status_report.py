@@ -473,7 +473,8 @@ def stability_status(struct_dir):
     checked = f" [{', '.join(when)}]" if when else ""
 
     if n_imag:
-        text = f"UNSTABLE - {label}: {n_imag} imaginary, {freq}{where}{checked}"
+        extent = pp.describe_imaginary_extent(record)
+        text = f"UNSTABLE - {label}: {extent}, {freq}{where}{checked}"
     else:
         text = f"stable ({freq}){checked}"
     stale = bool(record.get("stale"))
@@ -516,11 +517,15 @@ def phono3py_status(struct_dir):
         try:
             with open(record) as handle:
                 stability = json.load(handle)
+            from gogophono.phonopy_calcs.phonopy_process import (
+                describe_imaginary_extent,
+            )
+
             n_imag = stability.get("n_imaginary", 0)
             stability_text = (
                 "stable"
                 if n_imag == 0
-                else f"UNSTABLE ({n_imag} imaginary, min "
+                else f"UNSTABLE ({describe_imaginary_extent(stability)}, min "
                 f"{stability.get('min_freq', float('nan')):.2f} THz)"
             )
         except (OSError, ValueError):

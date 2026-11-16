@@ -128,7 +128,11 @@ use Batch phonons → *Batch stability check*: it lists the structures with
 imaginary modes first, softest first, with the q-point of each one's softest
 mode and an assessment of what it most likely means (numerical noise near
 Gamma, a real zone-centre or zone-boundary soft mode, or an interpolation
-artefact), and writes `batch_phonon_stability.csv`. Leave the mesh prompt blank
+artefact), and writes `batch_phonon_stability.csv`. It also says how widespread
+the instability is: the most bands imaginary at any one q-point, and the share
+of the Brillouin zone affected. A real soft mode at a q-point the supercell
+computes exactly is reported, and followed, even when a deeper noise or
+interpolated dip is the overall minimum. Leave the mesh prompt blank
 and each structure gets its own Gamma-centred mesh, sized to its cell and a
 multiple of its supercell, so every q-point the supercell computes exactly is
 sampled. For structures with a real soft mode, Batch phonons → *Follow soft

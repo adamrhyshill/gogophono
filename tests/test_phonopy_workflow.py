@@ -412,7 +412,7 @@ class BatchStabilityCheckTests(unittest.TestCase):
         workflow.batch_stability_check(self.tmp, (4, 4, 4))
         lines = (self.tmp / workflow.STABILITY_CSV_NAME).read_text().splitlines()
         self.assertTrue(lines[0].startswith("structure,status,min_freq_THz"))
-        self.assertTrue(lines[1].startswith("bad,unstable,-3.0,6"))
+        self.assertTrue(lines[1].startswith("bad,unstable,-3.0,?,"))
         self.assertEqual(len(lines), 6)
 
     def test_nothing_optimised_returns_none(self):
@@ -526,6 +526,43 @@ class HarmonicStabilityTests(unittest.TestCase):
         self.assertTrue(any("-0.400 THz" in line and "-1.100 THz" in line
                             for line in lines))
 
+    def test_extent_and_hidden_soft_mode_come_from_the_weighted_mesh(self):
+        import numpy as np
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        opt = _make_opt(tmp / "a")
+        _write(tmp / "a" / "2_phonopy_calcs" / "phonopy_disp.yaml")
+        _write(tmp / "a" / "2_phonopy_calcs" / "FORCE_SETS")
+
+        fake_ph = mock.MagicMock()
+        fake_ph.primitive.cell = np.eye(3) * 4.0
+        fake_ph.supercell.cell = np.eye(3) * 8.0  # 2x2x2
+        # Gamma clean; a deeper noise dip at q = 1/8 (interpolated) on two bands;
+        # a real but shallower mode at the exact zone-boundary point R
+        fake_ph.mesh.qpoints = np.array(
+            [[0, 0, 0], [0.125, 0, 0], [0.25, 0, 0], [0.5, 0.5, 0.5]]
+        )
+        fake_ph.mesh.frequencies = np.array(
+            [[0.0, 0.0, 3.0], [-0.25, -0.1, 3.0], [1.0, 1.0, 3.0], [-0.15, 2.0, 3.0]]
+        )
+        fake_ph.mesh.weights = np.array([1, 6, 6, 1])
+        fake_phonopy = types.ModuleType("phonopy")
+        fake_phonopy.load = lambda *a, **k: fake_ph
+        with mock.patch.dict(sys.modules, {"phonopy": fake_phonopy}):
+            result = phonopy_process._sample_stability_mesh(
+                fake_ph, [8, 8, 8], np.diag([2.0, 2.0, 2.0]), [2, 2, 2]
+            )
+
+        self.assertEqual(result["n_imaginary"], 3)
+        self.assertEqual(result["n_bands"], 3)
+        self.assertEqual(result["imaginary_bands"], 2)
+        self.assertAlmostEqual(result["imaginary_zone_fraction"], 7 / 14)
+        self.assertEqual(result["min_qpoint"], [0.125, 0.0, 0.0])
+        self.assertAlmostEqual(result["exact_soft_freq"], -0.15)
+        self.assertEqual(result["exact_soft_qpoint"], [0.5, 0.5, 0.5])
+        self.assertEqual(phonopy_process.assess_stability(result)[0], "weak soft mode")
+
     def test_a_clear_soft_mode_is_not_resampled(self):
         fake_ph, result = self._run_two_pass(
             coarse=([[0, 0, 0], [0.5, 0.5, 0.5]], [[0.0, 3.0], [-2.8, 3.0]]),
@@ -599,6 +636,90 @@ class AssessStabilityTests(unittest.TestCase):
         self.assertEqual(
             self._label(min_freq=-1.0, min_qpoint=[0.0625, 0, 0], gamma_min_freq=0.0),
             "acoustic near Gamma",
+        )
+
+    # a shallow noise dip near Gamma that is deeper than a real zone-boundary mode
+    NOISE_HIDING_R = {
+        "min_freq": -0.25, "min_qpoint": [0.0625, 0, 0], "gamma_min_freq": 0.0,
+        "min_commensurate": False, "exact_soft_freq": -0.15,
+        "exact_soft_qpoint": [0.5, 0.5, 0.5],
+    }
+
+    def test_a_soft_mode_hidden_behind_noise_sets_the_label(self):
+        result = {**self.BASE, **self.NOISE_HIDING_R}
+        label, lines = phonopy_process.assess_stability(result)
+        self.assertEqual(label, "weak soft mode")
+        self.assertIn("-0.150 THz at q = (0.5, 0.5, 0.5)", lines[0])
+        self.assertTrue(any("'noise near Gamma?'" in line for line in lines))
+        # and Follow soft modes targets it, not the noise
+        self.assertEqual(
+            phonopy_process._soft_mode_q(result, label), [0.5, 0.5, 0.5]
+        )
+
+    def test_a_soft_mode_hidden_behind_an_interpolated_minimum(self):
+        label, lines = phonopy_process.assess_stability(
+            {**self.BASE, "min_freq": -1.5, "min_qpoint": [0.25, 0.25, 0.25],
+             "gamma_min_freq": 0.0, "min_commensurate": False,
+             "commensurate_min_freq": -1.0, "exact_soft_freq": -1.0,
+             "exact_soft_qpoint": [0.5, 0.5, 0.5]}
+        )
+        self.assertEqual(label, "soft mode")
+        self.assertTrue(any("'interpolation?'" in line for line in lines))
+
+    def test_a_second_soft_mode_is_mentioned_beside_a_gamma_instability(self):
+        result = {**self.BASE, "min_freq": -1.2, "min_qpoint": [0, 0, 0],
+                  "gamma_min_freq": -1.2, "exact_soft_freq": -0.6,
+                  "exact_soft_qpoint": [0.5, 0.5, 0.5]}
+        label, lines = phonopy_process.assess_stability(result)
+        self.assertEqual(label, "Gamma optical")
+        self.assertTrue(any(line.startswith("Also:") and "(0.5, 0.5, 0.5)" in line
+                            for line in lines))
+        self.assertEqual(phonopy_process._soft_mode_q(result, label), [0.0, 0.0, 0.0])
+
+    def test_the_headline_soft_mode_is_not_reported_twice(self):
+        result = {**self.BASE, "min_freq": -2.8, "min_qpoint": [0.5, 0.5, 0.5],
+                  "gamma_min_freq": 0.0, "min_commensurate": True,
+                  "exact_soft_freq": -2.8, "exact_soft_qpoint": [0.5, 0.5, 0.5]}
+        self.assertIsNone(phonopy_process.masked_soft_mode(result))
+        _, lines = phonopy_process.assess_stability(result)
+        self.assertFalse(any(line.startswith("Also:") for line in lines))
+
+    def test_stable_exact_points_and_near_gamma_points_are_not_masked_modes(self):
+        noise = {**self.BASE, **self.NOISE_HIDING_R}
+        self.assertIsNone(
+            phonopy_process.masked_soft_mode({**noise, "exact_soft_freq": 0.2})
+        )
+        self.assertIsNone(
+            phonopy_process.masked_soft_mode(
+                {**noise, "exact_soft_qpoint": [0.125, 0, 0]}
+            )
+        )
+        self.assertEqual(
+            phonopy_process.assess_stability(
+                {**noise, "exact_soft_freq": 0.2}
+            )[0],
+            "noise near Gamma?",
+        )
+
+    def test_extent_is_bands_and_zone_share_not_a_raw_count(self):
+        text = phonopy_process.describe_imaginary_extent(
+            {"n_imaginary": 30, "n_bands": 15, "imaginary_bands": 2,
+             "imaginary_zone_fraction": 0.123}
+        )
+        self.assertEqual(
+            text, "up to 2 of 15 band(s) imaginary, over 12% of the Brillouin zone"
+        )
+        self.assertIn(
+            "<1%",
+            phonopy_process.describe_imaginary_extent(
+                {"n_bands": 15, "imaginary_bands": 1,
+                 "imaginary_zone_fraction": 1 / 4096}
+            ),
+        )
+        # an old record without the counts says what its number counts
+        self.assertEqual(
+            phonopy_process.describe_imaginary_extent({"n_imaginary": 30}),
+            "30 imaginary (q-point, band) values on the mesh",
         )
 
     def test_zone_boundary_soft_mode_and_the_cell_it_needs(self):
@@ -1812,7 +1933,11 @@ class SupersededStructureTests(unittest.TestCase):
         text = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
 
         self.assertIn("STO  [!] UNSTABLE -> superseded by STO_soft_Gamma", text)
-        self.assertIn("UNSTABLE - Gamma optical: 30 imaginary, min -2.330 THz", text)
+        self.assertIn(
+            "UNSTABLE - Gamma optical: 30 imaginary (q-point, band) values on the "
+            "mesh, min -2.330 THz",
+            text,
+        )
         self.assertIn("MgO\n", text)  # stable: no flag on its header line
         self.assertIn("Stability       : stable", text)
         self.assertIn("STO_soft_Gamma  [?] stability check out of date", text)

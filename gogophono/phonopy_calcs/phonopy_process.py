@@ -1147,8 +1147,18 @@ def _compute_harmonic_stability(opt_folder_path, mesh=None):
     Returns a dict, or None when the harmonic data is not there yet or phonopy
     fails - the caller decides whether "could not check" is fatal:
 
-    - ``min_freq``, ``n_imaginary``, ``n_modes``, ``mesh``, ``auto_mesh``
+    - ``min_freq``, ``mesh``, ``auto_mesh``
+    - ``n_imaginary`` / ``n_modes``: imaginary and total (q-point, band) values on
+      the symmetry-reduced mesh. Only "zero or not" is meaningful; use the next
+      two for how widespread it is (see :func:`describe_imaginary_extent`)
+    - ``n_bands``, ``imaginary_bands``: bands per q-point, and the most of them
+      imaginary at any one q-point
+    - ``imaginary_zone_fraction``: share of the Brillouin zone (symmetry-weighted)
+      with at least one imaginary band
     - ``min_qpoint``: reduced q-point of the softest mode (primitive basis)
+    - ``exact_soft_freq`` / ``exact_soft_qpoint``: the softest mode over the
+      exactly computed q-points away from Gamma (None when unknown or there are
+      none) - a real soft mode the headline minimum can hide
     - ``gamma_min_freq``: lowest frequency at Gamma itself
     - ``supercell_multiples``: per-axis grid multiples holding the supercell's
       exact q-points (None if the supercell could not be related to the cell)
@@ -1257,18 +1267,44 @@ def _sample_stability_mesh(ph, mesh, smat, multiples):
     at_gamma = np.all(np.abs(qpoints) < 1e-6, axis=1)
     gamma_min = float(frequencies[at_gamma].min()) if at_gamma.any() else None
 
+    # how widespread the instability is. phonopy reduces the mesh by symmetry,
+    # so raw counts are over irreducible q-points; the weights give each one's
+    # share of the full zone.
+    imaginary = frequencies < -IMAGINARY_TOL_THZ
+    try:
+        weights = np.asarray(ph.mesh.weights, dtype=float)
+        if weights.shape != (len(qpoints),) or weights.sum() <= 0:
+            raise ValueError
+    except (AttributeError, TypeError, ValueError):
+        weights = np.ones(len(qpoints))  # no usable weights: count points evenly
+    zone_fraction = float(weights[imaginary.any(axis=1)].sum() / weights.sum())
+
     min_commensurate = commensurate_min = None
+    exact_soft_freq = exact_soft_q = None
     if smat is not None:
         kq = qpoints @ smat.T  # smat @ q for every row
         exact = np.all(np.abs(kq - np.rint(kq)) < 1e-6, axis=1)
         min_commensurate = bool(exact[min_row])
         if exact.any():
             commensurate_min = float(frequencies[exact].min())
+        # the softest exactly computed mode away from Gamma: a real soft mode
+        # there can hide behind a deeper (noise or interpolated) headline minimum
+        rows = np.flatnonzero(exact & ~at_gamma)
+        if rows.size:
+            row_min = frequencies[rows].min(axis=1)
+            best = int(rows[row_min.argmin()])
+            exact_soft_freq = float(frequencies[best].min())
+            exact_soft_q = [round(float(x), 4) for x in qpoints[best]]
 
     return {
         "min_freq": float(frequencies.min()),
-        "n_imaginary": int((frequencies < -IMAGINARY_TOL_THZ).sum()),
+        "n_imaginary": int(imaginary.sum()),
         "n_modes": int(frequencies.size),
+        "n_bands": int(frequencies.shape[1]),
+        "imaginary_bands": int(imaginary.sum(axis=1).max()),
+        "imaginary_zone_fraction": zone_fraction,
+        "exact_soft_freq": exact_soft_freq,
+        "exact_soft_qpoint": exact_soft_q,
         "mesh": [int(n) for n in mesh],
         "min_qpoint": [round(float(x), 4) for x in qpoints[min_row]],
         "gamma_min_freq": gamma_min,
@@ -1281,6 +1317,38 @@ def _sample_stability_mesh(ph, mesh, smat, multiples):
             else all(int(n) % m == 0 for n, m in zip(mesh, multiples))
         ),
     }
+
+
+def zone_percent(fraction):
+    """A Brillouin-zone fraction as a short percentage ("<1%" for a sliver)."""
+    pct = 100.0 * fraction
+    if pct == 0:
+        return "0%"
+    if pct < 1:
+        return "<1%"
+    return f"{pct:.0f}%"
+
+
+def describe_imaginary_extent(result):
+    """How widespread the imaginary modes are, e.g. "2 of 15 bands imaginary,
+    over 12% of the Brillouin zone".
+
+    Records from before the band / zone counts were kept fall back to the raw
+    count, labelled as (q-point, band) values so it is not read as a band count.
+    """
+    bands = result.get("imaginary_bands")
+    fraction = result.get("imaginary_zone_fraction")
+    if bands is None or fraction is None:
+        return (
+            f"{result.get('n_imaginary', 0)} imaginary (q-point, band) values on "
+            "the mesh"
+        )
+    n_bands = result.get("n_bands")
+    of = f" of {n_bands}" if n_bands else ""
+    return (
+        f"up to {bands}{of} band(s) imaginary, over {zone_percent(fraction)} of "
+        "the Brillouin zone"
+    )
 
 
 def _thz(x):
@@ -1457,37 +1525,88 @@ def assess_stability(result):
                 else "Check with a larger supercell before acting on it."
             )
     else:
-        repeat = _repeat_for_q(q)
-        weak = abs(min_freq) < SMALL_DIP_THZ
-        label = "weak soft mode" if weak else "soft mode"
-        where = "a q-point the supercell computes exactly" if exact else "a q-point"
-        lines = [
-            f"Imaginary mode at {where}: {min_freq:.3f} THz at q = {qs}, away "
-            "from Gamma.",
-        ]
-        if weak:
+        label, lines = _soft_mode_lines(q, min_freq, exact)
+
+    # the label above follows the softest mode overall; a real soft mode at an
+    # exactly computed q-point can sit behind it
+    masked = masked_soft_mode(result)
+    if masked is not None:
+        mq, mfreq = masked
+        if label in ("noise near Gamma?", "interpolation?"):
+            headline = label
+            label, lines = _soft_mode_lines(mq, mfreq, True)
             lines.append(
-                "It is shallow, so it could be a weak double well or numerical "
-                "noise - tighten EDIFF and check a larger supercell before "
-                "following it."
+                f"The softest mode overall ({min_freq:.3f} THz at q = {qs}) is "
+                + (
+                    "a shallow dip near Gamma, most likely numerical noise"
+                    if headline == "noise near Gamma?"
+                    else "between the exactly computed q-points (an interpolation)"
+                )
+                + f", so on its own it would read as '{headline}'. The exactly "
+                "computed mode above is the one that matters."
             )
         else:
             lines.append(
-                "This is a genuine instability of these force constants: the "
-                "structure is at a saddle point (zone-boundary modes like this are "
-                "typically octahedral tilts or antiferro-distortions)."
+                f"Also: an imaginary mode at a q-point the supercell computes "
+                f"exactly, {mfreq:.3f} THz at q = {_format_q(mq)}. It is a separate "
+                "instability; after following the mode above and re-optimising, "
+                "check whether it is still there."
             )
-        lines.append(
-            "Following it needs a cell repeating every "
-            f"{repeat[0]}x{repeat[1]}x{repeat[2]} primitive cells (q is in reduced "
-            "coordinates of the primitive reciprocal lattice): displace along the "
-            "mode in that cell and re-optimise."
-        )
 
     refined = result.get("refined_from")
     if refined:
         lines.append(_refinement_line(refined, result, label))
     return label, lines
+
+
+def _soft_mode_lines(q, freq, exact):
+    """Label and explanation for an imaginary mode at ``q`` away from Gamma."""
+    repeat = _repeat_for_q(q)
+    weak = abs(freq) < SMALL_DIP_THZ
+    label = "weak soft mode" if weak else "soft mode"
+    where = "a q-point the supercell computes exactly" if exact else "a q-point"
+    lines = [
+        f"Imaginary mode at {where}: {freq:.3f} THz at q = {_format_q(q)}, away "
+        "from Gamma.",
+    ]
+    if weak:
+        lines.append(
+            "It is shallow, so it could be a weak double well or numerical "
+            "noise - tighten EDIFF and check a larger supercell before "
+            "following it."
+        )
+    else:
+        lines.append(
+            "This is a genuine instability of these force constants: the "
+            "structure is at a saddle point (zone-boundary modes like this are "
+            "typically octahedral tilts or antiferro-distortions)."
+        )
+    lines.append(
+        "Following it needs a cell repeating every "
+        f"{repeat[0]}x{repeat[1]}x{repeat[2]} primitive cells (q is in reduced "
+        "coordinates of the primitive reciprocal lattice): displace along the "
+        "mode in that cell and re-optimise."
+    )
+    return label, lines
+
+
+def masked_soft_mode(result):
+    """An imaginary mode at an exactly computed q-point that is not the headline.
+
+    Returns ``(q, freq)`` for the softest exactly computed mode away from Gamma
+    when it is imaginary, is not the overall minimum itself, and is not just
+    another near-Gamma dip (those are judged by the headline rules). Otherwise
+    None - including for results recorded before this was tracked.
+    """
+    freq = result.get("exact_soft_freq")
+    q = result.get("exact_soft_qpoint")
+    if freq is None or q is None or freq >= -IMAGINARY_TOL_THZ:
+        return None
+    if freq <= result["min_freq"] + 1e-6:
+        return None  # it is the overall minimum: the headline already covers it
+    if _near_gamma(q):
+        return None
+    return [float(x) for x in q], float(freq)
 
 
 def _refinement_line(refined, result, label):
@@ -1569,8 +1688,8 @@ def print_stability_report(result, indent=""):
         )
         return label
     print(
-        f"{indent}*** {result['n_imaginary']} of {result['n_modes']} mode(s) are "
-        f"imaginary (below -{tol} THz) - assessment: {label} ***"
+        f"{indent}*** {describe_imaginary_extent(result)} (below -{tol} THz) - "
+        f"assessment: {label} ***"
     )
     for line in lines:
         print(f"{indent}  - {line}")
@@ -1657,11 +1776,15 @@ NOT_FOLLOWABLE_ADVICE = {
 
 
 def _soft_mode_q(result, label):
-    """The q-point to follow: the softest mode, or Gamma for a zone-centre one
-    whose overall minimum sits at an interpolated point."""
+    """The q-point to follow: the softest mode; Gamma for a zone-centre one whose
+    overall minimum sits at an interpolated point; or, for a soft mode hidden
+    behind a noise / interpolated minimum (:func:`masked_soft_mode`), that one."""
     q = result["min_qpoint"]
     if label == "Gamma optical" and result.get("min_commensurate") is False:
         return [0.0, 0.0, 0.0]
+    masked = masked_soft_mode(result)
+    if label in ("soft mode", "weak soft mode") and masked is not None:
+        return masked[0]
     return [float(x) for x in q]
 
 
