@@ -405,6 +405,8 @@ class BatchStabilityCheckTests(unittest.TestCase):
         with mock.patch("builtins.print") as printed:
             workflow.batch_stability_check(self.tmp)
         text = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+        # the notes are wrapped to the terminal: compare them word for word
+        text = " ".join(text.split())
         self.assertIn("automatic Gamma-centred mesh", text)
         self.assertIn(phonopy_process.STABILITY_NOTES["soft mode"], text)
         self.assertNotIn(phonopy_process.STABILITY_NOTES["interpolation?"], text)

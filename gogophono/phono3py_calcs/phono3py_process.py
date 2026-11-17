@@ -32,6 +32,7 @@ import subprocess as sp
 from importlib_resources import files
 
 import gogophono.io_menu.hpc_scripts as hpc
+from gogophono.io_menu.output import wrap
 import gogophono.tools.vasp_parse as vp
 import pandas as pd
 from gogophono.phonopy_calcs.phonopy_process import (
@@ -603,11 +604,13 @@ def check_harmonic_stability(opt_folder_path, allow_unstable=False):
 
     print("Harmonic spectrum:")
     print_stability_report(stability, indent="    ")
-    print(
-        "    phono3py drops imaginary modes from kappa, so the result is "
+    print()
+    print(wrap(
+        "phono3py drops imaginary modes from kappa, so the result is "
         "incomplete and its mesh convergence erratic. Usually the structure "
-        "should be followed down the soft mode to its stable phase first."
-    )
+        "should be followed down the soft mode to its stable phase first.",
+        "    ",
+    ))
     if allow_unstable:
         print("    Continuing anyway, as requested.")
         return True, stability

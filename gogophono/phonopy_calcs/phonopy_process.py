@@ -5,6 +5,7 @@ import shutil
 
 from pathlib import Path
 from gogophono.io_menu.file_validation import validate_file, get_file_path
+from gogophono.io_menu.output import wrap
 from gogophono.phonopy_calcs import CalcPOP as calc_pop
 from gogophono.tools import submission
 from gogophono.tools import supersede as supersede_mod
@@ -1689,13 +1690,17 @@ def describe_stability_mesh(result):
 
 
 def print_stability_report(result, indent=""):
-    """Print the verdict and explanation for one :func:`harmonic_stability` result."""
+    """Print the verdict and explanation for one :func:`harmonic_stability` result.
+
+    Laid out in blank-line separated blocks - the mesh, the verdict, what it
+    means, how to confirm it - so the long explanation lines stay readable.
+    """
     tol = IMAGINARY_TOL_THZ
     print(f"{indent}{describe_stability_mesh(result)}")
     where = (
         f" at q = {_format_q(result['min_qpoint'])}" if result.get("min_qpoint") else ""
     )
-    print(f"{indent}Minimum frequency: {result['min_freq']:.4f} THz{where}")
+    print(f"\n{indent}Minimum frequency: {result['min_freq']:.4f} THz{where}")
     label, lines = assess_stability(result)
     if label == "stable":
         print(
@@ -1707,9 +1712,11 @@ def print_stability_report(result, indent=""):
         f"{indent}*** {describe_imaginary_extent(result)} (below -{tol} THz) - "
         f"assessment: {label} ***"
     )
+    print()
     for line in lines:
-        print(f"{indent}  - {line}")
-    print(f"{indent}  - {CONFIRM_ADVICE}")
+        print(wrap(line, f"{indent}  - "))
+    print()
+    print(wrap(CONFIRM_ADVICE, f"{indent}  - "))
     return label
 
 
@@ -1742,13 +1749,15 @@ def phonopy_stability_check(opt_folder_path, mesh=None):
     if result is None:
         return None
 
+    print()
     label = print_stability_report(result)
     if label in FOLLOWABLE_ASSESSMENTS:
-        print(
-            "  - To build the distorted structure automatically: Phonopy -> Checks "
+        print(wrap(
+            "To build the distorted structure automatically: Phonopy -> Checks "
             "-> Follow the soft mode (or Workflow -> Batch phonons -> Follow soft "
-            "modes for a whole folder)."
-        )
+            "modes for a whole folder).",
+            "  - ",
+        ))
     return result["min_freq"]
 
 
@@ -1986,7 +1995,7 @@ def follow_soft_mode(
             struct_dir, new_poscar.parent, "unstable: soft mode followed"
         )
         print(
-            f"  {struct_dir.name} is now marked as superseded by "
+            f"\n  {struct_dir.name} is now marked as superseded by "
             f"{new_poscar.parent.name}: later batch stages skip it (delete "
             f"{supersede_mod.SUPERSEDED_MARKER} in it, or use Batch phonons -> "
             "Superseded structures, to bring it back)."
@@ -2054,7 +2063,7 @@ def _write_soft_mode_structure(opt_folder_path, stability, amplitude):
     print(f"  Written to {new_poscar}")
     if info["degeneracy"] > 1:
         print(
-            f"  The mode is {info['degeneracy']}-fold degenerate: of its "
+            f"\n  The mode is {info['degeneracy']}-fold degenerate: of its "
             "combinations, the most symmetric was taken (typically polarisation "
             "or tilt about one axis). Lower-symmetry combinations (about two or "
             "three axes) are separate candidates if the ground state matters."

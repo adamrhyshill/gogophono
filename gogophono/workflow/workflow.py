@@ -10,7 +10,7 @@ from gogophono.io_menu.file_validation import (
     validate_opt_dir,
     find_opt_final,
 )
-from gogophono.io_menu.output import say, progress
+from gogophono.io_menu.output import say, progress, wrap
 from gogophono.tools import housekeeping
 from gogophono.tools import submission
 from gogophono.tools import supersede
@@ -391,8 +391,8 @@ def _report_existing_optimisations(done, queued):
     if queued:
         print(
             f"  Already submitted - queued, running or stopped (left alone): "
-            f"{', '.join(sorted(queued))}. A stopped one is restarted from the "
-            "Optimisation menu, not here."
+            f"{', '.join(sorted(queued))}. A stopped one is restarted with Batch "
+            "optimisation -> 5. Restart stalled optimisations, not here."
         )
 
 
@@ -611,6 +611,413 @@ def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
         f"{skipped} skipped, {failed} failed."
     )
     _report_existing_optimisations(done, queued)
+
+
+# ---------------------------------------------------------------------------
+# Batch recovery and diagnostics of optimisations
+# ---------------------------------------------------------------------------
+
+# "<label>_<stem>_optimisation": stem "structure" for a crystal, the molecule
+# name for a gas-phase conformer (Gas_mols/1_<mol>_optimisation)
+_OPT_FOLDER = re.compile(r"^(\d+[A-Za-z]?)_(.+)_optimisation$")
+
+
+def latest_optimisations(parent_dir):
+    """The newest optimisation folder of every structure and gas molecule.
+
+    Optimisation folders are grouped by the folder holding them and their stem,
+    and the highest label of each group is kept - the stage a reoptimisation or
+    a restart would build on next. Folders inside other stage folders (phonopy,
+    QHA, ...) are not structures' optimisations and are left out.
+    """
+    root = _search_root(parent_dir)
+    groups = {}
+    for opt_dir in root.rglob("*_optimisation"):
+        match = _OPT_FOLDER.match(opt_dir.name)
+        if not match or not opt_dir.is_dir():
+            continue
+        above = opt_dir.relative_to(root).parts[:-1]
+        if any(_is_stage_dir(p) and p != GAS_DIR_NAME for p in above):
+            continue
+        groups.setdefault((opt_dir.parent, match.group(2)), []).append(
+            (match.group(1), opt_dir)
+        )
+    from gogophono.io_menu.file_validation import max_label
+
+    latest = []
+    for members in groups.values():
+        top = max_label([label for label, _ in members])
+        latest.extend(d for label, d in members if label == top)
+    return sorted(latest)
+
+
+def opt_display_name(opt_dir):
+    """A short name for an optimisation folder: the structure, or "<parent> gas: <mol>"."""
+    opt_dir = Path(opt_dir)
+    if opt_dir.parent.name == GAS_DIR_NAME:
+        match = _OPT_FOLDER.match(opt_dir.name)
+        mol = match.group(2) if match else opt_dir.name
+        return f"{opt_dir.parent.parent.name} gas: {mol}"
+    return opt_dir.parent.name
+
+
+def _ago(seconds):
+    """'40 min', '5 h', '3 d' - how long ago, roughly."""
+    minutes = seconds / 60
+    if minutes < 90:
+        return f"{max(minutes, 0):.0f} min"
+    if minutes < 48 * 60:
+        return f"{minutes / 60:.0f} h"
+    return f"{minutes / 1440:.0f} d"
+
+
+def _last_output_age(opt_dir):
+    """Seconds since anything in the optimisation's newest cycle last changed."""
+    import time
+
+    cycles = sorted(Path(opt_dir).glob("Opt-*"))
+    folder = cycles[-1] if cycles else Path(opt_dir)
+    stamps = [p.stat().st_mtime for p in folder.iterdir() if p.is_file()]
+    if not stamps:
+        return None
+    return time.time() - max(stamps)
+
+
+def unfinished_optimisations(parent_dir):
+    """The optimisations a restart could continue, newest stage per structure.
+
+    Each is the newest optimisation of a structure or gas molecule (see
+    :func:`latest_optimisations`) that has no POSCAR.Opt but has written a
+    geometry (a CONTCAR) to continue from. Whether its job has stopped or is
+    still queued or running cannot be told from the files, so each row also
+    carries the status the progress report gives it and how long ago its output
+    last changed - a long-silent one has almost certainly stopped.
+
+    Returns a list of dicts: ``name``, ``opt_dir``, ``status``, ``idle`` (text,
+    e.g. "3 d", or "" when unknown).
+    """
+    from gogophono.workflow import status_report as sr
+
+    rows = []
+    for opt_dir in latest_optimisations(parent_dir):
+        if validate_opt_dir(opt_dir) or opt_process.latest_contcar(opt_dir) is None:
+            continue
+        age = _last_output_age(opt_dir)
+        status = sr.opt_dir_status(opt_dir)
+        # the report says "running" for any unfinished cycle; here that is the
+        # open question, so do not prejudge it
+        if status.startswith("running"):
+            status = "unfinished" + status[len("running"):]
+        rows.append({
+            "name": opt_display_name(opt_dir),
+            "opt_dir": opt_dir,
+            "status": status,
+            "idle": "" if age is None else _ago(age),
+        })
+    return rows
+
+
+def print_unfinished_optimisations(rows):
+    """Print the rows of :func:`unfinished_optimisations` as a numbered table."""
+    width = max(len("structure"), *(len(r["name"]) for r in rows))
+    folder_w = max(len("folder"), *(len(r["opt_dir"].name) for r in rows))
+    print(
+        f"  {'#':>3}  {'structure':<{width}}  {'folder':<{folder_w}}  "
+        f"{'last output':>11}  status"
+    )
+    for i, r in enumerate(rows, 1):
+        idle = f"{r['idle']} ago" if r["idle"] else "?"
+        print(
+            f"  {i:>3}  {r['name']:<{width}}  {r['opt_dir'].name:<{folder_w}}  "
+            f"{idle:>11}  {r['status']}"
+        )
+
+
+def batch_restart_optimisations(opt_dirs, resources):
+    """Continue each optimisation in ``opt_dirs`` from its latest CONTCAR.
+
+    One :func:`opt_process.restart_optimisation` per folder: a new, higher
+    labelled folder seeded with the latest geometry, submitted with
+    ``resources``. Returns the new folders.
+    """
+    made = []
+    failed = 0
+    for opt_dir in progress(opt_dirs):
+        say(f"Restarting {opt_dir}")
+        try:
+            new_dir = opt_process.restart_optimisation(opt_dir, resources)
+        except Exception as exc:
+            print(f"ERROR processing {opt_dir}: {_describe_exc(exc)}")
+            new_dir = None
+        if new_dir is None:
+            failed += 1
+        else:
+            made.append(new_dir)
+    print(
+        f"\nRestart complete: {len(made)} restarted, {failed} could not be "
+        "restarted (reasons above)."
+    )
+    return made
+
+
+RELAXATION_CSV_NAME = "batch_relaxation_check.csv"
+
+
+def _fmt(value, spec):
+    return "" if value is None else format(value, spec)
+
+
+def batch_relaxation_check(parent_dir):
+    """The relaxation sanity check of every optimised structure, as one table.
+
+    For each structure's optimisation (the one later stages use - see
+    :func:`find_opt_final`), the numbers of
+    :func:`opt_process.relaxation_metrics`: residual force against the EDIFFG
+    criterion, net drift, and the volume change POSCAR -> POSCAR.Opt. Problems
+    are flagged in the last column. Runs locally; written to
+    ``batch_relaxation_check.csv``. Returns the rows, or None when no optimised
+    structures were found.
+    """
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        print(f"No completed optimisations found under {parent_dir}.")
+        return None
+
+    rows, any_symmetrised = [], False
+    for struct_dir in progress(struct_dirs):
+        opt_dir = find_opt_final(struct_dir)
+        row = {
+            "structure": struct_dir.name, "folder": opt_dir.name,
+            "max_force": "", "ediffg": "", "forces": "", "drift": "",
+            "drift_type": "", "volume_change_pct": "", "flags": "",
+        }
+        try:
+            m = opt_process.relaxation_metrics(opt_dir)
+        except Exception as exc:
+            print(f"ERROR processing {opt_dir}: {_describe_exc(exc)}")
+            row["flags"] = "could not read"
+            rows.append(row)
+            continue
+        if m is None:
+            row["flags"] = "no OUTCAR"
+            rows.append(row)
+            continue
+        flags = []
+        if m["n_steps"] == -1:
+            flags.append("final cycle unfinished")
+        if m["force_converged"] is False:
+            flags.append("forces NOT CONVERGED")
+        cell = m["cell"]
+        if cell is not None and abs(cell["dv"]) > opt_process.LARGE_VOLUME_CHANGE:
+            flags.append("large volume change")
+        any_symmetrised |= m["drift"] is not None and m["symmetrised"]
+        row.update({
+            "max_force": _fmt(m["max_force"], ".4f"),
+            "ediffg": _fmt(m["ediffg"], ".4f"),
+            "forces": (
+                "" if m["force_converged"] is None
+                else "OK" if m["force_converged"] else "NOT CONV."
+            ),
+            "drift": _fmt(m["drift"], ".4f"),
+            "drift_type": "" if m["drift"] is None else (
+                "sym" if m["symmetrised"] else "raw"
+            ),
+            "volume_change_pct": "" if cell is None else f"{cell['dv']:+.1f}",
+            "flags": ", ".join(flags),
+        })
+        rows.append(row)
+
+    csv_path = Path(parent_dir) / RELAXATION_CSV_NAME
+    with open(csv_path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    columns = [
+        ("structure", "structure", "<"), ("folder", "folder", "<"),
+        ("max_force", "max force", ">"), ("ediffg", "|EDIFFG|", ">"),
+        ("forces", "forces", "<"), ("drift", "drift", ">"),
+        ("drift_type", "", "<"), ("volume_change_pct", "dV %", ">"),
+        ("flags", "flags", "<"),
+    ]
+    _print_table(rows, columns)
+    print("\n(forces in eV/A at the final ionic step; dV: POSCAR -> POSCAR.Opt)")
+    flagged = [r for r in rows if r["flags"]]
+    print(
+        f"\n{len(rows) - len(flagged)} of {len(rows)} look healthy"
+        + (f"; {len(flagged)} flagged." if flagged else ".")
+    )
+    if any(r["forces"] == "NOT CONV." for r in rows):
+        print()
+        print(wrap(
+            "forces NOT CONVERGED: the residual force is above the INCAR's "
+            "EDIFFG criterion, so the geometry is not actually relaxed - "
+            "reoptimise it (option 2) before the phonon stages.",
+        ))
+    if any("large volume change" in r["flags"] for r in rows):
+        print()
+        print(wrap(
+            f"large volume change (>{opt_process.LARGE_VOLUME_CHANGE:g}%): for a "
+            "molecular crystal check the dispersion correction (IVDW) and that the "
+            "cell has not collapsed or expanded unphysically.",
+        ))
+    if any_symmetrised:
+        print()
+        print(wrap(
+            "sym: VASP symmetrised these forces (ISYM unset or > 0), which can "
+            "make the drift look artificially small. Option 7 (unsymmetrised "
+            "drift check) gives the raw drift.",
+        ))
+    print(f"\nFull detail for one structure: Optimisation -> Diagnostics. "
+          f"Written to {csv_path}.")
+    return rows
+
+
+def _print_table(rows, columns):
+    """Print ``rows`` (dicts) as an aligned table; ``columns`` are
+    ``(key, heading, "<" or ">")``."""
+    widths = [
+        max(len(heading), *(len(str(r[key])) for r in rows))
+        for key, heading, _ in columns
+    ]
+
+    def line(values):
+        return "  " + "  ".join(
+            f"{str(v):{align}{w}}"
+            for v, (_, _, align), w in zip(values, columns, widths)
+        ).rstrip()
+
+    print("\n" + line([heading for _, heading, _ in columns]))
+    for r in rows:
+        print(line([r[key] for key, _, _ in columns]))
+
+
+def unsym_overview(parent_dir):
+    """Where the ISYM=0 drift check stands for every optimised structure.
+
+    Returns ``{state: [optimisation folder, ...]}`` with the states of
+    :func:`opt_process.unsym_check_state` ("done", "running", "ready",
+    "unavailable"), for the optimisation each structure carries forward; None
+    when no optimised structures were found. Reads files only.
+    """
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        print(f"No completed optimisations found under {parent_dir}.")
+        return None
+    overview = {"done": [], "running": [], "ready": [], "unavailable": []}
+    for struct_dir in struct_dirs:
+        opt_dir = find_opt_final(struct_dir)
+        overview[opt_process.unsym_check_state(opt_dir)].append(opt_dir)
+    return overview
+
+
+UNSYM_CSV_NAME = "batch_unsym_drift.csv"
+
+
+def batch_unsym_check(parent_dir, overview, resources=None):
+    """Submit the missing ISYM=0 drift checks and tabulate the finished ones.
+
+    ``overview`` comes from :func:`unsym_overview`. With ``resources``, the
+    "ready" structures' checks are set up and submitted
+    (:func:`opt_process.submit_unsym_check`); without, they are left alone. The
+    finished checks are printed as a table of raw against symmetrised drift and
+    written to ``batch_unsym_drift.csv``. Returns the table rows.
+    """
+    if resources is not None and overview["ready"]:
+        submitted = 0
+        for opt_dir in progress(overview["ready"]):
+            say(f"Setting up the unsymmetrised check of {opt_dir}")
+            try:
+                submitted += opt_process.submit_unsym_check(opt_dir, resources)
+            except Exception as exc:
+                print(f"ERROR processing {opt_dir}: {_describe_exc(exc)}")
+        print(
+            f"\nSubmitted {submitted} of {len(overview['ready'])} unsymmetrised "
+            "checks. Run this option again once they finish to read them."
+        )
+
+    rows = []
+    for opt_dir in overview["done"]:
+        res = opt_process.unsym_results(opt_dir) or {}
+        raw, sym = res.get("drift"), res.get("sym_drift")
+        rows.append({
+            "structure": opt_dir.parent.name,
+            "max_force_raw": _fmt(res.get("max_force"), ".4f"),
+            "drift_raw": _fmt(raw, ".4f"),
+            "drift_sym": _fmt(sym, ".4f"),
+            "raw_over_sym": (
+                f"{raw / sym:.1f}" if raw is not None and sym else ""
+            ),
+        })
+    if rows:
+        _print_table(rows, [
+            ("structure", "structure", "<"),
+            ("max_force_raw", "max force (raw)", ">"),
+            ("drift_raw", "drift (raw)", ">"),
+            ("drift_sym", "drift (sym)", ">"),
+            ("raw_over_sym", "raw/sym", ">"),
+        ])
+        print("\n(eV/A; raw: the ISYM=0 static check, sym: the optimisation itself)")
+        print()
+        print(wrap(
+            "A raw drift much larger than the symmetrised one indicates FFT-grid "
+            "/ precision noise - raise PREC/ENCUT or set ADDGRID = .TRUE.",
+        ))
+        csv_path = Path(parent_dir) / UNSYM_CSV_NAME
+        with open(csv_path, "w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"\nWritten to {csv_path}.")
+    elif not overview["running"]:
+        print("\nNo finished unsymmetrised checks to read yet.")
+    if overview["running"]:
+        print(
+            f"\nStill queued or running: "
+            f"{', '.join(d.parent.name for d in overview['running'])}."
+        )
+    if overview["unavailable"]:
+        print(
+            "\nCannot be checked (inputs missing - see Optimisation -> "
+            f"Diagnostics): {', '.join(d.parent.name for d in overview['unavailable'])}."
+        )
+    return rows
+
+
+def batch_plot_trajectories(parent_dir):
+    """Plot the ionic energy trajectory of every structure's newest optimisation.
+
+    Covers crystals and gas molecules, finished or not (an unfinished one is
+    where a trajectory helps most: stalled, or oscillating). Each plot and its
+    CSV go into the optimisation folder (:func:`opt_process.plot_ionic_trajectory`).
+    Returns ``[(optimisation folder, pdf path or None)]``.
+    """
+    import contextlib
+    import io
+
+    opt_dirs = latest_optimisations(parent_dir)
+    if not opt_dirs:
+        print(f"No optimisation folders found under {parent_dir}.")
+        return []
+    results = []
+    for opt_dir in progress(opt_dirs):
+        say(f"Plotting {opt_dir}")
+        # the per-folder report is replaced by the summary below
+        quiet = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(quiet):
+                pdf = opt_process.plot_ionic_trajectory(opt_dir)
+        except Exception as exc:
+            print(f"ERROR processing {opt_dir}: {_describe_exc(exc)}")
+            pdf = None
+        results.append((opt_dir, pdf))
+
+    plotted = [(d, pdf) for d, pdf in results if pdf is not None]
+    print(f"\nPlotted {len(plotted)} of {len(results)} optimisations:")
+    for opt_dir, pdf in results:
+        where = pdf if pdf is not None else "no ionic steps to plot yet"
+        print(f"  {opt_display_name(opt_dir)}: {where}")
+    return results
 
 
 def _optimised_structure_dirs(parent_dir, include_superseded=False):
@@ -1200,11 +1607,13 @@ def _print_stability_table(rows, mesh):
                 seen.append(r["assessment"])
         for label in seen:
             note = phonopy_process.STABILITY_NOTES.get(label, "")
-            print(f"  {label}: {note}")
+            print()
+            print(wrap(f"{label}: {note}", "  - ", "    "))
         print(
-            "Run Phonopy -> Checks -> stability check on a structure for its full "
-            "explanation. " + phonopy_process.CONFIRM_ADVICE
+            "\nRun Phonopy -> Checks -> stability check on a structure for its full "
+            "explanation."
         )
+        print(f"\n{phonopy_process.CONFIRM_ADVICE}")
         followable = [
             r["structure"] for r in rows
             if r["assessment"] in phonopy_process.FOLLOWABLE_ASSESSMENTS
@@ -1341,14 +1750,14 @@ def batch_follow_soft_modes(
         )
         if exclude_original:
             print(
-                "The originals are marked as superseded, so the later batch stages "
+                "\nThe originals are marked as superseded, so the later batch stages "
                 "(BORN, phono3py, QHA, analysis) skip them and run on the distorted "
                 "structures instead. Batch phonons -> Superseded structures lists "
                 "them and can bring them back."
             )
         if outside:
             print(
-                f"NOTE: {len(outside)} of them sit outside {root} (it was a single "
+                f"\nNOTE: {len(outside)} of them sit outside {root} (it was a single "
                 "structure's folder), so point the batch steps at its parent folder."
             )
     return rows

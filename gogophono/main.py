@@ -50,6 +50,7 @@ from gogophono.optimisation.opt_process import (
     check_opt_results,
     relaxation_sanity_check,
     unsym_force_check,
+    unsym_check_state,
     restart_optimisation,
     plot_ionic_trajectory,
 )
@@ -224,6 +225,37 @@ def get_stability_mesh():
             print("Invalid input. Enter one or three numbers greater than zero.")
             continue
         return tuple(values * 3) if len(values) == 1 else tuple(values)
+
+
+def _pick_numbered(count, prompt):
+    """Ask which entries of a numbered list (1..count) to act on.
+
+    Accepts "all", numbers and ranges such as "1,3" or "2-4", or a blank line
+    for none; asks again on anything else. Returns 0-based indices, sorted.
+    """
+    while True:
+        text = ask(prompt).strip().lower()
+        if not text:
+            return []
+        if text == "all":
+            return list(range(count))
+        picked = set()
+        try:
+            for part in text.replace(" ", "").split(","):
+                if not part:
+                    continue
+                if "-" in part:
+                    lo, hi = (int(x) for x in part.split("-", 1))
+                    picked.update(range(lo, hi + 1))
+                else:
+                    picked.add(int(part))
+        except ValueError:
+            print("Enter numbers from the list (e.g. 1,3 or 2-4), 'all', or a blank line.")
+            continue
+        if not picked or min(picked) < 1 or max(picked) > count:
+            print(f"Numbers must be between 1 and {count}.")
+            continue
+        return sorted(i - 1 for i in picked)
 
 
 # loop for user confirmation
@@ -437,14 +469,14 @@ def optimisation_diagnostics_menu():
                 case "2":
                     # this is a two-step check: submit an ISYM=0 static run, then read
                     # its raw drift once it finishes. Only prompt for job resources on
-                    # the submit step - if the run folder already exists we are either
-                    # reading results or waiting, and no submission is needed.
-                    unsym_outcar = Path(opt_path) / "unsym_check" / "OUTCAR"
-                    if unsym_outcar.is_file():
-                        unsym_force_check(opt_path)
-                    else:
+                    # the submit step - once submitted we are either reading results
+                    # or waiting (a queued check has no OUTCAR yet), so no submission
+                    # is needed.
+                    if unsym_check_state(opt_path) == "ready":
                         resources = prompt_job_resources()
                         unsym_force_check(opt_path, resources)
+                    else:
+                        unsym_force_check(opt_path)
                     pause()
                 case "3":
                     plot_ionic_trajectory(opt_path)
@@ -943,7 +975,7 @@ def phonopy_checks_menu(opt_path):
                             / "convergence_inherited.json"
                         ).is_file()
                         print(
-                            "Next: run the new folder through "
+                            "\nNext: run the new folder through "
                             + ("optimisation" if inherited else "convergence, optimisation")
                             + " and phonons as a new structure, then check its "
                             "stability again."
@@ -1079,7 +1111,7 @@ def phono3py_force_menu(opt_path, dry_run=False):
                     allow_unstable = False
                     if not stable:
                         allow_unstable = get_confirm(
-                            "Create the displacements anyway (e.g. a high-symmetry "
+                            "\nCreate the displacements anyway (e.g. a high-symmetry "
                             "phase studied on purpose)? (y/n): "
                         )
                         if not allow_unstable:
@@ -1901,6 +1933,11 @@ def workflow_optimisation_menu():
         section("Gas-phase molecules (lattice-energy references)")
         item("3. Batch gas conformer calculation")
         item("4. Batch reoptimisation of gas conformers")
+        section("Recovery & diagnostics")
+        item("5. Restart stalled optimisations (continue from CONTCAR)")
+        item("6. Relaxation sanity check (forces, drift, cell change)")
+        item("7. Unsymmetrised force / drift check (ISYM=0 static: submit, then read)")
+        item("8. Plot ionic convergence trajectories")
         item("\nq. Back to workflow menu")
         choice = menu_choice("\nChoose an option: ")
 
@@ -2037,6 +2074,85 @@ def workflow_optimisation_menu():
                         incar_value_change,
                         resources,
                     )
+                    pause()
+                case "5":
+                    parent_dir = get_valid_dir("Parent dir containing the optimisations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    rows = workflow.unfinished_optimisations(parent_dir)
+                    if not rows:
+                        print(
+                            f"No unfinished optimisations under '{parent_dir}': each "
+                            "structure's newest optimisation has finished (POSCAR.Opt) "
+                            "or has not written a geometry (CONTCAR) to continue from."
+                        )
+                        pause()
+                        continue
+                    print(f"Unfinished optimisations under {parent_dir}:\n")
+                    workflow.print_unfinished_optimisations(rows)
+                    print()
+                    print(output.wrap(
+                        "gogophono cannot see the queue, so check these have stopped "
+                        "(walltime or memory kill) before restarting them - a job "
+                        "that is still running would end up optimising the same "
+                        "structure twice. A long time since the last output usually "
+                        "means it has stopped."
+                    ))
+                    picked = _pick_numbered(
+                        len(rows),
+                        "\nRestart which? Numbers (e.g. 1,3 or 2-4), 'all', or "
+                        "blank for none: ",
+                    )
+                    if not picked:
+                        print("Nothing restarted.")
+                        pause()
+                        continue
+                    resources = prompt_job_resources()
+                    workflow.batch_restart_optimisations(
+                        [rows[i]["opt_dir"] for i in picked], resources
+                    )
+                    pause()
+                case "6":
+                    parent_dir = get_valid_dir("Parent dir containing the optimisations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    workflow.batch_relaxation_check(parent_dir)
+                    pause()
+                case "7":
+                    # two-step like the single-structure check: submit the ISYM=0
+                    # static runs not done yet, read the finished ones
+                    parent_dir = get_valid_dir("Parent dir containing the optimisations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    overview = workflow.unsym_overview(parent_dir)
+                    if overview is None:
+                        pause()
+                        continue
+                    resources = None
+                    ready = overview["ready"]
+                    if ready:
+                        print(
+                            f"Not checked yet ({len(ready)}): "
+                            + ", ".join(d.parent.name for d in ready)
+                        )
+                        print(output.wrap(
+                            "The check is one ISYM=0 static VASP run per structure on "
+                            "its relaxed geometry: submitted now, read the next time "
+                            "this option is run."
+                        ))
+                        if get_confirm(f"\nSubmit the {len(ready)} check(s)? (y/n): "):
+                            resources = prompt_job_resources()
+                    workflow.batch_unsym_check(parent_dir, overview, resources)
+                    pause()
+                case "8":
+                    parent_dir = get_valid_dir("Parent dir containing the optimisations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    workflow.batch_plot_trajectories(parent_dir)
                     pause()
                 case "q":
                     break
