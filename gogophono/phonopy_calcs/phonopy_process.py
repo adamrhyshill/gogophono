@@ -137,10 +137,14 @@ def _run_displacements(cwd, dim_str):
     return _run_phonopy_setup(cwd, args, "create displaced supercells")
 
 
-def phonopy_setup(disp_values, opt_folder_path, exists, manual_params=None):
+def phonopy_setup(
+    disp_values, opt_folder_path, exists, manual_params=None, poscar_path=None
+):
     # manual_params is only used on the risky no-optimisation path: a tuple
     # (encut, [ka, kb, kc]) of an un-converged ENCUT and unit-cell KPOINTS mesh
     # supplied by the user. None means the caller has not opted into that path.
+    # poscar_path is that path's structure; the menu asks for it before
+    # anything is written, and left as None it is asked for here.
     if not _valid_disp_values(disp_values):
         return
 
@@ -192,8 +196,9 @@ def phonopy_setup(disp_values, opt_folder_path, exists, manual_params=None):
         vp.write_k_points(phon_kpoints_path, phon_kpoints, "KPOINTS")
 
     else:
-        print("Choose own POSCAR - risky if not optimised")
-        poscar_path = get_file_path("POSCAR for phonopy calc")
+        if poscar_path is None:
+            print("Choose own POSCAR - risky if not optimised")
+            poscar_path = get_file_path("POSCAR for phonopy calc")
         if not validate_file(poscar_path):
             print("POSCAR does not exist. Phonopy setup cannot continue.")
             return
@@ -301,7 +306,7 @@ def supercell_for_target_length(poscar_path, target_length):
     return [max(1, math.ceil(target_length / length)) for length in lengths]
 
 
-def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5):
+def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5, poscar_path=None):
     """Reduce the optimised cell to its primitive cell using phonopy.
 
     Runs ``phonopy --symmetry`` in the phonopy calc folder. That writes
@@ -309,6 +314,10 @@ def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5):
     conventional cell) and prints the detected space group. This should be run
     before creating displaced supercells so the primitive cell / PRIMITIVE_AXIS
     is known when mapping the supercell back.
+
+    Without an optimisation, ``poscar_path`` is the structure to analyse (the
+    menu asks for it before anything is written); left as None it is asked for
+    here when the phonopy folder has no POSCAR yet.
 
     Returns the path to the written PPOSCAR, or None on failure.
     """
@@ -325,8 +334,9 @@ def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5):
         opt_poscar_path = Path(opt_folder_path / "POSCAR.Opt")
         shutil.copy(opt_poscar_path, phon_poscar_path)
     elif not phon_poscar_path.exists():
-        print("Choose own POSCAR - risky if not optimised")
-        poscar_path = get_file_path("POSCAR to reduce to primitive")
+        if poscar_path is None:
+            print("Choose own POSCAR - risky if not optimised")
+            poscar_path = get_file_path("POSCAR to reduce to primitive")
         if validate_file(poscar_path):
             shutil.copy(poscar_path, phon_poscar_path)
         else:

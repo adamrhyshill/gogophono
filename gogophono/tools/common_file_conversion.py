@@ -10,6 +10,7 @@ from gogophono.tools.file_search import find_files
 
 from gogophono.io_menu.file_validation import get_file_path
 from gogophono.io_menu.output import say, progress
+from gogophono.io_menu.prompts import ask
 
 ## script to convert between common filetypes using ASE
 ## intended to copy code into ichor for new options
@@ -255,7 +256,7 @@ def parse_formats():
     print("Accepted formats are: ", write_format)
     while not correct_response:
         try:
-            chosen_format = input("\nPlease select an output file format: ").lower()
+            chosen_format = ask("\nPlease select an output file format: ").lower()
             # if it's in the file list - accept and set the extension correctly
             if chosen_format in write_format:
                 print("\n" + "Supported format selected.")
@@ -898,7 +899,7 @@ def add_hydrogens_to_cif(cif_path, out_path=None, symmetrise=False):
 def _confirm(prompt):
     """Minimal y/n prompt (kept local to avoid importing the menu layer)."""
     while True:
-        response = input(prompt).strip().lower()
+        response = ask(prompt).strip().lower()
         if response == "y":
             return True
         if response == "n":
@@ -906,14 +907,20 @@ def _confirm(prompt):
         print("Invalid input. Please enter 'y' or 'n'.")
 
 
-def cif_convert(input_path, interactive=False):
+def cif_convert(input_path, interactive=False, add_hydrogens=None):
     say("Creating POSCAR from CIF with pymatgen")
     input_path = Path(input_path)
     # flag CIFs that look like they are missing hydrogens; in interactive mode
     # offer to add them programmatically and convert the fixed CIF instead.
+    # A caller that already asked (to keep all its questions before any file
+    # is written) passes the answer as add_hydrogens instead.
     if cif_missing_hydrogens(input_path):
-        warn_missing_hydrogens(input_path)
-        if interactive and _confirm("Add hydrogens programmatically now? (y/n): "):
+        if add_hydrogens is None:
+            warn_missing_hydrogens(input_path)
+            add_hydrogens = interactive and _confirm(
+                "Add hydrogens programmatically now? (y/n): "
+            )
+        if add_hydrogens:
             fixed = add_hydrogens_to_cif(input_path)
             if fixed:
                 input_path = Path(fixed)

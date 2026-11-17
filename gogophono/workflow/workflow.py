@@ -129,12 +129,19 @@ def _describe_exc(exc):
 
 
 def cif_convert_batch(CIF_dir):
+    """Convert every new CIF under ``CIF_dir`` into a structure folder + POSCAR.
+
+    Returns what this call created - each new structure folder, or the POSCAR
+    written into an existing one - so the menu can remove them again if the
+    user cancels before anything is submitted.
+    """
     # search for cifs
     say("scanning all CIFs")
     root = _search_root(CIF_dir)
     file_list = find_files(root, "cif")
+    created = []
     if not file_list:
-        return
+        return created
 
     success = already = 0
     skipped = []
@@ -175,6 +182,7 @@ def cif_convert_batch(CIF_dir):
         say(f"Running path {src}")
         # path to copy cif into its own folder
         dest_name = dir_path / src.name
+        new_dir = not dir_path.exists()
         try:
             os.makedirs(dir_path, exist_ok=True)
             # copy the cif that was actually found (not a reconstructed path)
@@ -188,6 +196,7 @@ def cif_convert_batch(CIF_dir):
             if not (dir_path / "POSCAR").exists():
                 raise ValueError("no POSCAR was produced from the CIF")
             success += 1
+            created.append(dir_path if new_dir else dir_path / "POSCAR")
         except Exception as exc:
             skipped.append(src.name)
             print(f"ERROR processing {src}: {_describe_exc(exc)}")
@@ -215,6 +224,7 @@ def cif_convert_batch(CIF_dir):
         print(
             f"Skipped (unreadable, left out of later steps): {', '.join(skipped)}"
         )
+    return created
 
 
 def POSCAR_convert_batch(POSCAR_dir, resources, poscars=None):

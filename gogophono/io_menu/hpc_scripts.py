@@ -6,6 +6,7 @@ import sys
 import subprocess as sp
 from gogophono.io_menu.config import get_config, get_system_name
 from gogophono.io_menu.output import say
+from gogophono.io_menu.prompts import ask
 import re
 
 
@@ -326,7 +327,7 @@ def prompt_job_resources():
     # the same walltime for every run
     while True:
         auto = (
-            input("Auto-configure job resources (cores, nodes, walltime)? (Y/n): ")
+            ask("Auto-configure job resources (cores, nodes, walltime)? (Y/n): ")
             .strip()
             .lower()
         )
@@ -339,14 +340,14 @@ def prompt_job_resources():
 
     # --- walltime ---
     while True:
-        walltime = input("Enter walltime (HH:MM:SS or D-HH:MM:SS): ").strip()
+        walltime = ask("Enter walltime (HH:MM:SS or D-HH:MM:SS): ").strip()
         if validate_walltime(walltime):
             break
         print("Invalid format. Examples: 02:00:00 or 1-12:00:00")
 
     # --- cores ---
     while True:
-        cores = input("Enter number of cores: ").strip()
+        cores = ask("Enter number of cores: ").strip()
         if cores.isdigit() and int(cores) > 0:
             cores = int(cores)
             break
@@ -354,7 +355,7 @@ def prompt_job_resources():
 
     # --- nodes ---
     while True:
-        nodes = input("Enter number of nodes: ").strip()
+        nodes = ask("Enter number of nodes: ").strip()
         if nodes.isdigit() and int(nodes) > 0:
             nodes = int(nodes)
             break

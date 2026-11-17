@@ -72,7 +72,11 @@ def opt_setup(
     override,
     exists,
     resources=hpc.JobResources(12, "1-0", 1),
+    poscar_path=None,
 ):
+    # poscar_path: the POSCAR to use when there is no convergence folder to
+    # copy one from (override without an existing convergence). The menu asks
+    # for it up front; left as None it is asked for here, as before.
     # template directory for scripts to copy
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
 
@@ -111,8 +115,9 @@ def opt_setup(
     if override:
         # new POSCAR file needs to be defined because the program doesn't know where it is
         if not exists:
-            print("User inputs chosen, a POSCAR is needed for atom positions.")
-            poscar_path = fv.get_file_path("POSCAR for optimisation calc")
+            if poscar_path is None:
+                print("User inputs chosen, a POSCAR is needed for atom positions.")
+                poscar_path = fv.get_file_path("POSCAR for optimisation calc")
             if fv.validate_file(poscar_path):
                 shutil.copy(poscar_path, opt_folder_path / "POSCAR")
                 new_poscar_path = Path(opt_folder_path / "POSCAR")
