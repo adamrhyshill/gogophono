@@ -2,11 +2,11 @@ import os
 from pathlib import Path
 
 ## internal functions
-# every question goes through ask(): Esc (or Ctrl+C) raises Cancelled, which
-# the `with cancellable():` around each menu's options turns into "back to
-# this menu". Options ask all their questions before changing anything.
+# every question goes through ask(): Esc raises Cancelled, which the
+# `with cancellable():` around each menu's options turns into "back to this
+# menu"; Ctrl+C raises Quit, which leaves the program from any depth (see
+# main()). Options ask all their questions before changing anything.
 from gogophono.io_menu.prompts import (
-    Cancelled,
     ask,
     pause,
     clear_screen,
@@ -2994,6 +2994,8 @@ def main_menu():
 def main():
     try:
         main_menu()
-    except Cancelled:
-        # Ctrl+C at the main menu
+    except KeyboardInterrupt:
+        # Ctrl+C: at a question anywhere in the menus (prompts.Quit, after the
+        # current option's changes were reversed), or while an option was
+        # running - either way, leave without a traceback
         print("\nExiting program.")

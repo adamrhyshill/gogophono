@@ -1,9 +1,11 @@
 """Menu prompts: clearing the menu once an option is chosen, and backing out
-of an option with Esc / Ctrl+C (Cancelled) without leaving anything behind.
+of an option with Esc (Cancelled) without leaving anything behind, and
+quitting from anywhere with Ctrl+C (Quit).
 
 prompt_toolkit is switched off so every question goes through input(), which
-is replaced with a scripted list of answers. A KeyboardInterrupt in that list
-stands in for the cancel key (Esc and Ctrl+C both raise Cancelled).
+is replaced with a scripted list of answers. Exceptions in that list are
+raised instead: Cancelled stands in for Esc (prompt_toolkit raises it from the
+key binding, which input() has none of), KeyboardInterrupt for Ctrl+C.
 """
 
 import io
@@ -57,20 +59,21 @@ class PromptTestCase(unittest.TestCase):
 
 
 class AskTests(PromptTestCase):
-    def test_ctrl_c_raises_cancelled(self):
+    def test_ctrl_c_raises_quit(self):
         self.answer(KeyboardInterrupt())
-        with self.assertRaises(prompts.Cancelled) as caught:
+        with self.assertRaises(prompts.Quit):
             prompts.ask("Question: ")
-        self.assertTrue(caught.exception.interrupt)
 
     def test_cancelled_is_not_swallowed_by_except_exception(self):
         # the batch loops catch Exception per structure and carry on; a cancel
         # must get past them
         self.assertFalse(issubclass(prompts.Cancelled, Exception))
 
-    def test_cancel_at_pause_just_continues(self):
-        self.answer(KeyboardInterrupt())
+    def test_esc_at_pause_just_continues_but_ctrl_c_quits(self):
+        self.answer(prompts.Cancelled(), KeyboardInterrupt())
         prompts.pause()  # no exception
+        with self.assertRaises(prompts.Quit):
+            prompts.pause()
 
 
 class MenuChoiceTests(PromptTestCase):
@@ -95,18 +98,17 @@ class MenuChoiceTests(PromptTestCase):
         self.assertEqual(prompts.menu_choice("Choose: "), "9")
         self.clear.assert_not_called()
 
-    def test_cancel_key_at_a_menu_goes_back(self):
+    def test_esc_at_a_menu_goes_back_and_ctrl_c_quits(self):
         self._menu()
-        self.answer(KeyboardInterrupt())
+        self.answer(prompts.Cancelled(), KeyboardInterrupt())
         self.assertEqual(prompts.menu_choice("Choose: "), "q")
+        with self.assertRaises(prompts.Quit):
+            prompts.menu_choice("Choose: ")
 
-    def test_top_level_menu_redraws_on_esc_and_quits_on_ctrl_c(self):
+    def test_top_level_menu_redraws_on_esc(self):
         self._menu()
-        with mock.patch.object(prompts, "ask", side_effect=prompts.Cancelled()):
-            self.assertEqual(prompts.menu_choice("Choose: ", back=None), "")
-        self.answer(KeyboardInterrupt())
-        with self.assertRaises(prompts.Cancelled):
-            prompts.menu_choice("Choose: ", back=None)
+        self.answer(prompts.Cancelled())
+        self.assertEqual(prompts.menu_choice("Choose: ", back=None), "")
 
 
 class CancellableTests(PromptTestCase):
@@ -151,6 +153,26 @@ class CancellableTests(PromptTestCase):
         self.assertFalse(inner.exists())
         self.assertTrue(outer.exists())
 
+    def test_quit_at_a_question_reverses_then_carries_on_up(self):
+        made = self.tmp / "POSCAR"
+        made.write_text("x")
+        with self.assertRaises(prompts.Quit):
+            with prompts.cancellable():
+                prompts.undo_created([made])
+                raise prompts.Quit()
+        self.assertFalse(made.exists())
+        self.assertIn("Quitting - reversing", self.out.getvalue())
+
+    def test_ctrl_c_while_running_undoes_nothing(self):
+        # mid-run, a folder the option made may already have a job queued
+        made = self.tmp / "POSCAR"
+        made.write_text("x")
+        with self.assertRaises(KeyboardInterrupt):
+            with prompts.cancellable():
+                prompts.undo_created([made])
+                raise KeyboardInterrupt()
+        self.assertTrue(made.exists())
+
     def test_on_cancel_outside_a_menu_is_a_no_op(self):
         prompts.on_cancel(lambda: self.fail("should not run"), "nothing")
 
@@ -177,7 +199,7 @@ class MenuCancelTests(PromptTestCase):
             self.answer(
                 "1",  # set up & submit convergence tests
                 str(self.tmp),  # folder of CIFs
-                KeyboardInterrupt(),  # cancel at the job-resource question
+                prompts.Cancelled(),  # Esc at the job-resource question
                 "",  # pause after the undo report
                 "q",  # back out of the menu
             )
@@ -195,12 +217,33 @@ class MenuCancelTests(PromptTestCase):
             self.answer(
                 "1",  # set up convergence calculation
                 str(cif),
-                KeyboardInterrupt(),  # cancel at the job-resource question
+                prompts.Cancelled(),  # Esc at the job-resource question
                 "q",
             )
             main.convergence_menu()
         setup.assert_not_called()
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["MgO.cif"])
+
+    def test_ctrl_c_deep_in_the_menus_exits_the_program(self):
+        (self.tmp / "foo.cif").write_text("data_foo\n")
+
+        def fake_conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
+            Path(file_path).with_name("POSCAR").write_text("POSCAR\n")
+
+        with mock.patch.object(
+            common_file_conversion, "conversion", fake_conversion
+        ), mock.patch.object(main.output, "set_silent"):
+            self.answer(
+                "w",  # workflow menu
+                "1",  # batch convergence
+                "1",  # set up & submit convergence tests
+                str(self.tmp),
+                KeyboardInterrupt(),  # Ctrl+C at the job-resource question
+            )
+            main.main()  # returns: no traceback, no menus left to back out of
+        self.assertIn("Exiting program.", self.out.getvalue())
+        # the converted structure was reversed on the way out
+        self.assertFalse((self.tmp / "foo").exists())
 
     def test_batch_threshold_settings_survive_a_cancel(self):
         calc = mock.Mock()
@@ -212,7 +255,7 @@ class MenuCancelTests(PromptTestCase):
                 "y",  # override the k-point threshold
                 "5",
                 "y",  # override the cutoff threshold...
-                KeyboardInterrupt(),  # ...then cancel instead of giving it
+                prompts.Cancelled(),  # ...then Esc instead of giving it
                 "2",  # run again, taking the remembered settings
                 str(self.tmp),
                 "y",
