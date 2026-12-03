@@ -176,6 +176,15 @@ and Python executable with its modules and launch command, the job environment,
 to executables and `pot_dir` are marked `[found]` or `[NOT FOUND on this
 machine]`. It only reads the file and never changes it.
 
+The VASP input templates (`~/.config/gogophono/templates/vasp_inputs/INCAR_*`)
+work the same way: any template you are missing is copied in at startup, but
+your existing copies are never overwritten. **Tools → Refresh my templates from
+the packaged versions** lists the templates that differ from the packaged ones,
+shows the differences, and replaces the ones you pick (by number, or `all`).
+Your current copies are saved first under
+`~/.config/gogophono/templates/backups/<date>-<time>/`. Templates of your own
+that the package does not ship are left alone.
+
 User-editable INCAR templates are copied to
 `~/.config/gogophono/templates/vasp_inputs/` the same way. Edit them there.
 

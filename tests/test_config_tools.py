@@ -125,6 +125,106 @@ class RestoreTests(ConfigToolsTestCase):
                 self.assertEqual(is_default, restored)
 
 
+class TemplateRefreshTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        home = mock.patch("pathlib.Path.home", return_value=Path(self.tmp.name))
+        home.start()
+        self.addCleanup(home.stop)
+        self.user_dir = Path(self.tmp.name) / ".config" / "gogophono" / "templates" / "vasp_inputs"
+        self.packaged = sorted(
+            f.name for f in ct.packaged_template_dir().iterdir() if f.is_file()
+        )
+
+    def _edit(self, name, extra="ENCUT = 999\n"):
+        path = self.user_dir / name
+        path.write_text(path.read_text(encoding="utf-8") + extra, encoding="utf-8")
+
+    def test_fresh_copies_all_match(self):
+        status = ct.template_status()
+        self.assertEqual(status.user_dir, self.user_dir)
+        self.assertEqual(status.same, self.packaged)
+        self.assertEqual(status.differs, [])
+
+    def test_line_endings_alone_do_not_count_as_a_difference(self):
+        ct.template_status()
+        name = self.packaged[0]
+        path = self.user_dir / name
+        path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+        self.assertNotIn(name, ct.template_status().differs)
+
+    def test_edited_and_custom_templates_are_reported(self):
+        ct.template_status()
+        self._edit("INCAR_phon_mat")
+        (self.user_dir / "INCAR_my_own").write_text("ISMEAR = 0\n", encoding="utf-8")
+        status = ct.template_status()
+        self.assertEqual(status.differs, ["INCAR_phon_mat"])
+        self.assertEqual(status.custom, ["INCAR_my_own"])
+        diff = ct.template_diff("INCAR_phon_mat", self.user_dir)
+        self.assertIn("-ENCUT = 999", diff)
+
+    def test_refresh_backs_up_then_replaces_only_the_chosen(self):
+        ct.template_status()
+        self._edit("INCAR_phon_mat")
+        self._edit("INCAR_opt_mat")
+        edited_phon = (self.user_dir / "INCAR_phon_mat").read_text(encoding="utf-8")
+        backup = ct.refresh_templates(["INCAR_phon_mat"], self.user_dir)
+
+        self.assertEqual(ct.template_status().differs, ["INCAR_opt_mat"])
+        self.assertEqual((backup / "INCAR_phon_mat").read_text(encoding="utf-8"), edited_phon)
+        self.assertFalse((backup / "INCAR_opt_mat").exists())
+        # backups live outside the template folder, so they are never read as templates
+        self.assertNotEqual(backup.parent, self.user_dir)
+        self.assertNotIn(backup.name, [f.name for f in self.user_dir.iterdir()])
+
+    def test_repeated_refreshes_never_share_a_backup(self):
+        ct.template_status()
+        self._edit("INCAR_phon_mat")
+        first = ct.refresh_templates(["INCAR_phon_mat"], self.user_dir)
+        self._edit("INCAR_phon_mat")
+        second = ct.refresh_templates(["INCAR_phon_mat"], self.user_dir)
+        self.assertNotEqual(first, second)
+
+    def test_choice_parsing(self):
+        import gogophono.main as main
+
+        names = ["A", "B", "C"]
+        self.assertEqual(main._parse_template_choice("all", names), names)
+        self.assertEqual(main._parse_template_choice("3, 1 3", names), ["C", "A"])
+        for bad in ("0", "4", "x", "1 x"):
+            with self.subTest(answer=bad):
+                self.assertIsNone(main._parse_template_choice(bad, names))
+
+    def test_menu_refreshes_the_picked_template(self):
+        import gogophono.main as main
+
+        ct.template_status()
+        self._edit("INCAR_phon_mat")
+        self._edit("INCAR_opt_mat")
+        out = io.StringIO()
+        # an invalid answer is asked again; then pick only INCAR_phon_mat
+        differs = ct.template_status().differs
+        pick = str(differs.index("INCAR_phon_mat") + 1)
+        with mock.patch.object(main, "ask", side_effect=["9", pick]), \
+                mock.patch("sys.stdout", out):
+            main.refresh_templates_menu()
+        self.assertIn("-ENCUT = 999", out.getvalue())
+        self.assertIn("Refreshed: INCAR_phon_mat", out.getvalue())
+        self.assertEqual(ct.template_status().differs, ["INCAR_opt_mat"])
+
+    def test_menu_cancel_changes_nothing(self):
+        import gogophono.main as main
+
+        ct.template_status()
+        self._edit("INCAR_phon_mat")
+        with mock.patch.object(main, "ask", return_value=""), \
+                mock.patch("sys.stdout", io.StringIO()):
+            main.refresh_templates_menu()
+        self.assertEqual(ct.template_status().differs, ["INCAR_phon_mat"])
+        self.assertFalse((self.user_dir.parent / "backups").exists())
+
+
 class SettingsSummaryTestCase(unittest.TestCase):
     def setUp(self):
         self.defaults = yaml.safe_load(ct.default_config_path().read_text(encoding="utf-8"))

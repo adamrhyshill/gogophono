@@ -1804,6 +1804,8 @@ def tools_menu():
         item("7. Add new options to my config, keeping my settings")
         item("8. Restore my config to the defaults")
         item("9. Show my current settings (system, VASP, POTCARs)")
+        section("VASP input templates (INCAR_*)")
+        item("10. Refresh my templates from the packaged versions")
         item("\nq. Return to main menu")
         choice = menu_choice("\nChoose a tools menu option: ")
 
@@ -1865,6 +1867,9 @@ def tools_menu():
                     pause()
                 case "9":
                     show_settings_menu()
+                    pause()
+                case "10":
+                    refresh_templates_menu()
                     pause()
                 case "q":
                     break
@@ -1963,6 +1968,70 @@ def show_settings_menu():
     print(
         "\nThese are the settings this session started with: your file laid over "
         "the packaged defaults. Edits to the file apply when gogophono restarts."
+    )
+
+
+def _parse_template_choice(answer, names):
+    """Names picked by 'all' or by numbers such as '1 3' / '1,3'; None if invalid."""
+    answer = answer.strip().lower()
+    if answer == "all":
+        return list(names)
+    picked = []
+    for token in answer.replace(",", " ").split():
+        if not token.isdigit() or not 1 <= int(token) <= len(names):
+            return None
+        name = names[int(token) - 1]
+        if name not in picked:
+            picked.append(name)
+    return picked or None
+
+
+def refresh_templates_menu(diff_limit=40):
+    """Show which VASP templates differ from the packaged ones; replace chosen ones."""
+    status = config_tools.template_status()
+    print(f"VASP input templates: {status.user_dir}")
+    if status.custom:
+        print(
+            "Your own templates (not in the package, left alone): "
+            + ", ".join(status.custom)
+        )
+    if not status.differs:
+        print(
+            f"\nAll {len(status.same)} packaged templates match your copies - "
+            "nothing to refresh."
+        )
+        return
+    if status.same:
+        print(f"Already up to date: {', '.join(status.same)}")
+    print("\nTemplates that differ from the packaged version ('-' yours, '+' packaged):")
+    for number, name in enumerate(status.differs, 1):
+        print(f"\n{number}. {name}")
+        diff = config_tools.template_diff(name, status.user_dir)[2:]  # drop file headers
+        for line in diff[:diff_limit]:
+            print(f"    {line}")
+        if len(diff) > diff_limit:
+            print(f"    ... {len(diff) - diff_limit} more diff lines")
+    print(
+        "\nA difference may be an update to gogophono or an edit you made. "
+        "Refreshing replaces your copy with the packaged one; your current copy "
+        "is backed up first."
+    )
+    while True:
+        answer = ask(
+            "Templates to refresh - numbers (e.g. 1 3), 'all', or Enter to cancel: "
+        )
+        if not answer.strip():
+            print("Nothing refreshed - your templates are unchanged.")
+            return
+        chosen = _parse_template_choice(answer, status.differs)
+        if chosen is not None:
+            break
+        print(f"Please enter numbers from 1 to {len(status.differs)}, or 'all'.")
+    backup = config_tools.refresh_templates(chosen, status.user_dir)
+    print(
+        f"Refreshed: {', '.join(chosen)}\n"
+        f"Your previous copies are saved in {backup}\n"
+        "Calculations set up from now on use the refreshed templates."
     )
 
 

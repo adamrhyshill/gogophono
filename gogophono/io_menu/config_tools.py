@@ -1,6 +1,10 @@
-"""Maintain the user's workflow_config.yaml: bring it up to date, or reset it.
+"""Maintain the user's workflow_config.yaml and VASP input templates.
 
-The user's copy (``~/.config/gogophono/workflow_config.yaml``) is made once and
+For the VASP templates, :func:`template_status` / :func:`refresh_templates`
+compare the user's copies with the packaged ones and replace chosen copies,
+backing them up first.
+
+For workflow_config.yaml, the user's copy (``~/.config/gogophono/workflow_config.yaml``) is made once and
 never rewritten by gogophono itself. At run time
 :func:`gogophono.io_menu.config.load_workflow_config` lays it over the packaged
 defaults, so new settings already work - but the file itself never shows them.
@@ -17,14 +21,17 @@ Both back the old file up first, next to it, as
 ``workflow_config.yaml.bak-<date>-<time>``.
 """
 
+import difflib
 import io
 import shutil
 from dataclasses import dataclass, field
 from datetime import datetime
+from importlib.resources import files
 from pathlib import Path
 
 import yaml
 
+from gogophono.io_menu import config as _user_config
 from gogophono.io_menu.config import (
     _merge_defaults,
     ensure_user_workflow_config,
@@ -197,6 +204,83 @@ def apply_update(plan):
 
 def format_path(path):
     return ".".join(str(part) for part in path)
+
+
+# --- VASP input templates ---------------------------------------------------
+
+@dataclass
+class TemplateStatus:
+    """How the user's VASP input templates compare with the packaged ones."""
+
+    user_dir: Path
+    differs: list = field(default_factory=list)  # names whose content differs
+    same: list = field(default_factory=list)  # names identical to the package
+    custom: list = field(default_factory=list)  # user files the package lacks
+
+
+def packaged_template_dir():
+    """The packaged VASP input templates."""
+    return files("gogophono") / "templates" / "vasp_inputs"
+
+
+def _template_text(path):
+    # compare content, not line endings or a missing final newline
+    return path.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n").rstrip("\n")
+
+
+def template_status():
+    """Compare ``~/.config/gogophono/templates/vasp_inputs`` with the package.
+
+    Missing templates are copied in first (as at startup), so every packaged
+    template is either the same or differs.
+    """
+    # looked up at call time, so a patched or reloaded config module is honoured
+    user_dir = _user_config.ensure_user_templates()
+    status = TemplateStatus(user_dir=user_dir)
+    packaged = {f.name: f for f in packaged_template_dir().iterdir() if f.is_file()}
+    for name in sorted(packaged):
+        bucket = status.same if (
+            _template_text(user_dir / name) == _template_text(packaged[name])
+        ) else status.differs
+        bucket.append(name)
+    status.custom = sorted(
+        f.name for f in user_dir.iterdir() if f.is_file() and f.name not in packaged
+    )
+    return status
+
+
+def template_diff(name, user_dir):
+    """Unified diff of one template: '-' lines are yours, '+' the packaged ones."""
+    yours = _template_text(Path(user_dir) / name).splitlines()
+    packaged = _template_text(packaged_template_dir() / name).splitlines()
+    return list(difflib.unified_diff(
+        yours, packaged, fromfile=f"{name} (yours)", tofile=f"{name} (packaged)",
+        lineterm="", n=1,
+    ))
+
+
+def refresh_templates(names, user_dir):
+    """Replace the named templates with the packaged ones; return the backup dir.
+
+    The current copies are saved first to
+    ``~/.config/gogophono/templates/backups/<date>-<time>/`` - outside the
+    template folder, so the backups are never picked up as templates.
+    """
+    user_dir = Path(user_dir)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_dir = user_dir.parent / "backups" / stamp
+    count = 2
+    while backup_dir.exists():
+        backup_dir = user_dir.parent / "backups" / f"{stamp}-{count}"
+        count += 1
+    backup_dir.mkdir(parents=True)
+    packaged = packaged_template_dir()
+    for name in names:
+        current = user_dir / name
+        if current.exists():
+            shutil.copy2(current, backup_dir / name)
+        (user_dir / name).write_bytes((packaged / name).read_bytes())
+    return backup_dir
 
 
 # --- settings summary -------------------------------------------------------
