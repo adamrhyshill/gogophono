@@ -5,3 +5,6 @@ __pycache__/
 build/
 dist/
 *.egg
+
+# Local 16 GB SrTiO3 reference run (not for the repo)
+gogophono/examples/full_manual_example/
