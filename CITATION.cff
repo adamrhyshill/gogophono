@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use gogophono in your research, please cite it as below."
+title: "gogophono"
+abstract: >-
+  An interactive command-line tool for setting up, submitting and analysing
+  VASP phonon calculations on HPC clusters, covering convergence, structure
+  optimisation, harmonic phonons (phonopy), lattice thermal conductivity
+  (phono3py) and Born-charge/dielectric calculations.
+type: software
+authors:
+  - family-names: "Hill"
+    given-names: "Adam"
+version: "0.1.0"
+license: MIT
+repository-code: "https://github.com/adamrhyshill/gogophono"
+keywords:
+  - phonons
+  - phonopy
+  - phono3py
+  - VASP
+  - thermal conductivity
+  - thermoelectrics
+  - high-throughput
