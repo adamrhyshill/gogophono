@@ -33,6 +33,7 @@ import os
 from pathlib import Path
 
 import gogophono.tools.vasp_parse as vp
+from gogophono.tools import supersede
 from gogophono.convergence.conv_process import get_conv_val
 from gogophono.io_menu.file_validation import (
     validate_conv_dir,
@@ -44,6 +45,7 @@ from gogophono.io_menu.file_validation import (
 CONV_DIR_NAME = "0_convergence_test"
 OPT_DIR_NAME = "1_structure_optimisation"
 PHON_DIR_NAME = "2_phonopy_calcs"
+PHON3PY_DIR_NAME = "3_phono3py_calcs"
 GAS_DIR_NAME = "Gas_mols"
 CONV_CSV_NAME = "convergence_test.csv"
 
@@ -180,6 +182,10 @@ def convergence_total(conv_dir):
         b_v, b_norm = vp.get_reciprocal_lattice_vectors_from_poscar(str(poscar))
         k_max, k_min = max(_KSPACING_MAX_MIN), min(_KSPACING_MAX_MIN)
         kpt_meshes = vp.generate_kpoint_meshes(b_v, b_norm, k_max, k_min)
+        # run_conv.py skips meshes too coarse for the tetrahedron method
+        kpt_meshes, _ = vp.drop_tetrahedron_unsafe_meshes(
+            kpt_meshes, poscar, conv_dir / "INCAR"
+        )
 
         # cutoffs are swept at the first k-mesh, then k-meshes at the first cutoff
         n_tests = n_cutoffs + len(kpt_meshes) - 1
@@ -190,8 +196,15 @@ def convergence_total(conv_dir):
 
 def convergence_status(conv_dir):
     """Return ``(text, done, total)`` describing the convergence run."""
+    from gogophono.convergence import inherit
+
     conv_dir = Path(conv_dir)
     csv_path = conv_dir / CONV_CSV_NAME
+    record = inherit.inherited_from(conv_dir)
+    if record is not None and not csv_path.is_file():
+        # a derived structure reusing its parent's settings: nothing to run, so
+        # it counts as done (0 of 0 tests)
+        return (inherit.describe_inherited(record), 0, 0)
     if not csv_path.is_file():
         # no results yet: either still queued, or died before writing any row
         if has_failure_signature(conv_dir):
@@ -397,6 +410,9 @@ def phonopy_status(struct_dir):
     born_file = (phon_dir / "BORN").is_file()
     born_file_text = "DONE" if born_file else "pending"
 
+    # 6) the last recorded stability verdict (never recomputed here)
+    stability = stability_status(struct_dir) if force_sets else None
+
     return {
         "started": True,
         "disp_text": disp_text,
@@ -411,7 +427,170 @@ def phonopy_status(struct_dir):
         "born_calc_failed": born_calc_failed,
         "born_file_text": born_file_text,
         "born_file": born_file,
+        "stability_text": (
+            stability["text"] if stability else "pending (needs FORCE_SETS)"
+        ),
+        "unstable": bool(stability and stability["unstable"]),
+        "stability_stale": bool(stability and stability["stale"]),
         "failed": forces_failed or born_calc_failed,
+    }
+
+
+def stability_status(struct_dir):
+    """The last recorded harmonic stability verdict for a structure.
+
+    Read from the record every stability check leaves in the phonopy folder
+    (``phonon_stability.json``), falling back to the verdict the phono3py setup
+    gate recorded; nothing is recomputed. Returns ``{"text", "unstable",
+    "stale", "assessment"}``. ``unstable`` is only True for an up-to-date verdict;
+    ``stale`` means FORCE_SETS changed after the check.
+    """
+    import json
+
+    from gogophono.phonopy_calcs import phonopy_process as pp
+
+    record = pp.read_stability_record(Path(struct_dir) / PHON_DIR_NAME)
+    if record is None:
+        # older runs: the phono3py gate's record (no q-point or timestamp)
+        legacy = Path(struct_dir) / PHON3PY_DIR_NAME / "harmonic_stability.json"
+        try:
+            record = json.loads(legacy.read_text(encoding="utf-8"))
+            record["stale"] = False
+        except (OSError, ValueError):
+            record = None
+    if not isinstance(record, dict) or "n_imaginary" not in record:
+        return {
+            "text": "not checked (Workflow -> Batch phonons -> 3. stability check)",
+            "unstable": False,
+            "stale": False,
+            "assessment": None,
+        }
+
+    n_imag = record.get("n_imaginary", 0)
+    min_freq = record.get("min_freq")
+    label = record.get("assessment") or ("stable" if not n_imag else "unstable")
+    q = record.get("min_qpoint")
+    where = f" at q = ({', '.join(f'{x:g}' for x in q)})" if q else ""
+    freq = f"min {min_freq:.3f} THz" if min_freq is not None else "min unknown"
+    when = []
+    if record.get("mesh"):
+        when.append("x".join(str(n) for n in record["mesh"]))
+    if record.get("checked"):
+        when.append(record["checked"].replace("T", " ")[:16])
+    checked = f" [{', '.join(when)}]" if when else ""
+
+    if n_imag:
+        extent = pp.describe_imaginary_extent(record)
+        text = f"UNSTABLE - {label}: {extent}, {freq}{where}{checked}"
+    else:
+        text = f"stable ({freq}){checked}"
+    stale = bool(record.get("stale"))
+    if stale:
+        text += " - OUT OF DATE: forces recomputed since, rerun the check"
+    return {
+        "text": text,
+        "unstable": bool(n_imag) and not stale,
+        "stale": stale,
+        "assessment": label,
+    }
+
+
+def phono3py_status(struct_dir):
+    """How far the phono3py (lattice thermal conductivity) branch has got.
+
+    Read-only, like the rest of this module - it never recomputes anything, so
+    the harmonic stability shown is the verdict recorded at setup time:
+
+    * stability      -- imaginary harmonic modes found by the setup gate
+    * displacements  -- POSCAR-XXXXX + phono3py_disp.yaml
+    * force calcs    -- completed disp-XXXXX single points (+ any that failed)
+    * FORCES_FC3 / fc2.hdf5 / fc3.hdf5
+    * kappa          -- meshes run per treatment, and the selected mesh
+    * export         -- kappa_lattice_vs_T.csv, the input to the AMSET/zT stage
+
+    ``started`` is False when there is no 3_phono3py_calcs folder.
+    """
+    import json
+
+    from gogophono.phono3py_calcs import phono3py_process as p3
+
+    phon3 = Path(struct_dir) / PHON3PY_DIR_NAME
+    if not phon3.is_dir():
+        return {"started": False}
+
+    stability_text = "not recorded"
+    record = phon3 / p3.STABILITY_RECORD
+    if record.is_file():
+        try:
+            with open(record) as handle:
+                stability = json.load(handle)
+            from gogophono.phonopy_calcs.phonopy_process import (
+                describe_imaginary_extent,
+            )
+
+            n_imag = stability.get("n_imaginary", 0)
+            stability_text = (
+                "stable"
+                if n_imag == 0
+                else f"UNSTABLE ({describe_imaginary_extent(stability)}, min "
+                f"{stability.get('min_freq', float('nan')):.2f} THz)"
+            )
+        except (OSError, ValueError):
+            pass
+
+    n_disp = _count_displacements(phon3)
+    displaced = bool(n_disp and (phon3 / "phono3py_disp.yaml").is_file())
+    disp_text = f"COMPLETE ({n_disp} pair displacement(s))" if displaced else (
+        "not generated"
+    )
+
+    n_forces, n_failed, _ = _force_run_tally(phon3)
+    if not displaced:
+        force_text = "pending"
+    elif n_forces >= n_disp:
+        force_text = f"COMPLETE ({n_forces}/{n_disp})"
+    elif n_failed:
+        force_text = f"FAILED ({n_failed} failed, {n_forces}/{n_disp} complete)"
+    elif n_forces:
+        force_text = f"running ({n_forces}/{n_disp} completed)"
+    else:
+        force_text = "queued / no output yet"
+
+    def _done(name):
+        return "DONE" if (phon3 / name).is_file() else "pending"
+
+    kappa_parts = []
+    for mode in p3.TRANSPORT_MODES:
+        n_mode = len(p3._kappa_files(phon3, mode))
+        if n_mode:
+            kappa_parts.append(f"{mode.upper()} {n_mode} mesh(es)")
+    kappa_text = ", ".join(kappa_parts) if kappa_parts else "none run"
+
+    opt_dir = find_opt_final(Path(struct_dir))
+    selection = p3.read_kappa_selection(opt_dir, "rta")
+    if selection and selection.get("mesh"):
+        mesh = "x".join(str(n) for n in selection["mesh"])
+        selection_text = mesh + (
+            " (converged)" if selection.get("converged") else " (NOT converged)"
+        )
+    else:
+        selection_text = "pending"
+    analysis = Path(struct_dir) / "analysis" / "lattice_thermal"
+    export_text = "DONE" if (analysis / "kappa_lattice_vs_T.csv").is_file() else (
+        "pending"
+    )
+
+    return {
+        "started": True,
+        "stability_text": stability_text,
+        "disp_text": disp_text,
+        "force_text": force_text,
+        "forces_fc3_text": _done("FORCES_FC3"),
+        "fc_text": f"fc2 {_done('fc2.hdf5')}, fc3 {_done('fc3.hdf5')}",
+        "kappa_text": kappa_text,
+        "selection_text": selection_text,
+        "export_text": export_text,
+        "failed": bool(n_failed),
     }
 
 
@@ -436,6 +615,7 @@ def structure_status(struct_dir):
     proc_text = processing_status(conv_dir)
     opt = optimisation_report(struct_dir)
     phonopy = phonopy_status(struct_dir)
+    phono3py = phono3py_status(struct_dir)
     return {
         "name": Path(struct_dir).name,
         "conv_text": conv_text,
@@ -447,9 +627,11 @@ def structure_status(struct_dir):
         "optimised": opt["optimised"],
         "opt_failed": opt["failed"],
         "phonopy": phonopy,
+        "phono3py": phono3py,
         "failed": _is_failed_text(conv_text)
         or opt["failed"]
-        or (phonopy.get("started") and phonopy.get("failed")),
+        or (phonopy.get("started") and phonopy.get("failed"))
+        or (phono3py.get("started") and phono3py.get("failed")),
     }
 
 
@@ -478,6 +660,7 @@ def report_progress(parent_dir):
     if structures:
         print(f"\nCrystal structures ({len(structures)}):\n")
         n_conv = n_proc = n_opt = n_failed = 0
+        n_unstable = n_superseded = n_unreplaced = 0
         for i, struct in enumerate(structures, 1):
             try:
                 status = structure_status(struct)
@@ -490,7 +673,28 @@ def report_progress(parent_dir):
             n_failed += bool(status["failed"])
 
             flag = "  [!] has failures" if status["failed"] else ""
+            phonopy = status["phonopy"]
+            replaced = supersede.superseded_by(struct)
+            if phonopy.get("unstable"):
+                n_unstable += 1
+                flag += "  [!] UNSTABLE"
+                if replaced:
+                    n_superseded += 1
+                    flag += f" -> superseded by {replaced.get('superseded_by', '?')}"
+                else:
+                    n_unreplaced += 1
+            elif phonopy.get("stability_stale"):
+                flag += "  [?] stability check out of date"
+            elif replaced:
+                n_superseded += 1
+                flag += f"  -> superseded by {replaced.get('superseded_by', '?')}"
             print(f"[{i}] {status['name']}{flag}")
+            if replaced:
+                reason = replaced.get("reason") or "soft mode followed"
+                print(
+                    f"    Superseded  : by {replaced.get('superseded_by', '?')} "
+                    f"({reason}; batch stages skip this structure)"
+                )
             print(f"    Convergence : {status['conv_text']}")
             print(f"    Processing  : {status['proc_text']}")
 
@@ -505,14 +709,25 @@ def report_progress(parent_dir):
             for name, text in opt["others"]:
                 print(f"        other: {name}: {text}")
 
-            phonopy = status["phonopy"]
             if phonopy["started"]:
                 print("    Phonopy:")
                 print(f"      Displacements   : {phonopy['disp_text']}")
                 print(f"      Force calcs     : {phonopy['force_text']}")
                 print(f"      Force sets      : {phonopy['force_sets_text']}")
-                print(f"      Born calc       : {phonopy['born_calc_text']}")
+                print(f"      Stability       : {phonopy['stability_text']}")
+                print(f"      Dielectric calc : {phonopy['born_calc_text']}")
                 print(f"      Born file       : {phonopy['born_file_text']}")
+            phono3py = status["phono3py"]
+            if phono3py["started"]:
+                print("    Phono3py (lattice thermal conductivity):")
+                print(f"      Harmonic        : {phono3py['stability_text']}")
+                print(f"      Displacements   : {phono3py['disp_text']}")
+                print(f"      Force calcs     : {phono3py['force_text']}")
+                print(f"      FORCES_FC3      : {phono3py['forces_fc3_text']}")
+                print(f"      Force consts    : {phono3py['fc_text']}")
+                print(f"      Kappa runs      : {phono3py['kappa_text']}")
+                print(f"      Selected mesh   : {phono3py['selection_text']}")
+                print(f"      kappa(T) export : {phono3py['export_text']}")
             print()
         total = len(structures)
         print(
@@ -520,6 +735,17 @@ def report_progress(parent_dir):
             f"{n_proc}/{total} processed, {n_opt}/{total} optimised, "
             f"{n_failed}/{total} with failures."
         )
+        if n_unstable or n_superseded:
+            print(
+                f"Stability: {n_unstable}/{total} unstable (last recorded check), "
+                f"{n_superseded} superseded by a soft-mode distortion."
+            )
+            if n_unreplaced:
+                print(
+                    f"  {n_unreplaced} unstable structure(s) not yet replaced: "
+                    "Workflow -> Batch phonons -> 4. Follow soft modes writes their "
+                    "distorted structures."
+                )
 
     if gas_opts:
         print(f"\nGas-phase molecules ({len(gas_opts)}, optimisation only):\n")

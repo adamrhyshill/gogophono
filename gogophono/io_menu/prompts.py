@@ -1,0 +1,251 @@
+"""Interactive prompts shared by the menus.
+
+Three things live here so every menu behaves the same way:
+
+* :func:`ask` - the one line reader every question goes through. Pressing Esc
+  at any question raises :class:`Cancelled` (back one step); Ctrl+C raises
+  :class:`Quit` (leave the program, from however deep in the menus).
+* :func:`menu_title` / :func:`item` / :func:`menu_choice` - menus register their
+  options as they print them, so once one is chosen the menu can be cleared off
+  the screen and replaced by a heading naming the option.
+* :func:`cancellable` / :func:`on_cancel` - the menu wraps the chosen option in
+  ``with cancellable():``. A :class:`Cancelled` raised anywhere inside it is
+  caught there, anything the option registered with :func:`on_cancel` is
+  reversed, and the menu is redrawn as it was. A :class:`Quit` is reversed the
+  same way, then carries on up to ``main()``, which exits.
+
+Options are written to ask every question before they change anything, so a
+cancel usually has nothing to undo. Where a step genuinely has to run between
+questions (e.g. converting CIFs to find out whether there is anything to
+submit), it registers how to reverse itself with :func:`on_cancel`.
+"""
+
+import contextlib
+import os
+import shutil
+import sys
+from pathlib import Path
+
+from art import tprint
+
+CANCEL_HINT = "Esc at any question: cancel and return to the menu. Ctrl+C: quit."
+
+
+class Cancelled(BaseException):
+    """The user pressed Esc at a question: back out to the menu.
+
+    A BaseException, like KeyboardInterrupt, so the broad ``except Exception``
+    handlers in the batch loops never swallow it and carry on.
+    """
+
+    def __init__(self):
+        super().__init__("cancelled")
+
+
+class Quit(KeyboardInterrupt):
+    """The user pressed Ctrl+C at a question: leave the program.
+
+    Kept apart from a Ctrl+C that lands while an option is running (a plain
+    KeyboardInterrupt), because only at a question is it safe to reverse what
+    the option had done - mid-run, a folder it made may already have a job in
+    the queue. Both end the program; see ``main()``.
+    """
+
+
+# ---------------------------------------------------------------- reading input
+
+# None until first use; False once prompt_toolkit has proved unusable here (no
+# terminal, or a Windows console it cannot drive), after which plain input()
+# is used - Ctrl+C still cancels, Esc does not.
+_use_toolkit = None
+_key_bindings = None
+# how long a lone Esc waits to be sure it is not the start of an arrow-key
+# sequence (prompt_toolkit's default is 0.5 s, which feels sluggish)
+_ESC_TIMEOUT = 0.1
+
+
+def _toolkit_available():
+    global _use_toolkit
+    if _use_toolkit is None:
+        _use_toolkit = bool(sys.stdin.isatty() and sys.stdout.isatty())
+    return _use_toolkit
+
+
+def _bindings():
+    global _key_bindings
+    if _key_bindings is None:
+        from prompt_toolkit.key_binding import KeyBindings
+
+        _key_bindings = KeyBindings()
+
+        @_key_bindings.add("escape", eager=True)
+        def _cancel(event):
+            event.app.exit(exception=Cancelled())
+
+    return _key_bindings
+
+
+def ask(message="", completer=None):
+    """Read one line of input; Esc raises :class:`Cancelled`, Ctrl+C :class:`Quit`.
+
+    ``completer`` is a prompt_toolkit completer (e.g. for file paths).
+    """
+    global _use_toolkit
+    if _toolkit_available():
+        from prompt_toolkit import PromptSession
+
+        try:
+            session = PromptSession(key_bindings=_bindings())
+            session.app.ttimeoutlen = _ESC_TIMEOUT
+            return session.prompt(message, completer=completer)
+        except KeyboardInterrupt:
+            raise Quit() from None
+        except Exception as exc:
+            # e.g. Git Bash's mintty on Windows has no console prompt_toolkit
+            # can draw on; fall back to plain input() from now on
+            if type(exc).__name__ != "NoConsoleScreenBufferError":
+                raise
+            _use_toolkit = False
+    try:
+        return input(message)
+    except KeyboardInterrupt:
+        raise Quit() from None
+
+
+def pause():
+    """Wait for Enter so the user can read the output before the screen clears.
+
+    The option has already finished by now, so Esc here just continues
+    (Ctrl+C still quits).
+    """
+    try:
+        ask("Press Enter to continue...")
+    except Cancelled:
+        pass
+
+
+# ----------------------------------------------------------------- menu screens
+
+def clear_screen():
+    # "cls" on Windows, "clear" on macOS/Linux
+    os.system("cls" if os.name == "nt" else "clear")
+    tprint("GoGoPhono", font="small")
+
+
+# the options of the menu currently on screen: title, and key -> label
+_menu = {"title": "", "items": {}}
+
+
+def menu_title(title, show=True):
+    """Start a new menu screen: forget the last menu's options, print the title."""
+    _menu["title"] = title
+    _menu["items"] = {}
+    if show:
+        print(f"\n--- {title} ---")
+
+
+def section(title):
+    """Print a heading that groups the menu options below it."""
+    print(f"\n {title}:")
+
+
+def item(text):
+    """Print a menu option line such as ``"3. Plot curves"`` and register it.
+
+    The text is printed exactly as given (leading/trailing newlines included);
+    the key is what comes before the first ``". "``.
+    """
+    print(text)
+    key, sep, label = text.strip().partition(". ")
+    if sep:
+        register(key, label)
+
+
+def register(key, label):
+    """Register an option the menu printed some other way (e.g. in columns)."""
+    _menu["items"][key.strip().lower()] = label.strip()
+
+
+def menu_choice(message, back="q"):
+    """Read a menu choice; once a known option is picked, clear the menu away.
+
+    The menu is replaced by a heading naming the option, so the option's
+    questions and output start on a clean screen. Esc returns ``back`` (go
+    back, like typing it); pass ``back=None`` for the top-level menu, where
+    Esc just redraws. Ctrl+C (:class:`Quit`) always propagates, to quit.
+    """
+    try:
+        choice = ask(message).strip().lower()
+    except Cancelled:
+        return "" if back is None else back
+    label = _menu["items"].get(choice)
+    if label is not None and choice != back:
+        clear_screen()
+        print(f"\n--- {_menu['title']} > {label} ---")
+        print(f"({CANCEL_HINT})\n")
+    return choice
+
+
+# ------------------------------------------------------------- cancel and undo
+
+# one list of (description, undo function) per active cancellable() block;
+# nested menus push their own, so an undo belongs to the innermost option
+_undo_stack = []
+
+
+def on_cancel(undo, description):
+    """Register how to reverse a change, should the current option be cancelled.
+
+    No-op outside a :func:`cancellable` block (e.g. in tests or batch scripts).
+    """
+    if _undo_stack:
+        _undo_stack[-1].append((description, undo))
+
+
+def undo_created(paths):
+    """Register the removal of files/folders that the current option created."""
+    for path in paths:
+        path = Path(path)
+        if path.is_dir():
+            on_cancel(lambda p=path: shutil.rmtree(p), f"removed {path}")
+        else:
+            on_cancel(lambda p=path: p.unlink(missing_ok=True), f"removed {path}")
+
+
+@contextlib.contextmanager
+def cancellable():
+    """Run a menu option so that Esc at any of its questions backs out cleanly.
+
+    On :class:`Cancelled` the registered undo steps run (most recent first) and
+    control returns to the menu loop, which redraws the menu. When there was
+    something to undo, what was reversed is shown first. On :class:`Quit` the
+    same steps run, then it carries on up so the program exits. A Ctrl+C while
+    the option is running (not at a question) undoes nothing: by then its
+    changes may already be in use, e.g. folders with jobs in the queue.
+    """
+    undo = []
+    _undo_stack.append(undo)
+    try:
+        yield
+    except Cancelled:
+        if undo:
+            _reverse(undo, "Cancelled")
+            pause()
+    except Quit:
+        if undo:
+            _reverse(undo, "Quitting")
+        raise
+    finally:
+        _undo_stack.pop()
+
+
+def _reverse(undo, why):
+    """Run the undo steps, most recent first, saying what each reversed."""
+    print(f"\n{why} - reversing what this option had already done:")
+    for description, step in reversed(undo):
+        try:
+            step()
+            print(f"  {description}")
+        except OSError as exc:
+            print(f"  FAILED: {description} ({exc})")
+    undo.clear()

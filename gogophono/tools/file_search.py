@@ -37,6 +37,21 @@ def find_files(dir_read, string_search):
         if not file_list:
             say("NO COMPLETED CONVERGENCE TESTS FOUND")
         return file_list
+    elif string_search == "converge_ready":
+        # convergence ready for optimisation: processed tests, plus structures
+        # that inherited their parent's settings (convergence/inherit.py) and
+        # so have no convergence data of their own. Returns a file inside each
+        # 0_convergence_test either way, so .parent is the folder.
+        say("SEARCHING FOR CONVERGENCE TESTS")
+        found = list(dir_path.rglob("full_convergence_data.csv"))
+        found += [
+            p for p in dir_path.rglob("convergence_inherited.json")
+            if not (p.parent / "full_convergence_data.csv").exists()
+        ]
+        file_list = sorted(found)
+        if not file_list:
+            say("NO COMPLETED CONVERGENCE TESTS FOUND")
+        return file_list
     elif string_search == "opt":
         file_list = list(dir_path.rglob("POSCAR.Opt"))
         if not file_list:

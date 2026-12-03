@@ -1,3 +1,5 @@
+import datetime
+import json
 import os
 import re
 import shutil
@@ -9,6 +11,60 @@ import gogophono.io_menu.file_validation as fv
 import gogophono.tools.vasp_parse as vp
 import gogophono.io_menu.hpc_scripts as hpc
 from gogophono.io_menu.output import say
+from gogophono.tools import submission
+
+# Written into an optimisation folder when its job is handed to the scheduler,
+# so a re-run of the batch step can tell a queued job (no output yet) from a
+# folder that was set up but never submitted.
+OPT_SUBMIT_RECORD = "optimisation_submitted.json"
+
+
+def _record_opt_submission(opt_folder_path, submitted):
+    try:
+        (Path(opt_folder_path) / OPT_SUBMIT_RECORD).write_text(
+            json.dumps(
+                {
+                    "submitted": bool(submitted),
+                    "date": datetime.datetime.now().isoformat(timespec="seconds"),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass  # only a convenience for the batch re-run check
+
+
+def optimisation_state(opt_folder_path):
+    """How far an optimisation folder got, for the batch steps.
+
+    Returns one of:
+
+        "complete"   POSCAR.Opt is there
+        "submitted"  the job was queued (recorded), or has produced Opt-NNN
+                     cycles - running, queued, or stopped without finishing
+        "prepared"   set up, but the submission was refused - safe to redo
+        "unknown"    a job script from before submissions were recorded and no
+                     output yet: it may still be in the queue
+        "none"       no optimisation folder (or an empty one)
+    """
+    opt = Path(opt_folder_path)
+    if not opt.is_dir():
+        return "none"
+    if fv.validate_opt_dir(opt):
+        return "complete"
+    if any(d.is_dir() for d in opt.glob("Opt-*")):
+        return "submitted"
+    record = opt / OPT_SUBMIT_RECORD
+    if record.is_file():
+        try:
+            submitted = json.loads(record.read_text(encoding="utf-8")).get("submitted")
+        except (OSError, ValueError, AttributeError):
+            submitted = True  # unreadable: assume queued rather than double up
+        return "submitted" if submitted else "prepared"
+    if any(opt.glob("*.sub")):
+        return "unknown"
+    return "none"
 
 
 def opt_setup(
@@ -17,7 +73,11 @@ def opt_setup(
     override,
     exists,
     resources=hpc.JobResources(12, "1-0", 1),
+    poscar_path=None,
 ):
+    # poscar_path: the POSCAR to use when there is no convergence folder to
+    # copy one from (override without an existing convergence). The menu asks
+    # for it up front; left as None it is asked for here, as before.
     # template directory for scripts to copy
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
 
@@ -56,8 +116,9 @@ def opt_setup(
     if override:
         # new POSCAR file needs to be defined because the program doesn't know where it is
         if not exists:
-            print("User inputs chosen, a POSCAR is needed for atom positions.")
-            poscar_path = fv.get_file_path("POSCAR for optimisation calc")
+            if poscar_path is None:
+                print("User inputs chosen, a POSCAR is needed for atom positions.")
+                poscar_path = fv.get_file_path("POSCAR for optimisation calc")
             if fv.validate_file(poscar_path):
                 shutil.copy(poscar_path, opt_folder_path / "POSCAR")
                 new_poscar_path = Path(opt_folder_path / "POSCAR")
@@ -88,8 +149,8 @@ def opt_setup(
         # write jobscript
         with open(sub_job_path, "w") as jobscript:
             jobscript.write(script_contents)
-        # submit job
-        hpc.submit_job(sub_job_path)
+        # submit job, and record it so a batch re-run does not queue it twice
+        _record_opt_submission(opt_folder_path, hpc.submit_job(sub_job_path))
     else:
         print("OVERLAPPING ATOMS IN POSCAR, OPTIMISATION WILL NOT CONTINUE.")
         print("CLEANING UP DIRECTORY.")
@@ -195,12 +256,23 @@ def reopt_setup(
     # increment label for the new stage
     new_label = fv.increment_label(max_label_folder)
 
+    # previous stage folder (source of INCAR/KPOINTS/POTCAR/POSCAR.Opt). It must
+    # have finished: checked before the new folder is made, because a half-built
+    # new stage would become the "latest" one and block every later reoptimisation
+    prev_folder_path = Path(parent_folder / f"{max_label_folder}_{stem}_optimisation")
+    if not fv.validate_opt_dir(prev_folder_path):
+        print(
+            f"Cannot reoptimise {parent_folder.name}: its latest stage "
+            f"{prev_folder_path.name} has not finished (no POSCAR.Opt). Wait for "
+            "it, restart it if it stopped (Optimisation menu, or Workflow -> "
+            "Batch optimisation for many), or delete it to reoptimise from the "
+            "stage before."
+        )
+        return False
+
     # make the new opt folder, keeping the stem
     opt_folder_path = Path(parent_folder / f"{new_label}_{stem}_optimisation")
     os.makedirs(opt_folder_path, exist_ok=True)
-
-    # previous stage folder (source of INCAR/KPOINTS/POTCAR/POSCAR.Opt)
-    prev_folder_path = Path(parent_folder / f"{max_label_folder}_{stem}_optimisation")
 
     # copy INCAR from previous opt stage
     incar_path = prev_folder_path / "INCAR"
@@ -245,8 +317,8 @@ def reopt_setup(
         # write jobscript
         with open(sub_job_path, "w") as jobscript:
             jobscript.write(script_contents)
-        # submit job
-        hpc.submit_job(sub_job_path)
+        # submit job, and record it so a batch re-run does not queue it twice
+        _record_opt_submission(opt_folder_path, hpc.submit_job(sub_job_path))
     else:
         print("OVERLAPPING ATOMS IN POSCAR, OPTIMISATION WILL NOT CONTINUE.")
         print("CLEANING UP DIRECTORY.")
@@ -267,6 +339,104 @@ def _final_cycle_outcar(opt_folder_path):
     return None
 
 
+# A volume change beyond this (percent, input POSCAR -> POSCAR.Opt) is flagged:
+# the classic sign of a molecular crystal drifting under a poor dispersion setting.
+LARGE_VOLUME_CHANGE = 10.0
+
+
+def _outcar_for_diagnostics(opt_folder_path):
+    """The final restart cycle's OUTCAR, else one in the folder itself, else None."""
+    outcar = _final_cycle_outcar(opt_folder_path)
+    if outcar is None:
+        # no restart cycle yet - fall back to an OUTCAR in the folder itself
+        candidate = Path(opt_folder_path) / "OUTCAR"
+        outcar = candidate if candidate.is_file() else None
+    return outcar
+
+
+def relaxation_metrics(opt_folder_path):
+    """The numbers :func:`relaxation_sanity_check` reports, as a dict.
+
+    None when there is no OUTCAR yet. Keys:
+
+        outcar           the final cycle's OUTCAR
+        n_steps          ionic steps of that cycle, -1 when it did not finish
+        max_force        largest residual force at the last step (eV/A) or None
+        drift            net force drift at the last step (eV/A) or None
+        isym             the INCAR's ISYM (None when unset: symmetry on)
+        symmetrised      whether VASP symmetrised those forces (and the drift)
+        ediffg           |EDIFFG| when it is a force criterion (negative), else None
+        force_converged  max_force <= |EDIFFG|, or None when either is missing
+        cell             {"before": cell, "after": cell, "dv": %, "da"/"db"/"dc": %}
+                         from POSCAR -> POSCAR.Opt, or None
+        cell_error       why the cells could not be compared, or None
+    """
+    opt_folder_path = Path(opt_folder_path)
+    outcar = _outcar_for_diagnostics(opt_folder_path)
+    if outcar is None:
+        return None
+
+    # symmetry treatment: VASP symmetrises the forces (and hence the printed
+    # drift) whenever ISYM > 0, which is its default when the tag is absent. In a
+    # high-symmetry cell this averages out FFT-grid noise, so a small drift is
+    # NOT proof of good numerics - the raw drift needs an ISYM=0 run (see
+    # unsym_force_check).
+    incar_data = {}
+    incar = opt_folder_path / "INCAR"
+    if incar.is_file():
+        incar_data = vp.parse_incar(incar)
+    isym = incar_data.get("ISYM")
+    try:
+        isym = int(isym)
+    except (TypeError, ValueError):
+        isym = None
+
+    max_force, drift = vp.read_outcar_max_force(outcar)
+
+    # the INCAR force criterion (negative EDIFFG = eV/Ang)
+    ediffg = incar_data.get("EDIFFG")
+    try:
+        ediffg = float(ediffg)
+    except (TypeError, ValueError):
+        ediffg = None
+    ediffg = abs(ediffg) if ediffg is not None and ediffg < 0 else None
+    force_converged = (
+        None if ediffg is None or max_force is None else max_force <= ediffg
+    )
+
+    # cell change from input POSCAR to relaxed POSCAR.Opt
+    cell, cell_error = None, None
+    poscar_in = opt_folder_path / "POSCAR"
+    poscar_out = opt_folder_path / "POSCAR.Opt"
+    if poscar_in.is_file() and poscar_out.is_file():
+        try:
+            before = vp.read_poscar_cell(poscar_in)
+            after = vp.read_poscar_cell(poscar_out)
+        except Exception as exc:
+            cell_error = f"could not read cells ({exc})"
+        else:
+            cell = {"before": before, "after": after}
+            for key, out in (("volume", "dv"), ("a", "da"), ("b", "db"), ("c", "dc")):
+                cell[out] = 100.0 * (after[key] - before[key]) / before[key]
+    else:
+        cell_error = (
+            "need both POSCAR and POSCAR.Opt to compare (relaxation not complete?)."
+        )
+
+    return {
+        "outcar": outcar,
+        "n_steps": vp.check_complete(outcar),
+        "max_force": max_force,
+        "drift": drift,
+        "isym": isym,
+        "symmetrised": isym is None or isym > 0,  # absent => VASP default (on)
+        "ediffg": ediffg,
+        "force_converged": force_converged,
+        "cell": cell,
+        "cell_error": cell_error,
+    }
+
+
 def relaxation_sanity_check(opt_folder_path):
     """Report whether a relaxation is healthy beyond simply having finished.
 
@@ -278,14 +448,11 @@ def relaxation_sanity_check(opt_folder_path):
     molecular crystal drifting under a poor dispersion setting, and a residual
     force above the INCAR's EDIFFG force criterion means the geometry is not
     actually converged. Results are printed directly so they survive silent mode.
+    The numbers come from :func:`relaxation_metrics`.
     """
     opt_folder_path = Path(opt_folder_path)
-    outcar = _final_cycle_outcar(opt_folder_path)
-    if outcar is None:
-        # no restart cycle yet - fall back to an OUTCAR in the folder itself
-        candidate = opt_folder_path / "OUTCAR"
-        outcar = candidate if candidate.is_file() else None
-    if outcar is None:
+    m = relaxation_metrics(opt_folder_path)
+    if m is None:
         print(
             f"No OUTCAR found under {opt_folder_path}. Has the optimisation run?"
         )
@@ -293,44 +460,26 @@ def relaxation_sanity_check(opt_folder_path):
 
     print("\n--- Relaxation sanity check ---")
     print(f"Path              : {opt_folder_path}")
-    print(f"Final cycle OUTCAR: {outcar.parent.name}/OUTCAR")
+    print(f"Final cycle OUTCAR: {m['outcar'].parent.name}/OUTCAR")
 
-    num_steps = vp.check_complete(outcar)
-    if num_steps == -1:
+    if m["n_steps"] == -1:
         print(
             "Completed         : NO (final cycle OUTCAR incomplete) - the values "
             "below are from an unfinished run and may be unreliable."
         )
     else:
-        print(f"Completed         : yes ({num_steps} ionic steps, final cycle)")
+        print(f"Completed         : yes ({m['n_steps']} ionic steps, final cycle)")
 
-    # symmetry treatment: VASP symmetrises the forces (and hence the printed
-    # drift) whenever ISYM > 0, which is its default when the tag is absent. In a
-    # high-symmetry cell this averages out FFT-grid noise, so a small drift is
-    # NOT proof of good numerics - the raw drift needs an ISYM=0 run (see
-    # unsym_force_check). Report which regime the values below come from.
-    incar_data = {}
-    incar = opt_folder_path / "INCAR"
-    if incar.is_file():
-        incar_data = vp.parse_incar(incar)
-    isym = incar_data.get("ISYM")
-    try:
-        isym = int(isym)
-    except (TypeError, ValueError):
-        isym = None
-    symmetrised = isym is None or isym > 0  # absent => VASP default (symmetry on)
+    if m["max_force"] is not None:
+        print(f"Max residual force: {m['max_force']:.4f} eV/Ang")
+    if m["drift"] is not None:
+        sym_tag = "symmetrised" if m["symmetrised"] else "unsymmetrised"
+        print(f"Net force drift   : {m['drift']:.4f} eV/Ang ({sym_tag})")
 
-    # residual force and drift at the final ionic step
-    max_force, drift = vp.read_outcar_max_force(outcar)
-    if max_force is not None:
-        print(f"Max residual force: {max_force:.4f} eV/Ang")
-    if drift is not None:
-        sym_tag = "symmetrised" if symmetrised else "unsymmetrised"
-        print(f"Net force drift   : {drift:.4f} eV/Ang ({sym_tag})")
-
+    isym = m["isym"]
     isym_str = "unset (VASP default: symmetry ON)" if isym is None else str(isym)
     print(f"Symmetry (ISYM)   : {isym_str}")
-    if symmetrised:
+    if m["symmetrised"]:
         print(
             "  NOTE: forces/drift above are symmetrised, so the drift may be "
             "artificially small. For the true (unsymmetrised) drift as a "
@@ -338,50 +487,95 @@ def relaxation_sanity_check(opt_folder_path):
             "optimisation Diagnostics submenu."
         )
 
-    # compare against the INCAR force criterion (negative EDIFFG = eV/Ang)
-    ediffg = incar_data.get("EDIFFG")
-    try:
-        ediffg = float(ediffg)
-    except (TypeError, ValueError):
-        ediffg = None
-    if ediffg is not None and ediffg < 0 and max_force is not None:
-        tol = abs(ediffg)
-        verdict = "OK" if max_force <= tol else "NOT CONVERGED"
-        print(f"Force criterion   : |EDIFFG| = {tol:.4f} eV/Ang -> {verdict}")
+    if m["force_converged"] is not None:
+        verdict = "OK" if m["force_converged"] else "NOT CONVERGED"
+        print(f"Force criterion   : |EDIFFG| = {m['ediffg']:.4f} eV/Ang -> {verdict}")
 
-    # cell change from input POSCAR to relaxed POSCAR.Opt
-    poscar_in = opt_folder_path / "POSCAR"
-    poscar_out = opt_folder_path / "POSCAR.Opt"
-    if poscar_in.is_file() and poscar_out.is_file():
-        try:
-            before = vp.read_poscar_cell(poscar_in)
-            after = vp.read_poscar_cell(poscar_out)
-        except Exception as exc:
-            print(f"Cell change       : could not read cells ({exc})")
-        else:
-            dv = 100.0 * (after["volume"] - before["volume"]) / before["volume"]
-            print(
-                f"Volume            : {before['volume']:.2f} -> "
-                f"{after['volume']:.2f} Ang^3 ({dv:+.1f}%)"
-            )
-            for axis in ("a", "b", "c"):
-                d = 100.0 * (after[axis] - before[axis]) / before[axis]
-                print(
-                    f"  {axis}               : {before[axis]:.3f} -> "
-                    f"{after[axis]:.3f} Ang ({d:+.1f}%)"
-                )
-            if abs(dv) > 10.0:
-                print(
-                    "  WARNING: large volume change (>10%). For a molecular "
-                    "crystal check the dispersion correction (IVDW) and that the "
-                    "cell has not collapsed or expanded unphysically."
-                )
+    cell = m["cell"]
+    if cell is None:
+        print(f"Cell change       : {m['cell_error']}")
     else:
+        before, after = cell["before"], cell["after"]
         print(
-            "Cell change       : need both POSCAR and POSCAR.Opt to compare "
-            "(relaxation not complete?)."
+            f"Volume            : {before['volume']:.2f} -> "
+            f"{after['volume']:.2f} Ang^3 ({cell['dv']:+.1f}%)"
         )
+        for axis in ("a", "b", "c"):
+            print(
+                f"  {axis}               : {before[axis]:.3f} -> "
+                f"{after[axis]:.3f} Ang ({cell['d' + axis]:+.1f}%)"
+            )
+        if abs(cell["dv"]) > LARGE_VOLUME_CHANGE:
+            print(
+                f"  WARNING: large volume change (>{LARGE_VOLUME_CHANGE:g}%). For a "
+                "molecular crystal check the dispersion correction (IVDW) and that "
+                "the cell has not collapsed or expanded unphysically."
+            )
     print("")
+
+
+UNSYM_DIR_NAME = "unsym_check"
+_UNSYM_SCRIPT = "unsym_check_VASP.sub"
+
+
+def unsym_check_state(opt_folder_path):
+    """How far the ISYM=0 drift check of an optimisation got.
+
+        "done"         finished - :func:`unsym_results` can read it
+        "running"      submitted and not finished (queued, running or stopped)
+        "ready"        not run yet, and the optimisation has what it needs
+        "unavailable"  not run, and cannot be: no POSCAR.Opt or a missing input
+
+    A check that was set up but whose submission was refused counts as "ready",
+    so it is set up again rather than waited on forever.
+    """
+    opt_folder_path = Path(opt_folder_path)
+    check_dir = opt_folder_path / UNSYM_DIR_NAME
+    outcar = check_dir / "OUTCAR"
+    state = submission.job_state(
+        check_dir,
+        _UNSYM_SCRIPT,
+        done=outcar.is_file() and vp.check_complete(outcar) != -1,
+        has_output=outcar.is_file(),
+    )
+    if state == "complete":
+        return "done"
+    if state in ("submitted", "unknown"):
+        return "running"
+    return "ready" if _unsym_inputs_missing(opt_folder_path) is None else "unavailable"
+
+
+def _unsym_inputs_missing(opt_folder_path):
+    """Why the ISYM=0 check cannot be set up for this optimisation, or None."""
+    poscar_opt = opt_folder_path / "POSCAR.Opt"
+    if not (poscar_opt.is_file() and poscar_opt.stat().st_size > 0):
+        return (
+            "Need a completed optimisation (POSCAR.Opt) to run the unsymmetrised "
+            f"check; none found in {opt_folder_path}."
+        )
+    for name in ("INCAR", "KPOINTS", "POTCAR"):
+        if not (opt_folder_path / name).is_file():
+            return f"Cannot set up check: {name} missing from {opt_folder_path}."
+    return None
+
+
+def unsym_results(opt_folder_path):
+    """Raw and symmetrised forces from a finished ISYM=0 check, or None.
+
+    ``{"max_force", "drift"}`` are the raw (unsymmetrised) values from the check;
+    ``"sym_drift"`` the optimisation's own (symmetrised) drift, for comparison.
+    Any of them may be None when the OUTCAR does not report it.
+    """
+    opt_folder_path = Path(opt_folder_path)
+    check_outcar = opt_folder_path / UNSYM_DIR_NAME / "OUTCAR"
+    if not check_outcar.is_file() or vp.check_complete(check_outcar) == -1:
+        return None
+    max_force, drift = vp.read_outcar_max_force(check_outcar)
+    sym_drift = None
+    sym_outcar = _outcar_for_diagnostics(opt_folder_path)
+    if sym_outcar is not None:
+        _, sym_drift = vp.read_outcar_max_force(sym_outcar)
+    return {"max_force": max_force, "drift": drift, "sym_drift": sym_drift}
 
 
 def unsym_force_check(opt_folder_path, resources=hpc.JobResources(12, "1-0", 1)):
@@ -398,29 +592,24 @@ def unsym_force_check(opt_folder_path, resources=hpc.JobResources(12, "1-0", 1))
     job; call it again once the job has finished and it reads the raw maximum
     force and drift from that run's OUTCAR (and shows the symmetrised drift beside
     it for comparison). A raw drift much larger than the symmetrised one points to
-    numerical noise - raise PREC/ENCUT or set ADDGRID.
+    numerical noise - raise PREC/ENCUT or set ADDGRID. Where it got to is
+    :func:`unsym_check_state`.
     """
     opt_folder_path = Path(opt_folder_path)
-    check_dir = opt_folder_path / "unsym_check"
-    check_outcar = check_dir / "OUTCAR"
+    check_dir = opt_folder_path / UNSYM_DIR_NAME
+    state = unsym_check_state(opt_folder_path)
 
     # --- completed run present: report the raw (unsymmetrised) values ---
-    if check_outcar.is_file() and vp.check_complete(check_outcar) != -1:
-        max_force, drift = vp.read_outcar_max_force(check_outcar)
+    if state == "done":
+        res = unsym_results(opt_folder_path)
         print("\n--- Unsymmetrised force / drift (ISYM=0 static) ---")
         print(f"Folder            : {check_dir}")
-        if max_force is not None:
-            print(f"Max force (raw)   : {max_force:.4f} eV/Ang")
-        if drift is not None:
-            print(f"Net drift (raw)   : {drift:.4f} eV/Ang")
-        # symmetrised drift from the optimisation itself, for comparison
-        sym_outcar = _final_cycle_outcar(opt_folder_path)
-        if sym_outcar is None and (opt_folder_path / "OUTCAR").is_file():
-            sym_outcar = opt_folder_path / "OUTCAR"
-        if sym_outcar is not None:
-            _, sym_drift = vp.read_outcar_max_force(sym_outcar)
-            if sym_drift is not None:
-                print(f"Symmetrised drift : {sym_drift:.4f} eV/Ang (optimisation)")
+        if res["max_force"] is not None:
+            print(f"Max force (raw)   : {res['max_force']:.4f} eV/Ang")
+        if res["drift"] is not None:
+            print(f"Net drift (raw)   : {res['drift']:.4f} eV/Ang")
+        if res["sym_drift"] is not None:
+            print(f"Symmetrised drift : {res['sym_drift']:.4f} eV/Ang (optimisation)")
         print(
             "A raw drift much larger than the symmetrised one indicates FFT-grid "
             "/ precision noise - raise PREC/ENCUT or set ADDGRID = .TRUE."
@@ -428,27 +617,31 @@ def unsym_force_check(opt_folder_path, resources=hpc.JobResources(12, "1-0", 1))
         print("")
         return
 
-    # --- run in progress but not finished: don't resubmit ---
-    if check_outcar.is_file():
+    # --- submitted but not finished: don't resubmit ---
+    if state == "running":
         print(
-            f"An unsymmetrised check is already set up in {check_dir} but has not "
-            "finished. Re-run this option once the job completes to read the raw "
-            "force and drift."
+            f"An unsymmetrised check is already submitted in {check_dir} but has "
+            "not finished. Re-run this option once the job completes to read the "
+            "raw force and drift."
         )
         return
 
     # --- otherwise set up + submit the ISYM=0 static single point ---
+    submit_unsym_check(opt_folder_path, resources)
+
+
+def submit_unsym_check(opt_folder_path, resources=hpc.JobResources(12, "1-0", 1)):
+    """Set up and submit the ISYM=0 static point of :func:`unsym_force_check`.
+
+    Returns True when the job was queued, False otherwise (reported).
+    """
+    opt_folder_path = Path(opt_folder_path)
+    missing = _unsym_inputs_missing(opt_folder_path)
+    if missing is not None:
+        print(missing)
+        return False
+    check_dir = opt_folder_path / UNSYM_DIR_NAME
     poscar_opt = opt_folder_path / "POSCAR.Opt"
-    if not (poscar_opt.is_file() and poscar_opt.stat().st_size > 0):
-        print(
-            "Need a completed optimisation (POSCAR.Opt) to run the unsymmetrised "
-            f"check; none found in {opt_folder_path}."
-        )
-        return
-    for name in ("INCAR", "KPOINTS", "POTCAR"):
-        if not (opt_folder_path / name).is_file():
-            print(f"Cannot set up check: {name} missing from {opt_folder_path}.")
-            return
 
     os.makedirs(check_dir, exist_ok=True)
     shutil.copy(poscar_opt, check_dir / "POSCAR")
@@ -472,7 +665,7 @@ def unsym_force_check(opt_folder_path, resources=hpc.JobResources(12, "1-0", 1))
     # driver + job script (a single static run in place; leaves OUTCAR here)
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
     shutil.copy(python_template_dir / "run_single.py", check_dir)
-    sub_job_path = check_dir / "unsym_check_VASP.sub"
+    sub_job_path = check_dir / _UNSYM_SCRIPT
     script_contents = hpc.write_job_script(
         "run_single.py",
         "VASP_unsym",
@@ -488,7 +681,26 @@ def unsym_force_check(opt_folder_path, resources=hpc.JobResources(12, "1-0", 1))
         "Re-run this option after the job finishes to read the raw (unsymmetrised) "
         "max force and drift."
     )
-    hpc.submit_job(sub_job_path)
+    # recorded, so a queued check (no OUTCAR yet) is not submitted a second time
+    submitted = hpc.submit_job(sub_job_path)
+    submission.record_submission(sub_job_path, submitted)
+    return bool(submitted)
+
+
+def latest_contcar(opt_folder_path):
+    """The most recent non-empty CONTCAR of an optimisation, or None.
+
+    From the last restart cycle (Opt-NNN) that has one, else the folder's own.
+    """
+    opt_folder_path = Path(opt_folder_path)
+    for cycle in reversed(_opt_cycles(opt_folder_path)):
+        contcar = cycle / "CONTCAR"
+        if contcar.is_file() and contcar.stat().st_size > 0:
+            return contcar
+    candidate = opt_folder_path / "CONTCAR"
+    if candidate.is_file() and candidate.stat().st_size > 0:
+        return candidate
+    return None
 
 
 def restart_optimisation(opt_folder_path, resources=hpc.JobResources(12, "1-0", 1)):
@@ -504,34 +716,28 @@ def restart_optimisation(opt_folder_path, resources=hpc.JobResources(12, "1-0", 
     gas-phase conformers (``Gas_mols/1_<mol>_optimisation``): the new folder keeps
     this folder's stem, so a gas restart preserves the molecule name and is
     labelled independently of the other molecules under ``Gas_mols``.
+
+    Returns the new optimisation folder when the restart was set up (and
+    submitted, or the submission refused - recorded either way), else None.
     """
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
     opt_folder_path = Path(opt_folder_path)
 
     # most recent CONTCAR from the restart cycles (falls back to the folder's own)
-    latest_contcar = None
-    for cycle in reversed(_opt_cycles(opt_folder_path)):
-        contcar = cycle / "CONTCAR"
-        if contcar.is_file() and contcar.stat().st_size > 0:
-            latest_contcar = contcar
-            break
-    if latest_contcar is None:
-        candidate = opt_folder_path / "CONTCAR"
-        if candidate.is_file() and candidate.stat().st_size > 0:
-            latest_contcar = candidate
-    if latest_contcar is None:
+    contcar = latest_contcar(opt_folder_path)
+    if contcar is None:
         print(
             f"No non-empty CONTCAR found under {opt_folder_path}; there is no "
             "partial geometry to restart from. Set up a fresh optimisation "
             "instead."
         )
-        return
+        return None
 
     # required shared inputs must be present to continue
     for name in ("INCAR", "KPOINTS", "POTCAR"):
         if not (opt_folder_path / name).is_file():
             print(f"Cannot restart: {name} missing from {opt_folder_path}.")
-            return
+            return None
 
     # build a new, higher-labelled optimisation folder alongside this one.
     # Optimisation folders are named "<label>_<stem>_optimisation": the stem is
@@ -557,7 +763,7 @@ def restart_optimisation(opt_folder_path, resources=hpc.JobResources(12, "1-0", 
 
     # seed the continuation: latest geometry as POSCAR, same INCAR/KPOINTS/POTCAR
     new_poscar_path = new_folder / "POSCAR"
-    shutil.copy(latest_contcar, new_poscar_path)
+    shutil.copy(contcar, new_poscar_path)
     for name in ("INCAR", "KPOINTS", "POTCAR"):
         shutil.copy(opt_folder_path / name, new_folder / name)
 
@@ -569,7 +775,7 @@ def restart_optimisation(opt_folder_path, resources=hpc.JobResources(12, "1-0", 
     if vp.check_poscar(new_poscar_path):
         say("FOLDER SET UP FOR OPTIMISATION RESTART")
         print(
-            f"Restarting from {latest_contcar.parent.name}/CONTCAR "
+            f"Restarting from {contcar.parent.name}/CONTCAR "
             f"in new folder {new_folder.name}."
         )
         sub_job_path = new_folder / "optimise_python_VASP.sub"
@@ -582,11 +788,14 @@ def restart_optimisation(opt_folder_path, resources=hpc.JobResources(12, "1-0", 
         )
         with open(sub_job_path, "w") as jobscript:
             jobscript.write(script_contents)
-        hpc.submit_job(sub_job_path)
-    else:
-        print("OVERLAPPING ATOMS IN CONTCAR, RESTART WILL NOT CONTINUE.")
-        print("CLEANING UP DIRECTORY.")
-        shutil.rmtree(new_folder)
+        # recorded like a fresh optimisation's, so the batch steps can tell the
+        # queued restart from one that was never submitted
+        _record_opt_submission(new_folder, hpc.submit_job(sub_job_path))
+        return new_folder
+    print("OVERLAPPING ATOMS IN CONTCAR, RESTART WILL NOT CONTINUE.")
+    print("CLEANING UP DIRECTORY.")
+    shutil.rmtree(new_folder)
+    return None
 
 
 def plot_ionic_trajectory(opt_folder_path):
@@ -716,8 +925,8 @@ def opt_gas_setup(
         # write jobscript
         with open(sub_job_path, "w") as jobscript:
             jobscript.write(script_contents)
-        # submit job
-        hpc.submit_job(sub_job_path)
+        # submit job, and record it so a batch re-run does not queue it twice
+        _record_opt_submission(opt_folder_path, hpc.submit_job(sub_job_path))
     else:
         print("OVERLAPPING ATOMS IN POSCAR, OPTIMISATION WILL NOT CONTINUE.")
         print("CLEANING UP DIRECTORY.")

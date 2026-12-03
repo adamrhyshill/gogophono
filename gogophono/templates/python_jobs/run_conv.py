@@ -83,6 +83,22 @@ if __name__ == "__main__":
 
     kpt_meshes = vp.generate_kpoint_meshes(b_v, b_norm, k_spacing_max, k_spacing_min)
 
+    # With ISMEAR = -5 VASP aborts on meshes with fewer than 4 irreducible
+    # k-points, so skip those; the cutoff sweep then runs on the first usable one.
+    kpt_meshes, too_coarse = vp.drop_tetrahedron_unsafe_meshes(
+        kpt_meshes,
+        os.path.join(input_files_dir, r"POSCAR"),
+        os.path.join(input_files_dir, r"INCAR"),
+    )
+    for n1, n2, n3, _ in too_coarse:
+        print(
+            f"Skipping {n1}x{n2}x{n3} k-mesh: fewer than "
+            f"{vp.TETRAHEDRON_MIN_KPOINTS} irreducible k-points, which the "
+            "tetrahedron method (ISMEAR = -5) cannot run."
+        )
+    if not kpt_meshes:
+        raise Exception("Error: no k-point mesh to test after filtering.")
+
     # Prepare and run tests.
 
     n1, n2, n3, rho = kpt_meshes[0]
@@ -156,7 +172,9 @@ if __name__ == "__main__":
             if n1 == n2 == n3 == 1:
                 vasp_command = vasp_binaries["gam"]
 
-            os.system('{0} > "../{1}.out"'.format(vasp_command, dir_name))
+            # 2>&1: MPI launch errors go to stderr; keep them in the .out file
+            # so a failure report quotes the real reason
+            os.system('{0} > "../{1}.out" 2>&1'.format(vasp_command, dir_name))
             time.sleep(10)
 
             result = vp.read_outcar(r"OUTCAR")
@@ -166,7 +184,17 @@ if __name__ == "__main__":
         # Hack for MKL bug on Thomas.
 
         if result is None:
-            raise Exception("Error: Job failed.")
+            # quote the end of VASP's own output: that is where the real reason
+            # (e.g. "Tetrahedron method fails for NKPT<4") is printed
+            out_path = f"{dir_name}.out"
+            tail = ""
+            if os.path.isfile(out_path):
+                with open(out_path, "r", errors="replace") as out_reader:
+                    tail = "".join(out_reader.readlines()[-15:])
+            raise Exception(
+                f"Error: VASP run {dir_name} did not finish (no complete OUTCAR). "
+                f"Last lines of {out_path}:\n{tail}"
+            )
 
         if result is not None:
             n_kpt_red, n_kpt, _ = vp.read_ibzkpt(os.path.join(dir_name, r"IBZKPT"))

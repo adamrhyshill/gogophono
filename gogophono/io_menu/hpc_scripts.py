@@ -6,6 +6,7 @@ import sys
 import subprocess as sp
 from gogophono.io_menu.config import get_config, get_system_name
 from gogophono.io_menu.output import say
+from gogophono.io_menu.prompts import ask
 import re
 
 
@@ -213,6 +214,28 @@ def resolve_resources(resources, n_atoms):
     return resources._replace(cores=cores, nodes=nodes, time=walltime, auto=False)
 
 
+def resolve_single_node_resources(resources):
+    """Concrete resources for a multi-threaded job that cannot span nodes.
+
+    phono3py's conductivity runs are one OpenMP process whose memory is set by
+    the q-point mesh (and, for LBTE, the collision matrix), not by the atom
+    count, so the atom-based sizing of :func:`resolve_resources` does not apply.
+    In auto mode this takes one whole node - every core as a thread, and with it
+    the node's full memory - at the system's default walltime. A no-op when the
+    resources were entered by hand.
+    """
+    if not getattr(resources, "auto", False):
+        return resources
+    model = _resource_model()
+    cores = int(model["cores_per_node"])
+    walltime = model.get("default_walltime", "1-00:00:00")
+    say(
+        f"Auto-configured a threaded job: 1 node x {cores} core(s) (the whole "
+        f"node's memory), walltime {walltime}."
+    )
+    return resources._replace(cores=cores, nodes=1, time=walltime, auto=False)
+
+
 def resolve_resources_for_poscar(resources, poscar_path):
     """Auto-size ``resources`` from a POSCAR's atom count when in auto mode.
 
@@ -304,7 +327,7 @@ def prompt_job_resources():
     # the same walltime for every run
     while True:
         auto = (
-            input("Auto-configure job resources (cores, nodes, walltime)? (Y/n): ")
+            ask("Auto-configure job resources (cores, nodes, walltime)? (Y/n): ")
             .strip()
             .lower()
         )
@@ -317,14 +340,14 @@ def prompt_job_resources():
 
     # --- walltime ---
     while True:
-        walltime = input("Enter walltime (HH:MM:SS or D-HH:MM:SS): ").strip()
+        walltime = ask("Enter walltime (HH:MM:SS or D-HH:MM:SS): ").strip()
         if validate_walltime(walltime):
             break
         print("Invalid format. Examples: 02:00:00 or 1-12:00:00")
 
     # --- cores ---
     while True:
-        cores = input("Enter number of cores: ").strip()
+        cores = ask("Enter number of cores: ").strip()
         if cores.isdigit() and int(cores) > 0:
             cores = int(cores)
             break
@@ -332,13 +355,187 @@ def prompt_job_resources():
 
     # --- nodes ---
     while True:
-        nodes = input("Enter number of nodes: ").strip()
+        nodes = ask("Enter number of nodes: ").strip()
         if nodes.isdigit() and int(nodes) > 0:
             nodes = int(nodes)
             break
         print("Nodes must be a positive integer")
 
     return JobResources(cores, walltime, nodes, auto=False)
+
+
+# Largest array a scheduler accepts if it can't be asked and the system config
+# does not say. SLURM's stock MaxArraySize is 1001, and an index must be BELOW
+# it, so 1-1000 is the most one array can hold; SGE's stock max_aj_tasks is
+# 75000.
+DEFAULT_MAX_ARRAY_SIZE = {"SLURM": 1000, "SGE": 75000}
+
+# scheduler query -> pattern for the limit in its output
+_ARRAY_LIMIT_QUERIES = {
+    "SLURM": (["scontrol", "show", "config"], r"^\s*MaxArraySize\s*=\s*(\d+)"),
+    "SGE": (["qconf", "-sconf"], r"^\s*max_aj_tasks\s+(\d+)"),
+}
+
+_detected_array_limit = {}
+
+
+def detect_max_array_size(scheduler):
+    """Ask the scheduler for its job-array limit; None if it can't be asked.
+
+    Works on the login node, where the workflow submits from. The answer is
+    cached for the session. SLURM reports MaxArraySize, which the highest index
+    must stay below, so an array 1..N holds at most MaxArraySize - 1 tasks. SGE
+    reports max_aj_tasks directly, where 0 means no limit.
+    """
+    if scheduler in _detected_array_limit:
+        return _detected_array_limit[scheduler]
+    limit = None
+    query = _ARRAY_LIMIT_QUERIES.get(scheduler)
+    if query is not None:
+        cmd, pattern = query
+        try:
+            out = sp.run(cmd, capture_output=True, text=True, timeout=15).stdout
+        except (OSError, sp.SubprocessError):
+            out = ""
+        match = re.search(pattern, out or "", re.MULTILINE)
+        if match:
+            value = int(match.group(1))
+            if scheduler == "SLURM":
+                limit = value - 1 if value > 1 else None
+            elif scheduler == "SGE":
+                limit = value if value > 0 else sys.maxsize
+    _detected_array_limit[scheduler] = limit
+    return limit
+
+
+def max_array_size():
+    """The most tasks one job array may hold on the configured system.
+
+    In order: hpc.max_array_size in workflow_config.yaml (an explicit override),
+    then what the scheduler itself reports, then the scheduler's stock default.
+    """
+    try:
+        config = get_config() or {}
+    except Exception:
+        config = {}
+    value = (config.get("hpc") or {}).get("max_array_size")
+    try:
+        if value and int(value) > 0:
+            return int(value)
+    except (TypeError, ValueError):
+        pass
+    scheduler = config.get("type", "SLURM")
+    detected = detect_max_array_size(scheduler)
+    if detected:
+        return detected
+    return DEFAULT_MAX_ARRAY_SIZE.get(scheduler, 1000)
+
+
+def array_chunks(n_tasks, max_size, throttle=None):
+    """Split ``n_tasks`` array tasks into arrays the scheduler will accept.
+
+    Returns ``[(offset, size, chunk_throttle), ...]``: each part is submitted as
+    its own array 1..size, and its task i handles item ``offset + i``. A pair-
+    displacement set easily runs past SLURM's stock 1000-task limit, and an
+    over-sized array is rejected outright at submission.
+
+    The parts queue side by side, so the concurrency cap is shared between them
+    (rounded down, at least 1 each) - otherwise splitting would multiply how many
+    single points run at once.
+    """
+    if n_tasks <= 0:
+        return []
+    max_size = max(1, int(max_size))
+    n_parts = -(-n_tasks // max_size)  # ceiling division
+    # spread the tasks evenly rather than leaving a small final part
+    base, extra = divmod(n_tasks, n_parts)
+    chunk_throttle = None
+    if throttle and throttle > 0:
+        chunk_throttle = max(1, throttle // n_parts)
+    chunks, offset = [], 0
+    for i in range(n_parts):
+        size = base + (1 if i < extra else 0)
+        chunks.append((offset, size, chunk_throttle))
+        offset += size
+    return chunks
+
+
+# VASP 5.4.4 here is pure MPI, one rank per allocated core. Left unset, a
+# threaded MKL/OpenBLAS (in VASP or in numpy/phonopy) may start a thread per
+# visible core inside every rank, oversubscribing the allocation: a run then
+# crawls with CPU time ~= wall time. The ARCHER script and the hand-written CSF3
+# scripts this tool replaces already pinned these to 1.
+_SINGLE_THREAD_EXPORTS = {
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+}
+
+# placeholder for 'modules' meaning "already on PATH, nothing to load"
+_NO_MODULE = "PATH"
+
+
+def _modules_to_load(config):
+    """Every module the job needs, in load order and without repeats.
+
+    The python (anaconda) modules come first and the VASP builds' after, so the
+    VASP toolchain - its compilers and MPI - is what ends up first on PATH. All
+    of a program's modules are loaded, not only the first: a locally built VASP
+    typically needs its compiler, MPI and HDF5 modules together. The ``PATH``
+    placeholder (software already on PATH) loads nothing.
+    """
+    software = config.get("software") or {}
+    order = ["anaconda", "vasp_std", "vasp_gam"]
+    order += [name for name in software if name not in order]
+    modules = []
+    for name in order:
+        for module in (software.get(name) or {}).get("modules") or []:
+            module = str(module).strip()
+            if module and module != _NO_MODULE and module not in modules:
+                modules.append(module)
+    return modules
+
+
+def _environment_section(config):
+    """Shell lines that set up a job's environment before python starts.
+
+    Driven by the system's settings:
+
+    * ``environment.module_purge: true`` starts with ``module purge``, for
+      builds that must not inherit the login environment's modules;
+    * every module under ``software`` is loaded (see :func:`_modules_to_load`);
+    * the single-thread defaults are exported, then ``environment.exports``
+      (written verbatim, so ``${LD_LIBRARY_PATH}:/my/lib`` appends); an export
+      of a default's name replaces that default.
+    """
+    environment = config.get("environment") or {}
+    lines = []
+    if environment.get("module_purge"):
+        lines += ["module purge", ""]
+    lines += [f"module load {module}" for module in _modules_to_load(config)]
+
+    exports = dict(_SINGLE_THREAD_EXPORTS)
+    exports.update(
+        {str(k): str(v) for k, v in (environment.get("exports") or {}).items()}
+    )
+    lines.append("")
+    lines += [f"export {key}={value}" for key, value in exports.items()]
+    return "\n".join(lines)
+
+
+def _optional_directives(config, prefix, *lines):
+    """The optional directive lines of a job header, one per line, blanks dropped.
+
+    ``lines`` are directives the caller built (qos, job array; empty when not
+    wanted); ``hpc.extra_directives`` are appended between them and the array
+    line. Each extra entry is the directive's body (e.g.
+    ``--distribution=block:block``); the scheduler's prefix (``#SBATCH`` /
+    ``#$``) is added here.
+    """
+    entries = (config.get("hpc") or {}).get("extra_directives") or []
+    extras = [f"{prefix} {str(entry).strip()}" for entry in entries]
+    *leading, last = lines
+    return "\n".join(line for line in [*leading, *extras, last] if line)
 
 
 def write_job_script(
@@ -419,8 +616,6 @@ conda deactivate
                 pe_name = pe_multinode
             # optional: omitted entirely on systems with no qos to request
             qos = config["hpc"].get("qos", "")
-            anaconda_mod = config["software"]["anaconda"]["modules"][0]
-            vasp_mod = config["software"]["vasp_std"]["modules"][0]
 
             # Detect active Python environment
             env_info = detect_python_environment()
@@ -444,11 +639,9 @@ conda deactivate
 #SBATCH -p {pe_name}
 #SBATCH -J {job_name}
 #SBATCH -A {account_name}
-{f"#SBATCH --qos={qos}" if qos else ""}
-{array_directive}
+{_optional_directives(config, "#SBATCH", f"#SBATCH --qos={qos}" if qos else "", array_directive)}
 
-module load {anaconda_mod}
-module load {vasp_mod}
+{_environment_section(config)}
 
 # Activate the environment
 {activate_cmd}
@@ -466,8 +659,6 @@ source deactivate
         # SGE_template_script.sub). It has NOT been run against a live SGE
         # cluster - check the generated .sub before relying on a large batch.
         pe_name = config["hpc"]["parallel_environments"]
-        anaconda_mod = config["software"]["anaconda"]["modules"][0]
-        vasp_mod = config["software"]["vasp_std"]["modules"][0]
 
         env_info = detect_python_environment()
         say(env_info)
@@ -498,10 +689,9 @@ source deactivate
 #$ -pe {pe_name} {total_tasks}
 #$ -N {job_name}
 #$ -l h_rt={walltime_to_hms(walltime)}
-{sge_array}
+{_optional_directives(config, "#$", sge_array)}
 
-module load {anaconda_mod}
-module load {vasp_mod}
+{_environment_section(config)}
 
 # Activate the environment
 {activate_cmd}
@@ -523,6 +713,7 @@ source deactivate
 
 
 def submit_job(job_path):
+    """Submit a job script from its own folder. Returns True when it was queued."""
     # absolute path to job folder
     abs_path = Path(job_path).parent.absolute()
     # sbatch must run from the job folder so relative paths in the SLURM script
@@ -554,13 +745,16 @@ def submit_job(job_path):
         # sbatch prints e.g. "Submitted batch job 123456"; surface the id if present
         detail = f" ({submit_msg})" if submit_msg else ""
         print(f"QUEUED: {job_path}{detail}")
+        return True
     except FileNotFoundError:
         print(
             f"Error submitting job: '{submit_cmd}' not found. Is this a "
             f"{scheduler} system with its scheduler on PATH?"
         )
+        return False
     except sp.CalledProcessError as e:
         print("Error submitting job:")
         print(e.stderr)
+        return False
     finally:
         os.chdir(prev_cwd)

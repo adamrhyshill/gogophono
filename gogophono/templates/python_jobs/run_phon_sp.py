@@ -9,6 +9,13 @@
 # independent runs execute concurrently; when run outside an array (no
 # SLURM_ARRAY_TASK_ID) it falls back to running every displacement serially in
 # the one job.
+#
+#   python run_phon_sp.py [--offset=N] [n_cores]
+#
+# A displacement set bigger than the scheduler's array limit is submitted as
+# several arrays; each later part passes --offset, so its task i runs
+# displacement N + i. n_cores is the MPI rank count for VASP (absent on systems
+# whose launcher works it out, e.g. srun on ARCHER).
 import glob
 import os
 import shutil
@@ -18,8 +25,22 @@ import time
 import gogophono.tools.vasp_parse as vp
 from gogophono.io_menu.config import config
 
-if len(sys.argv) > 1:
-    RunVASP = f'{config["software"]["vasp_std"]["executable_cmd"]} {sys.argv[1]} {config["software"]["vasp_std"]["executable_name"]}'
+
+def parse_args(argv):
+    """(offset, n_cores or None) from the command line."""
+    offset, cores = 0, None
+    for arg in argv[1:]:
+        if arg.startswith("--offset="):
+            offset = int(arg.split("=", 1)[1])
+        elif arg.isdigit():
+            cores = arg
+    return offset, cores
+
+
+OFFSET, CORES = parse_args(sys.argv)
+
+if CORES is not None:
+    RunVASP = f'{config["software"]["vasp_std"]["executable_cmd"]} {CORES} {config["software"]["vasp_std"]["executable_name"]}'
 else:
     RunVASP = f'{config["software"]["vasp_std"]["executable_cmd"]} {config["software"]["vasp_std"]["executable_name"]}'
 
@@ -89,11 +110,12 @@ if __name__ == "__main__":
         "SGE_TASK_ID"
     )
     if task_id is not None:
-        idx = int(task_id)
+        # this part of a split submission starts after OFFSET displacements
+        idx = OFFSET + int(task_id)
         if idx < 1 or idx > len(disp_files):
             print(
-                "Error: array task {0} out of range 1-{1}.".format(
-                    idx, len(disp_files)
+                "Error: array task {0} (offset {1}) out of range 1-{2}.".format(
+                    task_id, OFFSET, len(disp_files)
                 )
             )
             sys.exit(1)

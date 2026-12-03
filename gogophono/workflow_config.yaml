@@ -7,6 +7,11 @@ csf3:
   hpc:
     parallel_environments: "multicore"
     qos: ""
+    # optional: the most tasks one job array may hold. Normally read from the
+    # scheduler ('scontrol show config' MaxArraySize, minus one), falling back
+    # to 1000; set this only to override it. Bigger force sets are split into
+    # several arrays automatically.
+    # max_array_size: 1000
 
   # optional: auto-sizing of cores/nodes from the number of atoms. Cores are
   # requested so the allocated memory covers
@@ -28,17 +33,48 @@ csf3:
     default_walltime: "3-00:00:00"
 
   software:
+    # --bind-to none: on shared nodes OpenMPI plans placement against the whole
+    # node, not the cores Slurm allocated. Its default (>2 ranks: bind per
+    # socket, alternating) piled 4 ranks onto 2 cores when a job got a 6 + 2
+    # socket split, slowing VASP ~1000x; --bind-to core instead fails outright
+    # ("hwloc_set_cpubind returned Error") on cores outside the job. Unbound,
+    # the kernel spreads the ranks over the job's own cores.
     vasp_std:
       executable_name: "vasp_std_par"
       modules: ["apps/intel-19.1/vasp/5.4.4"]
-      executable_cmd: "mpirun -n"
+      executable_cmd: "mpirun --bind-to none -n"
     vasp_gam:
       executable_name: "vasp_gam_par"
       modules: ["apps/intel-19.1/vasp/5.4.4"]
-      executable_cmd: "mpirun -n"
+      executable_cmd: "mpirun --bind-to none -n"
     anaconda:
       executable_name: "python"
       modules: ["apps/binapps/anaconda3/2023.03"]
+
+  # optional: use one of the variants under 'profiles' instead of the module
+  # VASP above. Leave empty for the module build; set e.g. "vasp661" for the
+  # Skelton group's shared VASP 6.6.1 build. A profile is laid over this
+  # system's settings, so it lists only what it changes.
+  profile: ""
+  profiles:
+    # VASP 6.6.1 built in the group's shared space (CPU, multicore partition).
+    # It needs its own toolchain modules - and no others - plus the FFT and
+    # AOCL libraries it was linked against.
+    vasp661:
+      environment:
+        module_purge: true
+        exports:
+          LD_LIBRARY_PATH: "${LD_LIBRARY_PATH}:/mnt/chem01-rds/skelton-group/shared/vasp/amd-fftz/lib:/mnt/chem01-rds/skelton-group/shared/vasp/aocl-linux-gcc-5.3.0/5.3.0/gcc/MT/lib"
+      hpc:
+        extra_directives: ["--distribution=block:block"]
+      software:
+        vasp_std:
+          executable_name: "/mnt/chem01-rds/skelton-group/shared/vasp/vasp.6.6.1/csf3_bin/vasp_std"
+          modules: ["compilers/gcc/14.2.0", "mpi/gcc/openmpi/5.0.7-gcc-14.2.0", "libs/gcc/hdf5/1.13.0_mpi5.0.7_gcc14.2.0"]
+        vasp_gam:
+          executable_name: "/mnt/chem01-rds/skelton-group/shared/vasp/vasp.6.6.1/csf3_bin/vasp_gam"
+          modules: ["compilers/gcc/14.2.0", "mpi/gcc/openmpi/5.0.7-gcc-14.2.0", "libs/gcc/hdf5/1.13.0_mpi5.0.7_gcc14.2.0"]
+      pot_dir: "/mnt/chem01-rds/skelton-group/shared/vasp/potpaw_PBE.64"
   pot_dir: "/opt/apps/apps/intel-19.1/vasp/5.4.4/pseudopotentials/potpaw_PBE.54"
 
 csf4:
@@ -51,6 +87,11 @@ csf4:
     # used automatically when a job is auto-sized onto more than one node
     parallel_environments_multinode: "multinode"
     qos: ""
+    # optional: the most tasks one job array may hold. Normally read from the
+    # scheduler ('scontrol show config' MaxArraySize, minus one), falling back
+    # to 1000; set this only to override it. Bigger force sets are split into
+    # several arrays automatically.
+    # max_array_size: 1000
 
   # CSF4 nodes: 40 cores + 192 GB RAM (~4.8 GB/core). Jobs needing more than one
   # node's memory may span up to 5 nodes.
@@ -69,11 +110,11 @@ csf4:
     vasp_std:
       executable_name: "vasp_std"
       modules: ["vasp/5.4.4-iomkl-2020.02"]
-      executable_cmd: "mpirun -n"
+      executable_cmd: "mpirun --bind-to none -n"
     vasp_gam:
       executable_name: "vasp_gam"
       modules: ["vasp/5.4.4-iomkl-2020.02"]
-      executable_cmd: "mpirun -n"
+      executable_cmd: "mpirun --bind-to none -n"
     anaconda:
       executable_name: "python"
       modules: ["anaconda3/2022.10"]
@@ -87,6 +128,11 @@ ARCHER:
   hpc:
     parallel_environments: "ARCHER_QUEUE_NAME"
     qos: "short"
+    # optional: the most tasks one job array may hold. Normally read from the
+    # scheduler ('scontrol show config' MaxArraySize, minus one), falling back
+    # to 1000; set this only to override it. Bigger force sets are split into
+    # several arrays automatically.
+    # max_array_size: 1000
 
   # ARCHER2 standard nodes: 128 cores + 256 GB RAM (~2.0 GB/core). Nodes are
   # allocated whole (exclusive_nodes), so every job takes at least one full node
@@ -128,11 +174,29 @@ GENERIC_SLURM:
     parallel_environments: "SLURM_QUEUE_NAME"
     # leave empty to omit the #SBATCH --qos line entirely
     qos: ""
+    # optional: the most tasks one job array may hold. Normally read from the
+    # scheduler ('scontrol show config' MaxArraySize, minus one), falling back
+    # to 1000; set this only to override it. Bigger force sets are split into
+    # several arrays automatically.
+    # max_array_size: 1000
+    # optional: more '#SBATCH' lines for every job, without the prefix
+    # extra_directives: ["--distribution=block:block"]
 
   # no resources block: cores/nodes auto-sizing falls back to the built-in
   # defaults in gogophono.io_menu.hpc_scripts.DEFAULT_RESOURCE_MODEL. Add one
   # here (see csf4 above) to match this cluster's node specs.
 
+  # optional: job environment for a locally built VASP (see the csf3 profile
+  # for a full example). module_purge starts each job with 'module purge';
+  # exports are written verbatim after the modules load and replace the
+  # default OMP/MKL/OPENBLAS_NUM_THREADS=1 of the same name.
+  # environment:
+  #   module_purge: true
+  #   exports:
+  #     LD_LIBRARY_PATH: "${LD_LIBRARY_PATH}:/path/to/vasp/libs"
+
+  # modules: every module listed is loaded ("PATH" = already on PATH, load
+  # nothing). executable_name may be a full path to a VASP binary.
   software:
     vasp_std:
       executable_name: "vasp_std_par"
@@ -146,6 +210,18 @@ GENERIC_SLURM:
   # pot_dir is read as config["pot_dir"], so it belongs at system level - not
   # nested under software
   pot_dir: ""
+  # optional: the potential set and functional in pot_dir. Normally detected
+  # from its name (e.g. potpaw_PBE.64 -> set 64, PBE); set these only if the
+  # name does not say. They choose which of VASP's recommended potentials
+  # each element gets.
+  # pot_set: 64            # 54 or 64
+  # pot_functional: PBE    # PBE or LDA
+  # optional: potentials to use instead of VASP's recommendation, by element
+  # (folder names in pot_dir). They apply whatever accuracy is chosen in the
+  # menu, which can change them for a session; quote 'No' (nobelium).
+  # pot_overrides:
+  #   Sn: Sn_d_GW
+  #   Se: Se
 
 GENERIC_SGE:
   type: "SGE"
@@ -154,6 +230,10 @@ GENERIC_SGE:
   hpc:
     # the SGE parallel environment to request with '#$ -pe <pe> <slots>'
     parallel_environments: "SGE_QUEUE_NAME"
+    # optional: the most tasks one job array may hold. Normally read from the
+    # scheduler ('qconf -sconf' max_aj_tasks), falling back to 75000; set this
+    # only to override it. Bigger force sets are split into several arrays.
+    # max_array_size: 75000
 
   # no resources block: see the note under GENERIC_SLURM above.
 
@@ -170,3 +250,15 @@ GENERIC_SGE:
   # pot_dir is read as config["pot_dir"], so it belongs at system level - not
   # nested under software
   pot_dir: ""
+  # optional: the potential set and functional in pot_dir. Normally detected
+  # from its name (e.g. potpaw_PBE.64 -> set 64, PBE); set these only if the
+  # name does not say. They choose which of VASP's recommended potentials
+  # each element gets.
+  # pot_set: 64            # 54 or 64
+  # pot_functional: PBE    # PBE or LDA
+  # optional: potentials to use instead of VASP's recommendation, by element
+  # (folder names in pot_dir). They apply whatever accuracy is chosen in the
+  # menu, which can change them for a session; quote 'No' (nobelium).
+  # pot_overrides:
+  #   Sn: Sn_d_GW
+  #   Se: Se

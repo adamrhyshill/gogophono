@@ -1,10 +1,14 @@
+import json
 import math
 import os
 import shutil
 
 from pathlib import Path
 from gogophono.io_menu.file_validation import validate_file, get_file_path
+from gogophono.io_menu.output import wrap
 from gogophono.phonopy_calcs import CalcPOP as calc_pop
+from gogophono.tools import submission
+from gogophono.tools import supersede as supersede_mod
 import gogophono.tools.vasp_parse as vp
 import gogophono.io_menu.hpc_scripts as hpc
 import pandas as pd
@@ -43,8 +47,10 @@ PHON_DIR_NAME = "2_phonopy_calcs"
 QHA_DIR_NAME = "qha_calcs"
 # QHA folders made before the rename, still read so existing runs are not orphaned
 LEGACY_QHA_DIR_NAME = "3_qha_calcs"
-# reserved for the stages still to be built out (phono3py / amset menus)
+# the anharmonic stage, built by gogophono.phono3py_calcs.phono3py_process - it
+# inherits this folder's structure, VASP inputs and force constants
 PHON3PY_DIR_NAME = "3_phono3py_calcs"
+# reserved for the stage still to be built out (amset menu)
 AMSET_DIR_NAME = "4_amset_calcs"
 
 ANALYSIS_DIR_NAME = "analysis"
@@ -132,10 +138,14 @@ def _run_displacements(cwd, dim_str):
     return _run_phonopy_setup(cwd, args, "create displaced supercells")
 
 
-def phonopy_setup(disp_values, opt_folder_path, exists, manual_params=None):
+def phonopy_setup(
+    disp_values, opt_folder_path, exists, manual_params=None, poscar_path=None
+):
     # manual_params is only used on the risky no-optimisation path: a tuple
     # (encut, [ka, kb, kc]) of an un-converged ENCUT and unit-cell KPOINTS mesh
     # supplied by the user. None means the caller has not opted into that path.
+    # poscar_path is that path's structure; the menu asks for it before
+    # anything is written, and left as None it is asked for here.
     if not _valid_disp_values(disp_values):
         return
 
@@ -187,8 +197,9 @@ def phonopy_setup(disp_values, opt_folder_path, exists, manual_params=None):
         vp.write_k_points(phon_kpoints_path, phon_kpoints, "KPOINTS")
 
     else:
-        print("Choose own POSCAR - risky if not optimised")
-        poscar_path = get_file_path("POSCAR for phonopy calc")
+        if poscar_path is None:
+            print("Choose own POSCAR - risky if not optimised")
+            poscar_path = get_file_path("POSCAR for phonopy calc")
         if not validate_file(poscar_path):
             print("POSCAR does not exist. Phonopy setup cannot continue.")
             return
@@ -296,7 +307,7 @@ def supercell_for_target_length(poscar_path, target_length):
     return [max(1, math.ceil(target_length / length)) for length in lengths]
 
 
-def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5):
+def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5, poscar_path=None):
     """Reduce the optimised cell to its primitive cell using phonopy.
 
     Runs ``phonopy --symmetry`` in the phonopy calc folder. That writes
@@ -304,6 +315,10 @@ def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5):
     conventional cell) and prints the detected space group. This should be run
     before creating displaced supercells so the primitive cell / PRIMITIVE_AXIS
     is known when mapping the supercell back.
+
+    Without an optimisation, ``poscar_path`` is the structure to analyse (the
+    menu asks for it before anything is written); left as None it is asked for
+    here when the phonopy folder has no POSCAR yet.
 
     Returns the path to the written PPOSCAR, or None on failure.
     """
@@ -320,8 +335,9 @@ def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5):
         opt_poscar_path = Path(opt_folder_path / "POSCAR.Opt")
         shutil.copy(opt_poscar_path, phon_poscar_path)
     elif not phon_poscar_path.exists():
-        print("Choose own POSCAR - risky if not optimised")
-        poscar_path = get_file_path("POSCAR to reduce to primitive")
+        if poscar_path is None:
+            print("Choose own POSCAR - risky if not optimised")
+            poscar_path = get_file_path("POSCAR to reduce to primitive")
         if validate_file(poscar_path):
             shutil.copy(poscar_path, phon_poscar_path)
         else:
@@ -356,17 +372,79 @@ def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5):
     return pposcar_path
 
 
+def _submit_array_jobs(
+    folder, script, job_name, sub_stem, resources, n_tasks, throttle, dry_run
+):
+    """Write and submit a job array, split into parts if it is too big for one.
+
+    ``script`` is the python driver (it must accept ``--offset=N``, as
+    run_phon_sp.py does). When ``n_tasks`` fits in one array (see
+    :func:`gogophono.io_menu.hpc_scripts.max_array_size`) this writes the single
+    ``<sub_stem>.sub`` it always did; otherwise ``<sub_stem>_partKofN.sub``
+    files, each covering its own slice of the tasks and sharing the
+    concurrency cap. Returns the list of job-script paths, or None if a script
+    could not be written or the scheduler refused one of them (a dry run counts
+    as success: the scripts are written and nothing was refused).
+    """
+    limit = hpc.max_array_size()
+    chunks = hpc.array_chunks(n_tasks, limit, throttle)
+    n_parts = len(chunks)
+    paths = []
+    for part, (offset, size, chunk_throttle) in enumerate(chunks, 1):
+        job_type = script if offset == 0 else f"{script} --offset={offset}"
+        name = (
+            f"{sub_stem}.sub" if n_parts == 1 else f"{sub_stem}_part{part}of{n_parts}.sub"
+        )
+        contents = hpc.write_job_script(
+            job_type,
+            job_name,
+            resources.cores,
+            resources.time,
+            resources.nodes,
+            array_size=size,
+            array_throttle=chunk_throttle,
+        )
+        if contents is None:
+            # write_job_script already reported why; never submit a "None" script
+            return None
+        path = Path(folder) / name
+        with open(path, "w") as jobscript:
+            jobscript.write(contents)
+        paths.append(path)
+
+    if n_parts > 1:
+        print(
+            f"NOTE: {n_tasks} tasks exceed the {limit}-task array limit, so they "
+            f"are split into {n_parts} arrays of ~{chunks[0][1]} (each capped at "
+            f"{chunks[0][2]} running, {n_parts * (chunks[0][2] or 0)} in total). "
+            "Raise hpc.max_array_size in workflow_config.yaml if this cluster "
+            "allows bigger arrays."
+        )
+    # every part is submitted even if an earlier one was refused, so the
+    # scheduler's reasons are all reported in one go
+    results = [_submit_or_dry(path, dry_run) for path in paths]
+    if any(result is False for result in results):
+        return None
+    return paths
+
+
 def _submit_or_dry(sub_job_path, dry_run):
     """Submit a job script, or in dry-run mode report it without submitting.
 
     Dry-run leaves all the prepared inputs (folders, INCAR/KPOINTS, job scripts,
     displacements) in place for inspection but never queues anything, so a setup
-    can be validated without spending HPC time.
+    can be validated without spending HPC time. Returns False when a real
+    submission was refused, True otherwise.
     """
+    # every outcome is recorded beside the script, so a re-run of the batch step
+    # can tell a queued job from one that was only prepared (tools/submission.py)
     if dry_run:
         print(f"[DRY RUN] prepared but not submitted: {sub_job_path}")
-    else:
-        hpc.submit_job(sub_job_path)
+        submission.record_submission(sub_job_path, False, dry_run=True)
+        return True
+    queued = hpc.submit_job(sub_job_path) is not False
+    submission.record_submission(sub_job_path, queued)
+    return queued
 
 
 def phonopy_forces_submit(
@@ -459,25 +537,23 @@ def phonopy_forces_submit(
     # displacement) rather than looping serially in a single allocation: they
     # run concurrently, each needing only a single-displacement walltime, with
     # concurrency capped by PHON_ARRAY_MAX_CONCURRENT.
+    # A set larger than the scheduler's array limit is split into several arrays
+    # (see _submit_array_jobs).
     n_disp = len(disp_files)
-    sub_job_path = Path(phon_folder_path / "phonopy_forces_VASP.sub")
-    script_contents = hpc.write_job_script(
-        "run_phon_sp.py",
-        "VASP_phon_sp",
-        resources.cores,
-        resources.time,
-        resources.nodes,
-        array_size=n_disp,
-        array_throttle=PHON_ARRAY_MAX_CONCURRENT,
-    )
-    with open(sub_job_path, "w") as jobscript:
-        jobscript.write(script_contents)
-
     print(
         f"Submitting {n_disp} displacement single-point calculation(s) as a job "
         f"array (max {PHON_ARRAY_MAX_CONCURRENT} running concurrently)."
     )
-    _submit_or_dry(sub_job_path, dry_run)
+    _submit_array_jobs(
+        phon_folder_path,
+        "run_phon_sp.py",
+        "VASP_phon_sp",
+        "phonopy_forces_VASP",
+        resources,
+        n_disp,
+        PHON_ARRAY_MAX_CONCURRENT,
+        dry_run,
+    )
 
 
 def phonopy_force_sets(opt_folder_path):
@@ -577,6 +653,26 @@ def phonopy_force_sets(opt_folder_path):
 def _phon_folder(opt_folder_path):
     """The 2_phonopy_calcs folder that sits alongside the optimisation folder."""
     return Path(Path(opt_folder_path).parent / PHON_DIR_NAME)
+
+
+# Where a structure's first optimisation lives (opt_process.opt_setup).
+OPT_DIR_NAME = "1_structure_optimisation"
+
+
+def working_folder_opt_path(working_folder):
+    """Stand-in optimisation path for a structure folder with no optimisation.
+
+    Every stage places its folder alongside the optimisation (opt_path.parent /
+    2_phonopy_calcs, ...). With no optimisation the menus used to pass the
+    working folder itself, which put those folders one level UP - beside the
+    structure folder instead of inside it. Pointing at where the optimisation
+    would be (<working>/1_structure_optimisation) puts them inside the working
+    folder, next to where the optimisation will go if one is run later. The
+    path need not exist: the no-optimisation routes never read from it, and
+    the readers that might (band gap, KPOINTS) treat a missing folder as
+    "nothing there".
+    """
+    return Path(working_folder) / OPT_DIR_NAME
 
 
 def _analysis_folder(opt_folder_path, subfolder=None):
@@ -906,19 +1002,200 @@ def _band_yaml_to_csv(yaml_path):
         return None
 
 
-def phonopy_stability_check(opt_folder_path, mesh=(20, 20, 20)):
-    """Check the phonon spectrum for imaginary (unstable) modes.
+# Below this (THz) a mode is called imaginary. The three acoustic branches sit at
+# ~0 at Gamma and dip marginally negative purely from numerics, so zero itself
+# would flag every structure.
+IMAGINARY_TOL_THZ = 0.05
 
-    Rebuilds the force constants from ``phonopy_disp.yaml`` + ``FORCE_SETS`` with
-    the phonopy Python API, samples the frequencies on ``mesh`` and reports the
-    minimum frequency and how many modes fall below zero. A dynamically stable
-    structure has no imaginary modes; the three acoustic branches dip very
-    slightly negative at Gamma purely from numerics, so a small tolerance is used
-    before a mode is called genuinely imaginary. Returns the minimum frequency in
-    THz, or None on failure.
+# Density of the automatic stability mesh, in phonopy's length convention: about
+# length * |b_i| points along reciprocal axis i (|b_i| without the 2*pi). 60 A
+# gives ~15 points per axis on a 4 A cubic cell and ~6 on a 10 A one. The check is
+# a Fourier interpolation (no DFT), so this only sets how finely the zone is
+# scanned - the supercell sets how trustworthy each frequency is.
+STABILITY_MESH_LENGTH = 60.0
+
+# A soft mode near (not at) Gamma shallower than this (THz) is most likely the
+# acoustic branches dipping from numerical noise rather than a real instability.
+SMALL_DIP_THZ = 0.3
+
+# How close to Gamma (in reduced coordinates, every axis) counts as "near Gamma".
+NEAR_GAMMA_Q = 0.15
+
+
+def _supercell_in_primitive(primitive_lattice, supercell_lattice):
+    """The supercell's lattice vectors in units of the primitive cell's (rows).
+
+    Both lattices are row-vector matrices (phonopy's ``cell``). Works for any
+    primitive/supercell pair, including a conventional supercell of an fcc/bcc
+    primitive cell, whose supercell matrix is not diagonal in the primitive basis.
+    """
+    import numpy as np
+
+    smat = np.asarray(supercell_lattice) @ np.linalg.inv(np.asarray(primitive_lattice))
+    rounded = np.rint(smat)
+    if not np.allclose(smat, rounded, atol=1e-4):
+        raise ValueError("supercell is not a lattice multiple of the primitive cell")
+    return rounded.astype(int)
+
+
+def _commensurate_multiples(smat):
+    """Per-axis grid multiples that contain every q-point commensurate with ``smat``.
+
+    The supercell computes the dynamical matrix exactly only at q-points where
+    every supercell vector R gives exp(2 pi i q.R) = 1, i.e. ``smat @ q`` is
+    integer, so q = inv(smat) @ k for integer k. A Gamma-centred grid of N_i points
+    on axis i holds all of them when N_i * inv(smat)[i, j] is an integer for every
+    j - so N_i is the lcm of that row's denominators. For a diagonal supercell
+    this is just the supercell multiplier on each axis.
+    """
+    from fractions import Fraction
+    import numpy as np
+
+    det = abs(int(round(np.linalg.det(smat))))
+    inv = np.linalg.inv(smat)
+    multiples = []
+    for row in inv:
+        lcm = 1
+        for x in row:
+            denom = Fraction(float(x)).limit_denominator(max(det, 1)).denominator
+            lcm = lcm * denom // math.gcd(lcm, denom)
+        multiples.append(lcm)
+    return multiples
+
+
+def auto_stability_mesh(primitive_lattice, multiples, length=STABILITY_MESH_LENGTH):
+    """The automatic stability mesh for a primitive cell and its supercell multiples.
+
+    Each axis gets about ``length * |b_i|`` points (so the scan has the same
+    q-spacing whatever the cell shape), rounded up to a multiple of the
+    supercell's commensurate multiple on that axis - so every q-point the
+    supercell computes exactly is on the grid - and at least two of those, so the
+    points between them are sampled too.
+    """
+    import numpy as np
+
+    recip_lengths = np.linalg.norm(np.linalg.inv(np.asarray(primitive_lattice)), axis=0)
+    mesh = []
+    for b, m in zip(recip_lengths, multiples):
+        base = max(1, int(round(length * b)))
+        mesh.append(int(m * max(2, math.ceil(base / m))))
+    return mesh
+
+
+# The latest stability verdict, written into the phonopy folder by every check
+# (single structure, batch, or the phono3py gate) so the progress report can show
+# it without recomputing phonons. Stamped with FORCE_SETS's modification time, so
+# a verdict on forces that have since been recomputed is reported as stale.
+PHONON_STABILITY_RECORD = "phonon_stability.json"
+
+
+def harmonic_stability(opt_folder_path, mesh=None):
+    """Sample the harmonic phonons and count the imaginary modes; see
+    :func:`_compute_harmonic_stability`. Each successful check also records its
+    verdict in :data:`PHONON_STABILITY_RECORD` for the progress report."""
+    result = _compute_harmonic_stability(opt_folder_path, mesh)
+    if result is not None:
+        _write_stability_record(_phon_folder(opt_folder_path), result)
+    return result
+
+
+def _write_stability_record(phon, result):
+    """Save a stability result (plus its assessment) for the progress report."""
+    import datetime
+
+    force_sets = phon / "FORCE_SETS"
+    record = {
+        **result,
+        "assessment": assess_stability(result)[0],
+        "checked": datetime.datetime.now().isoformat(timespec="seconds"),
+        "force_sets_mtime": (
+            force_sets.stat().st_mtime if force_sets.is_file() else None
+        ),
+    }
+    try:
+        with open(phon / PHONON_STABILITY_RECORD, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, indent=2)
+    except (OSError, TypeError, ValueError) as exc:
+        # the record is a convenience; never let it break the check itself
+        print(f"(could not record the stability verdict in {phon}: {exc})")
+
+
+def read_stability_record(phon):
+    """The recorded stability verdict for a phonopy folder, or None.
+
+    Adds ``stale`` (True when FORCE_SETS changed after the check). An unreadable
+    record counts as no record.
+    """
+    path = Path(phon) / PHONON_STABILITY_RECORD
+    if not path.is_file():
+        return None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or "n_imaginary" not in record:
+        return None
+    force_sets = Path(phon) / "FORCE_SETS"
+    stamp = record.get("force_sets_mtime")
+    record["stale"] = bool(
+        force_sets.is_file()
+        and stamp is not None
+        and abs(force_sets.stat().st_mtime - stamp) > 1e-3
+    )
+    return record
+
+
+def _compute_harmonic_stability(opt_folder_path, mesh=None):
+    """Sample the harmonic phonons on ``mesh`` and count the imaginary modes.
+
+    The quiet half of :func:`phonopy_stability_check`, for callers that act on
+    the answer rather than print it - the phono3py stage, which should not spend
+    hundreds of pair-displacement single points on a structure whose harmonic
+    spectrum is already unstable. Rebuilds the force constants from
+    ``phonopy_disp.yaml`` + ``FORCE_SETS`` with the phonopy API (NAC switched on
+    when a BORN file is present, as phonopy-load does).
+
+    ``mesh`` None (the default) picks one from the cell and supercell (see
+    :func:`auto_stability_mesh`); an explicit three-integer mesh is used as given.
+    Either way the grid is Gamma-centred: phonopy's default Monkhorst-Pack grid
+    shifts an even mesh off Gamma and off the zone boundary, which are exactly
+    where instabilities tend to sit.
+
+    Returns a dict, or None when the harmonic data is not there yet or phonopy
+    fails - the caller decides whether "could not check" is fatal:
+
+    - ``min_freq``, ``mesh``, ``auto_mesh``
+    - ``n_imaginary`` / ``n_modes``: imaginary and total (q-point, band) values on
+      the symmetry-reduced mesh. Only "zero or not" is meaningful; use the next
+      two for how widespread it is (see :func:`describe_imaginary_extent`)
+    - ``n_bands``, ``imaginary_bands``: bands per q-point, and the most of them
+      imaginary at any one q-point
+    - ``imaginary_zone_fraction``: share of the Brillouin zone (symmetry-weighted)
+      with at least one imaginary band
+    - ``min_qpoint``: reduced q-point of the softest mode (primitive basis)
+    - ``exact_soft_freq`` / ``exact_soft_qpoint``: the softest mode over the
+      exactly computed q-points away from Gamma (None when unknown or there are
+      none) - a real soft mode the headline minimum can hide
+    - ``gamma_min_freq``: lowest frequency at Gamma itself
+    - ``supercell_multiples``: per-axis grid multiples holding the supercell's
+      exact q-points (None if the supercell could not be related to the cell)
+    - ``min_commensurate``: whether the softest mode sits on one of those exact
+      q-points (True/False), or None when unknown
+    - ``commensurate_min_freq``: lowest frequency over the exact q-points on the
+      grid, or None when unknown
+    - ``refined_from``: present only when the first pass was borderline (see
+      :data:`REFINE_ASSESSMENTS`) and the mesh was re-sampled at double density;
+      the coarse pass's ``mesh``, ``min_freq``, ``min_qpoint``, ``assessment``
+      and ``mesh_has_exact_points``. Everything else then describes the finer
+      pass, whose grid contains every coarse point, so it can only find the same
+      minimum or a deeper one.
+
+    All frequencies are in THz; see :func:`assess_stability` for what they mean.
     """
     phon = _phon_folder(opt_folder_path)
-    if not _require_postprocess_inputs(phon):
+    if not (
+        (phon / "phonopy_disp.yaml").exists() and (phon / "FORCE_SETS").exists()
+    ):
         return None
 
     try:
@@ -929,38 +1206,869 @@ def phonopy_stability_check(opt_folder_path, mesh=(20, 20, 20)):
         return None
 
     try:
-        # phonopy.load reads phonopy_disp.yaml + FORCE_SETS from the folder and,
-        # when a BORN file is present, switches on the non-analytical correction
-        ph = phonopy.load(
-            str(phon / "phonopy_disp.yaml"),
-            force_sets_filename=str(phon / "FORCE_SETS"),
-            is_nac=(phon / "BORN").exists(),
-        )
-        ph.run_mesh(list(mesh))
-        frequencies = np.asarray(ph.get_mesh_dict()["frequencies"])
+        ph = _load_harmonic(phonopy, phon)
+        # how the supercell relates to the primitive cell the mesh is built on:
+        # needed for the automatic mesh and to tell exact q-points from
+        # interpolated ones. Not fatal for an explicit mesh if it fails.
+        try:
+            prim = np.asarray(ph.primitive.cell, dtype=float)
+            smat = _supercell_in_primitive(prim, np.asarray(ph.supercell.cell, dtype=float))
+            multiples = _commensurate_multiples(smat)
+        except Exception:
+            prim = smat = multiples = None
+
+        auto = mesh is None
+        if auto:
+            if multiples is None:
+                print(
+                    "WARNING: could not relate the supercell to the primitive cell; "
+                    "falling back to a 20x20x20 mesh."
+                )
+                mesh = (20, 20, 20)
+            else:
+                mesh = auto_stability_mesh(prim, multiples)
+
+        result = _sample_stability_mesh(ph, mesh, smat, multiples)
     except Exception as exc:
         print(f"ERROR: could not compute the phonon mesh ({exc}).")
         return None
+    result["auto_mesh"] = auto
 
-    min_freq = float(frequencies.min())
-    # tolerance: acoustic modes at Gamma are ~0 and can be marginally negative
-    tol = 0.05  # THz
-    n_imag = int((frequencies < -tol).sum())
+    # a borderline verdict gets a second, finer look. Doubling every axis keeps
+    # the coarse grid (and its exact q-points) inside the fine one, so the fine
+    # pass only adds points: it can catch a narrow pocket between coarse points,
+    # or show a shallow dip by Gamma deepening as it is sampled closer.
+    label, _ = assess_stability(result)
+    if label in REFINE_ASSESSMENTS:
+        fine_mesh = [2 * n for n in result["mesh"]]
+        try:
+            fine = _sample_stability_mesh(ph, fine_mesh, smat, multiples)
+        except Exception as exc:
+            print(
+                f"WARNING: could not re-sample on a finer {_format_mesh(fine_mesh)} "
+                f"mesh ({exc}); reporting the {_format_mesh(result['mesh'])} pass."
+            )
+            return result
+        fine["auto_mesh"] = auto
+        fine["refined_from"] = {
+            "mesh": result["mesh"],
+            "min_freq": result["min_freq"],
+            "min_qpoint": result["min_qpoint"],
+            "assessment": label,
+            "mesh_has_exact_points": result["mesh_has_exact_points"],
+        }
+        result = fine
+    return result
 
-    print(f"Minimum frequency on the {mesh} mesh: {min_freq:.4f} THz")
-    if n_imag == 0:
-        print(
-            "No imaginary modes beyond numerical tolerance - the structure looks "
-            "dynamically STABLE."
+
+def _load_harmonic(phonopy, phon):
+    """The harmonic phonopy object from a phonopy folder (NAC when BORN is there)."""
+    return phonopy.load(
+        str(phon / "phonopy_disp.yaml"),
+        force_sets_filename=str(phon / "FORCE_SETS"),
+        is_nac=(phon / "BORN").exists(),
+    )
+
+
+def _sample_stability_mesh(ph, mesh, smat, multiples):
+    """Run one Gamma-centred mesh and summarise it (see :func:`harmonic_stability`)."""
+    import numpy as np
+
+    ph.run_mesh(list(mesh), is_gamma_center=True)
+    frequencies = np.asarray(ph.mesh.frequencies)
+    qpoints = np.asarray(ph.mesh.qpoints)
+
+    # frequencies is (n_q, n_bands); the row of the minimum is its q-point
+    min_row = int(np.unravel_index(frequencies.argmin(), frequencies.shape)[0])
+
+    at_gamma = np.all(np.abs(qpoints) < 1e-6, axis=1)
+    gamma_min = float(frequencies[at_gamma].min()) if at_gamma.any() else None
+
+    # how widespread the instability is. phonopy reduces the mesh by symmetry,
+    # so raw counts are over irreducible q-points; the weights give each one's
+    # share of the full zone.
+    imaginary = frequencies < -IMAGINARY_TOL_THZ
+    try:
+        weights = np.asarray(ph.mesh.weights, dtype=float)
+        if weights.shape != (len(qpoints),) or weights.sum() <= 0:
+            raise ValueError
+    except (AttributeError, TypeError, ValueError):
+        weights = np.ones(len(qpoints))  # no usable weights: count points evenly
+    zone_fraction = float(weights[imaginary.any(axis=1)].sum() / weights.sum())
+
+    min_commensurate = commensurate_min = None
+    exact_soft_freq = exact_soft_q = None
+    if smat is not None:
+        kq = qpoints @ smat.T  # smat @ q for every row
+        exact = np.all(np.abs(kq - np.rint(kq)) < 1e-6, axis=1)
+        min_commensurate = bool(exact[min_row])
+        if exact.any():
+            commensurate_min = float(frequencies[exact].min())
+        # the softest exactly computed mode away from Gamma: a real soft mode
+        # there can hide behind a deeper (noise or interpolated) headline minimum
+        rows = np.flatnonzero(exact & ~at_gamma)
+        if rows.size:
+            row_min = frequencies[rows].min(axis=1)
+            best = int(rows[row_min.argmin()])
+            exact_soft_freq = float(frequencies[best].min())
+            exact_soft_q = [round(float(x), 4) for x in qpoints[best]]
+
+    return {
+        "min_freq": float(frequencies.min()),
+        "n_imaginary": int(imaginary.sum()),
+        "n_modes": int(frequencies.size),
+        "n_bands": int(frequencies.shape[1]),
+        "imaginary_bands": int(imaginary.sum(axis=1).max()),
+        "imaginary_zone_fraction": zone_fraction,
+        "exact_soft_freq": exact_soft_freq,
+        "exact_soft_qpoint": exact_soft_q,
+        "mesh": [int(n) for n in mesh],
+        "min_qpoint": [round(float(x), 4) for x in qpoints[min_row]],
+        "gamma_min_freq": gamma_min,
+        "supercell_multiples": multiples,
+        "min_commensurate": min_commensurate,
+        "commensurate_min_freq": commensurate_min,
+        "mesh_has_exact_points": (
+            None
+            if multiples is None
+            else all(int(n) % m == 0 for n, m in zip(mesh, multiples))
+        ),
+    }
+
+
+def zone_percent(fraction):
+    """A Brillouin-zone fraction as a short percentage ("<1%" for a sliver)."""
+    pct = 100.0 * fraction
+    if pct == 0:
+        return "0%"
+    if pct < 1:
+        return "<1%"
+    return f"{pct:.0f}%"
+
+
+def describe_imaginary_extent(result):
+    """How widespread the imaginary modes are, e.g. "2 of 15 bands imaginary,
+    over 12% of the Brillouin zone".
+
+    Records from before the band / zone counts were kept fall back to the raw
+    count, labelled as (q-point, band) values so it is not read as a band count.
+    """
+    bands = result.get("imaginary_bands")
+    fraction = result.get("imaginary_zone_fraction")
+    if bands is None or fraction is None:
+        return (
+            f"{result.get('n_imaginary', 0)} imaginary (q-point, band) values on "
+            "the mesh"
+        )
+    n_bands = result.get("n_bands")
+    of = f" of {n_bands}" if n_bands else ""
+    return (
+        f"up to {bands}{of} band(s) imaginary, over {zone_percent(fraction)} of "
+        "the Brillouin zone"
+    )
+
+
+def _thz(x):
+    """Format a frequency, without printing -0.000 for numerical zeros."""
+    return f"{round(x, 3) + 0.0:.3f}"
+
+
+def _format_q(qpoint):
+    """A reduced q-point for the log, naming Gamma explicitly."""
+    if all(abs(x) < 1e-6 for x in qpoint):
+        return "Gamma (0, 0, 0)"
+    return "(" + ", ".join(f"{x:g}" for x in qpoint) + ")"
+
+
+def _format_mesh(mesh):
+    return "x".join(str(n) for n in mesh)
+
+
+# The verdicts assess_stability gives, with what each one means in general. The
+# batch table prints the ones that appear as its key; the single-structure
+# check prints the specific explanation instead.
+STABILITY_NOTES = {
+    "stable": "No imaginary modes beyond numerical tolerance.",
+    "Gamma optical": (
+        "An optical mode is imaginary at Gamma itself. The acoustic modes there are "
+        "pinned to zero by the acoustic sum rule, so this is a real zone-centre "
+        "instability (often a polar / ferroelectric-type distortion): the "
+        "structure is at a saddle point. Displace along the mode within the same "
+        "cell and re-optimise."
+    ),
+    "noise near Gamma?": (
+        "A shallow dip of the acoustic branches close to Gamma - most often "
+        "numerical: a supercell too small for the force constants to decay, loose "
+        "force convergence (EDIFF), or a small acoustic-sum-rule violation. "
+        "Usually harmless; tighten EDIFF or enlarge the supercell to make it go away."
+    ),
+    "acoustic near Gamma": (
+        "The acoustic branches are strongly imaginary close to Gamma. That is a "
+        "long-wavelength (elastic) instability: usually the cell is not at its "
+        "relaxed minimum (residual stress - check the optimisation converged with "
+        "ISIF=3) or the forces are badly converged, rarely a genuine elastic "
+        "instability."
+    ),
+    "soft mode": (
+        "Imaginary at a q-point the supercell computes exactly, away from Gamma - "
+        "a genuine instability of these force constants. The structure is at a "
+        "saddle point; the distortion that lowers the energy needs a cell "
+        "commensurate with that q (e.g. doubled where q = 1/2), e.g. octahedral "
+        "tilts at zone-boundary points."
+    ),
+    "weak soft mode": (
+        "Slightly imaginary at a q-point the supercell computes exactly. Could be a "
+        "shallow double well or numerical noise - tighten EDIFF and check a "
+        "larger supercell before following it."
+    ),
+    "interpolation?": (
+        "Imaginary only between the q-points the supercell computes exactly, so the "
+        "frequency there is a Fourier interpolation. It may be an artefact of "
+        "force constants truncated by the supercell, or a real long-wavelength "
+        "instability; a larger supercell decides which."
+    ),
+    "unstable": "Imaginary modes found; rerun the stability check for details.",
+}
+
+# Verdicts that hinge on what the grid happened to sample, so harmonic_stability
+# re-samples them at double density: a pocket between grid points ("interpolation?",
+# "weak soft mode") or a dip whose depth depends on how close to Gamma the grid
+# gets ("noise near Gamma?"). Clean spectra and clear instabilities skip it.
+REFINE_ASSESSMENTS = ("interpolation?", "weak soft mode", "noise near Gamma?")
+
+
+def _near_gamma(q):
+    return all(abs(x) <= NEAR_GAMMA_Q for x in q)
+
+
+def _repeat_for_q(q):
+    """Primitive-cell repeats a distortion with wavevector q needs on each axis."""
+    from fractions import Fraction
+
+    return [Fraction(float(x)).limit_denominator(24).denominator for x in q]
+
+
+def assess_stability(result):
+    """Classify a :func:`harmonic_stability` result and explain it.
+
+    Returns ``(label, lines)``: ``label`` is a key of :data:`STABILITY_NOTES`,
+    ``lines`` the explanation for this structure (empty when stable). Keys that
+    an older or partial result lacks are treated as unknown.
+    """
+    if not result["n_imaginary"]:
+        return "stable", []
+
+    min_freq = result["min_freq"]
+    q = result.get("min_qpoint")
+    if q is None:
+        return "unstable", [
+            f"Minimum {min_freq:.3f} THz; the q-point of the softest mode was not "
+            "recorded, so rerun the stability check for a full assessment."
+        ]
+    at_gamma = all(abs(x) < 1e-6 for x in q)
+    gamma_min = result.get("gamma_min_freq")
+    if gamma_min is None and at_gamma:
+        gamma_min = min_freq
+    exact = result.get("min_commensurate")
+    exact_min = result.get("commensurate_min_freq")
+    tol = IMAGINARY_TOL_THZ
+    qs = _format_q(q)
+
+    if gamma_min is not None and gamma_min < -tol:
+        label = "Gamma optical"
+        lines = [
+            f"An optical mode is imaginary at Gamma ({gamma_min:.3f} THz). The "
+            "acoustic sum rule pins the acoustic modes there to zero, so this is "
+            "a real zone-centre instability (often a polar / ferroelectric-type "
+            "distortion), not numerical noise.",
+            "The structure is at a saddle point: displace along this mode in the "
+            "same cell and re-optimise to reach the lower-symmetry minimum.",
+        ]
+        if not at_gamma:
+            lines.append(
+                f"(The softest mode overall is at q = {qs}, {min_freq:.3f} THz, so "
+                "the instability also extends away from Gamma.)"
+            )
+    elif _near_gamma(q) and abs(min_freq) < SMALL_DIP_THZ:
+        label = "noise near Gamma?"
+        lines = [
+            f"The only dip is shallow ({min_freq:.3f} THz) and close to Gamma "
+            f"(q = {qs}), on the acoustic branches - Gamma itself is clean.",
+            "That is most often numerical: a supercell too small for the force "
+            "constants to decay, loose force convergence (EDIFF), or a small "
+            "acoustic-sum-rule violation. Usually harmless for thermal properties; "
+            "tighten EDIFF or enlarge the supercell to confirm it goes away.",
+        ]
+    elif _near_gamma(q):
+        label = "acoustic near Gamma"
+        lines = [
+            f"The acoustic branches are strongly imaginary near Gamma "
+            f"({min_freq:.3f} THz at q = {qs}) while Gamma itself is clean.",
+            "That is a long-wavelength (elastic) instability. Most often the cell "
+            "is not at its relaxed minimum (residual stress - check the "
+            "optimisation converged with ISIF=3) or the forces are badly "
+            "converged; only rarely is the material genuinely elastically unstable.",
+        ]
+    elif exact is False:
+        label = "interpolation?"
+        lines = [
+            f"The softest mode ({min_freq:.3f} THz at q = {qs}) lies between the "
+            "q-points the supercell computes exactly, so its frequency is a "
+            "Fourier interpolation.",
+        ]
+        multiples = result.get("supercell_multiples")
+        if result.get("mesh_has_exact_points") is False:
+            lines.append(
+                f"But this {_format_mesh(result['mesh'])} mesh is not a multiple of "
+                f"{_format_mesh(multiples)}, so it skips some of the exactly "
+                "computed q-points - the real minimum may sit on one of them (e.g. "
+                "the zone boundary, q = 1/2). Rerun with the automatic mesh before "
+                "reading anything into this."
+            )
+        elif exact_min is not None and exact_min >= -tol:
+            lines.append(
+                "Every exactly computed q-point is stable (lowest "
+                f"{_thz(exact_min)} THz), so this may be an interpolation artefact "
+                "of force constants truncated by the supercell - or a real "
+                "instability with a wavelength longer than the supercell. A larger "
+                "supercell decides which."
+            )
+        else:
+            lines.append(
+                "Exactly computed q-points are imaginary too (lowest "
+                f"{_thz(exact_min)} THz), so the instability is real; the interpolated "
+                "minimum just marks where it is deepest."
+                if exact_min is not None
+                else "Check with a larger supercell before acting on it."
+            )
+    else:
+        label, lines = _soft_mode_lines(q, min_freq, exact)
+
+    # the label above follows the softest mode overall; a real soft mode at an
+    # exactly computed q-point can sit behind it
+    masked = masked_soft_mode(result)
+    if masked is not None:
+        mq, mfreq = masked
+        if label in ("noise near Gamma?", "interpolation?"):
+            headline = label
+            label, lines = _soft_mode_lines(mq, mfreq, True)
+            lines.append(
+                f"The softest mode overall ({min_freq:.3f} THz at q = {qs}) is "
+                + (
+                    "a shallow dip near Gamma, most likely numerical noise"
+                    if headline == "noise near Gamma?"
+                    else "between the exactly computed q-points (an interpolation)"
+                )
+                + f", so on its own it would read as '{headline}'. The exactly "
+                "computed mode above is the one that matters."
+            )
+        else:
+            lines.append(
+                f"Also: an imaginary mode at a q-point the supercell computes "
+                f"exactly, {mfreq:.3f} THz at q = {_format_q(mq)}. It is a separate "
+                "instability; after following the mode above and re-optimising, "
+                "check whether it is still there."
+            )
+
+    refined = result.get("refined_from")
+    if refined:
+        lines.append(_refinement_line(refined, result, label))
+    return label, lines
+
+
+def _soft_mode_lines(q, freq, exact):
+    """Label and explanation for an imaginary mode at ``q`` away from Gamma."""
+    repeat = _repeat_for_q(q)
+    weak = abs(freq) < SMALL_DIP_THZ
+    label = "weak soft mode" if weak else "soft mode"
+    where = "a q-point the supercell computes exactly" if exact else "a q-point"
+    lines = [
+        f"Imaginary mode at {where}: {freq:.3f} THz at q = {_format_q(q)}, away "
+        "from Gamma.",
+    ]
+    if weak:
+        lines.append(
+            "It is shallow, so it could be a weak double well or numerical "
+            "noise - tighten EDIFF and check a larger supercell before "
+            "following it."
         )
     else:
-        print(
-            f"*** {n_imag} imaginary mode(s) below -{tol} THz - the structure is "
-            "dynamically UNSTABLE at this level. It may be at a saddle point; "
-            "consider following the soft mode to a lower-symmetry minimum, or "
-            "check the supercell size and force convergence. ***"
+        lines.append(
+            "This is a genuine instability of these force constants: the "
+            "structure is at a saddle point (zone-boundary modes like this are "
+            "typically octahedral tilts or antiferro-distortions)."
         )
-    return min_freq
+    lines.append(
+        "Following it needs a cell repeating every "
+        f"{repeat[0]}x{repeat[1]}x{repeat[2]} primitive cells (q is in reduced "
+        "coordinates of the primitive reciprocal lattice): displace along the "
+        "mode in that cell and re-optimise."
+    )
+    return label, lines
+
+
+def masked_soft_mode(result):
+    """An imaginary mode at an exactly computed q-point that is not the headline.
+
+    Returns ``(q, freq)`` for the softest exactly computed mode away from Gamma
+    when it is imaginary, is not the overall minimum itself, and is not just
+    another near-Gamma dip (those are judged by the headline rules). Otherwise
+    None - including for results recorded before this was tracked.
+    """
+    freq = result.get("exact_soft_freq")
+    q = result.get("exact_soft_qpoint")
+    if freq is None or q is None or freq >= -IMAGINARY_TOL_THZ:
+        return None
+    if freq <= result["min_freq"] + 1e-6:
+        return None  # it is the overall minimum: the headline already covers it
+    if _near_gamma(q):
+        return None
+    return [float(x) for x in q], float(freq)
+
+
+def _refinement_line(refined, result, label):
+    """What the finer pass of a borderline result showed."""
+    coarse, fine = _format_mesh(refined["mesh"]), _format_mesh(result["mesh"])
+    q = result["min_qpoint"]
+    unmoved = (
+        abs(refined["min_freq"] - result["min_freq"]) < 0.01
+        and all(abs(a - b) < 1e-3 for a, b in zip(refined["min_qpoint"], q))
+    )
+    start = f"Borderline on the {coarse} mesh, so re-checked on a finer {fine} one: "
+    if unmoved:
+        return start + (
+            f"the minimum did not move ({result['min_freq']:.3f} THz at the same q), "
+            "so it is not an artefact of where the coarse grid happened to sample."
+        )
+    text = start + (
+        f"the minimum went from {refined['min_freq']:.3f} THz at q = "
+        f"{_format_q(refined['min_qpoint'])} to {result['min_freq']:.3f} THz at "
+        f"q = {_format_q(q)}"
+    )
+    if label != refined["assessment"]:
+        text += f", changing the assessment from '{refined['assessment']}'"
+    elif label == "noise near Gamma?":
+        text += (
+            " - it stays shallow even sampled closer to Gamma, consistent with "
+            "numerical noise"
+        )
+    return text + ". The report above uses the finer mesh."
+
+
+def describe_stability_mesh(result):
+    """Which mesh was used and why, plus any borderline re-sampling."""
+    # describe the first pass's mesh; a refinement is appended after it
+    first = result.get("refined_from") or result
+    mesh = _format_mesh(first["mesh"])
+    multiples = result.get("supercell_multiples")
+    if not result.get("auto_mesh"):
+        text = f"Mesh {mesh} (Gamma-centred, as requested)."
+        if first.get("mesh_has_exact_points") is False:
+            text += (
+                f" NOTE: not a multiple of the supercell's {_format_mesh(multiples)}, "
+                "so some q-points the supercell computes exactly (often the zone "
+                "boundary) are skipped - leave the mesh blank for an automatic one "
+                "that has them."
+            )
+    else:
+        why = (
+            f"; a multiple of {_format_mesh(multiples)} so every q-point the "
+            "supercell computes exactly is on the grid"
+            if multiples
+            else ""
+        )
+        text = (
+            f"Mesh {mesh} (automatic, Gamma-centred: ~{STABILITY_MESH_LENGTH:g} A "
+            f"density{why})."
+        )
+    if result.get("refined_from"):
+        text += (
+            f" The result was borderline ('{first['assessment']}'), so it was "
+            f"re-sampled on a finer {_format_mesh(result['mesh'])} mesh."
+        )
+    return text
+
+
+def print_stability_report(result, indent=""):
+    """Print the verdict and explanation for one :func:`harmonic_stability` result.
+
+    Laid out in blank-line separated blocks - the mesh, the verdict, what it
+    means, how to confirm it - so the long explanation lines stay readable.
+    """
+    tol = IMAGINARY_TOL_THZ
+    print(f"{indent}{describe_stability_mesh(result)}")
+    where = (
+        f" at q = {_format_q(result['min_qpoint'])}" if result.get("min_qpoint") else ""
+    )
+    print(f"\n{indent}Minimum frequency: {result['min_freq']:.4f} THz{where}")
+    label, lines = assess_stability(result)
+    if label == "stable":
+        print(
+            f"{indent}No imaginary modes beyond -{tol} THz - the structure looks "
+            "dynamically STABLE."
+        )
+        return label
+    print(
+        f"{indent}*** {describe_imaginary_extent(result)} (below -{tol} THz) - "
+        f"assessment: {label} ***"
+    )
+    print()
+    for line in lines:
+        print(wrap(line, f"{indent}  - "))
+    print()
+    print(wrap(CONFIRM_ADVICE, f"{indent}  - "))
+    return label
+
+
+# How to confirm a verdict. A different q-mesh cannot: every mesh reads the same
+# force constants, so it only changes which q-points are looked at. Whether an
+# interpolated or near-Gamma dip is real is settled by a larger supercell.
+CONFIRM_ADVICE = (
+    "To confirm: look at the band structure (Analysis menu) to see whether a whole "
+    "branch goes soft or only a spike near Gamma. Anything not on a q-point the "
+    "supercell computes exactly is settled by a larger supercell (new forces), "
+    "not by a different mesh - every mesh reads the same force constants."
+)
+
+
+def phonopy_stability_check(opt_folder_path, mesh=None):
+    """Check the phonon spectrum for imaginary (unstable) modes.
+
+    Rebuilds the force constants from ``phonopy_disp.yaml`` + ``FORCE_SETS`` with
+    the phonopy Python API, samples the frequencies on ``mesh`` (automatic from
+    the cell and supercell when None) and reports the minimum frequency, how many
+    modes fall below the tolerance, and what the pattern of imaginary modes most
+    likely means (see :func:`assess_stability`). Returns the minimum frequency in
+    THz, or None on failure.
+    """
+    phon = _phon_folder(opt_folder_path)
+    if not _require_postprocess_inputs(phon):
+        return None
+
+    result = harmonic_stability(opt_folder_path, mesh)
+    if result is None:
+        return None
+
+    print()
+    label = print_stability_report(result)
+    if label in FOLLOWABLE_ASSESSMENTS:
+        print(wrap(
+            "To build the distorted structure automatically: Phonopy -> Checks "
+            "-> Follow the soft mode (or Workflow -> Batch phonons -> Follow soft "
+            "modes for a whole folder).",
+            "  - ",
+        ))
+    return result["min_freq"]
+
+
+# ---------------------------------------------------------------------------
+# Following a soft mode to a lower-symmetry structure
+# ---------------------------------------------------------------------------
+
+# Largest single-atom displacement (A) of the distorted structure. Big enough
+# that the optimiser sees a clear force down the soft mode, small enough to stay
+# in the basin the harmonic mode describes; the optimisation sets the final size.
+SOFT_MODE_AMPLITUDE = 0.1
+
+# The verdicts worth following: a soft mode at a q-point the force constants
+# describe properly. Noise near Gamma and an acoustic dip call for better
+# numerics or a better relaxation instead, and an interpolated minimum may not
+# be real - following any of those would chase an artefact.
+FOLLOWABLE_ASSESSMENTS = ("Gamma optical", "soft mode", "weak soft mode")
+
+# Written into each distorted structure's folder: where it came from.
+SOFT_MODE_RECORD = "soft_mode_origin.json"
+
+# Most primitive-cell repeats a followed q-point may need per axis.
+_MAX_REPEAT = 12
+
+NOT_FOLLOWABLE_ADVICE = {
+    "stable": "the spectrum is stable - nothing to follow.",
+    "noise near Gamma?": (
+        "the dip looks numerical, so a distortion would chase noise. Tighten "
+        "EDIFF or enlarge the supercell and recompute the forces instead."
+    ),
+    "acoustic near Gamma": (
+        "an acoustic instability near Gamma usually means the cell is not fully "
+        "relaxed. Re-optimise (ISIF=3, tighter EDIFFG) and recompute the phonons."
+    ),
+    "interpolation?": (
+        "the softest mode is only interpolated and may not be real. Confirm it "
+        "with a larger supercell before following it."
+    ),
+    "unstable": "the softest q-point is unknown - rerun the stability check.",
+}
+
+
+def _soft_mode_q(result, label):
+    """The q-point to follow: the softest mode; Gamma for a zone-centre one whose
+    overall minimum sits at an interpolated point; or, for a soft mode hidden
+    behind a noise / interpolated minimum (:func:`masked_soft_mode`), that one."""
+    q = result["min_qpoint"]
+    if label == "Gamma optical" and result.get("min_commensurate") is False:
+        return [0.0, 0.0, 0.0]
+    masked = masked_soft_mode(result)
+    if label in ("soft mode", "weak soft mode") and masked is not None:
+        return masked[0]
+    return [float(x) for x in q]
+
+
+def _soft_mode_tag(q):
+    """Folder suffix for a followed q-point: Gamma, or the q-point folded to [0, 1)."""
+    folded = [round(x % 1.0, 4) % 1.0 for x in q]
+    if all(abs(x) < 1e-6 for x in folded):
+        return "Gamma"
+    return "q" + "_".join(f"{x:g}" for x in folded)
+
+
+def soft_mode_distortion(ph, q, amplitude=SOFT_MODE_AMPLITUDE):
+    """Displace the unit cell along the softest mode at ``q``.
+
+    ``q`` is in reduced coordinates of the primitive reciprocal lattice (as
+    phonopy reports it). The distorted cell repeats the unit cell ``repeat``
+    times per axis, the smallest diagonal repeat in which the mode's phase
+    exp(2 pi i q.r) is periodic. Each atom moves by Re[e_k exp(2 pi i q.r)] /
+    sqrt(m) (phonopy's convention: e_k the eigenvector on the matching primitive
+    atom, r its Cartesian position), with the global phase picked so the largest
+    component is real, scaled so the largest displacement is ``amplitude`` A.
+
+    A degenerate mode (e.g. the three partners of a cubic soft mode) comes out of
+    the eigensolver as an arbitrary mix, which would give a needlessly triclinic
+    structure. So the degenerate subspace is searched instead: each atom-axis
+    unit displacement is projected onto it, and the resulting direction with the
+    most symmetry operations is taken - the single-axis polarisation or tilt.
+
+    Returns ``(atoms, info)``: the distorted PhonopyAtoms and a dict with the
+    mode's ``frequency`` (THz), its ``degeneracy``, the ``repeat`` and the
+    distorted structure's ``space_group``.
+    """
+    from fractions import Fraction
+
+    import numpy as np
+    import spglib
+    from phonopy.structure.atoms import PhonopyAtoms
+    from phonopy.structure.cells import get_supercell
+
+    q = np.asarray(q, dtype=float)
+    ph.run_qpoints([q], with_eigenvectors=True)
+    freqs = np.asarray(ph.qpoints.frequencies[0])
+    eigvecs = np.asarray(ph.qpoints.eigenvectors[0])
+    freq = float(freqs.min())
+    partners = np.abs(freqs - freq) < 0.01
+    degeneracy = int(partners.sum())
+    subspace = eigvecs[:, partners]  # (3 n_prim, degeneracy)
+
+    prim_lat = np.asarray(ph.primitive.cell, dtype=float)
+    unit = ph.unitcell
+    unit_lat = np.asarray(unit.cell, dtype=float)
+    q_cart = q @ np.linalg.inv(prim_lat).T  # sum_i q_i b_i, without the 2*pi
+    q_unit = unit_lat @ q_cart  # q in the unit cell's reduced coordinates
+    repeat = [
+        Fraction(float(x)).limit_denominator(_MAX_REPEAT).denominator for x in q_unit
+    ]
+    if not np.allclose(q_unit * repeat, np.rint(q_unit * repeat), atol=1e-3):
+        raise ValueError(
+            f"q = {q.tolist()} needs more than {_MAX_REPEAT} unit cells per axis"
+        )
+
+    cell = get_supercell(unit, np.diag(repeat))
+    positions = np.asarray(cell.positions, dtype=float)
+    masses = np.asarray(cell.masses, dtype=float)
+    symbols = list(cell.symbols)
+
+    # each atom's primitive-cell counterpart (same species, a lattice vector away)
+    inv_prim = np.linalg.inv(prim_lat)
+    prim_frac = np.asarray(ph.primitive.scaled_positions, dtype=float)
+    prim_symbols = list(ph.primitive.symbols)
+    prim_index = []
+    for j, r in enumerate(positions):
+        diff = r @ inv_prim - prim_frac
+        offsets = np.abs(diff - np.rint(diff)).max(axis=1)
+        matches = [
+            k for k in np.argsort(offsets)
+            if offsets[k] < 1e-3 and prim_symbols[k] == symbols[j]
+        ]
+        if not matches:
+            raise ValueError(f"atom {j} ({symbols[j]}) has no primitive-cell match")
+        prim_index.append(int(matches[0]))
+    # per-atom Bloch phase and mass weighting, shared by every candidate
+    weight = np.exp(2j * np.pi * (positions @ q_cart)) / np.sqrt(masses)
+    lattice = np.asarray(cell.cell, dtype=float)
+    numbers = np.asarray(cell.numbers)
+
+    def displacements(vec):
+        disp = np.array(
+            [vec[3 * k: 3 * k + 3] for k in prim_index]
+        ) * weight[:, None]
+        flat = disp.ravel()
+        biggest = flat[np.abs(flat).argmax()]
+        real = (disp * np.conj(biggest) / abs(biggest)).real
+        largest = np.linalg.norm(real, axis=1).max()
+        if largest < 1e-8:
+            return None
+        return real * (amplitude / largest)
+
+    def n_symmetry_ops(new_positions):
+        frac = new_positions @ np.linalg.inv(lattice)
+        data = spglib.get_symmetry_dataset((lattice, frac, numbers), symprec=1e-3)
+        if data is None:
+            return 1, "P1"
+        return len(data.rotations), data.international
+
+    if degeneracy == 1:
+        candidates = [subspace[:, 0]]
+    else:
+        # project every atom-axis unit displacement onto the degenerate subspace;
+        # keep each distinct direction once (up to an overall phase)
+        projector = subspace @ subspace.conj().T
+        candidates = []
+        for column in projector.T:
+            norm = np.linalg.norm(column)
+            if norm < 1e-6:
+                continue
+            vec = column / norm
+            if any(abs(np.vdot(c, vec)) > 1 - 1e-6 for c in candidates):
+                continue
+            candidates.append(vec)
+
+    best = None
+    for vec in candidates:
+        real = displacements(vec)
+        if real is None:
+            continue
+        n_ops, symbol = n_symmetry_ops(positions + real)
+        if best is None or n_ops > best[0]:
+            best = (n_ops, symbol, real)
+    if best is None:
+        raise ValueError("the soft mode has no real displacement pattern")
+    _, space_group, real = best
+
+    distorted = PhonopyAtoms(
+        symbols=symbols, cell=lattice, positions=positions + real, masses=masses
+    )
+    return distorted, {
+        "frequency": freq,
+        "degeneracy": degeneracy,
+        "repeat": repeat,
+        "space_group": space_group,
+    }
+
+
+def follow_soft_mode(
+    opt_folder_path,
+    stability=None,
+    amplitude=SOFT_MODE_AMPLITUDE,
+    supersede=False,
+    inherit_convergence=True,
+):
+    """Write a structure displaced along the softest imaginary mode.
+
+    Takes the :func:`harmonic_stability` result (computed here when not given),
+    and when its assessment is worth following (see
+    :data:`FOLLOWABLE_ASSESSMENTS`) displaces the optimised cell along that mode
+    (:func:`soft_mode_distortion`) and writes it as a new structure folder beside
+    the original - ``<structure>_soft_<q>/POSCAR``, with the provenance in
+    :data:`SOFT_MODE_RECORD` - where the batch workflow picks it up as a new
+    structure (convergence, optimisation, phonons). The relaxed result is the
+    lower-symmetry phase the soft mode points to, or a step towards it.
+
+    With ``supersede`` the original is marked as replaced by the new structure
+    (:mod:`gogophono.tools.supersede`), so the batch stages skip it from then on.
+
+    With ``inherit_convergence`` (the default) the new structure also gets the
+    original's converged ENCUT and k-point spacing as a ready
+    ``0_convergence_test`` (:func:`gogophono.convergence.inherit.inherit_convergence`),
+    so it goes straight to batch optimisation without a convergence test of its
+    own; without it, it starts from the convergence test like any new structure.
+
+    Never overwrites: an existing folder is reported and reused. Returns the new
+    POSCAR's path, or None when there was nothing to follow or it failed.
+    """
+    new_poscar = _write_soft_mode_structure(opt_folder_path, stability, amplitude)
+    struct_dir = _phon_folder(opt_folder_path).parent
+    if new_poscar is not None and inherit_convergence:
+        from gogophono.convergence import inherit
+
+        inherit.inherit_convergence(struct_dir, new_poscar.parent)
+    if new_poscar is not None and supersede:
+        supersede_mod.mark_superseded(
+            struct_dir, new_poscar.parent, "unstable: soft mode followed"
+        )
+        print(
+            f"\n  {struct_dir.name} is now marked as superseded by "
+            f"{new_poscar.parent.name}: later batch stages skip it (delete "
+            f"{supersede_mod.SUPERSEDED_MARKER} in it, or use Batch phonons -> "
+            "Superseded structures, to bring it back)."
+        )
+    return new_poscar
+
+
+def _write_soft_mode_structure(opt_folder_path, stability, amplitude):
+    """The body of :func:`follow_soft_mode`, without the superseding."""
+    phon = _phon_folder(opt_folder_path)
+    if stability is None:
+        stability = harmonic_stability(opt_folder_path)
+    if stability is None:
+        print(f"Cannot follow a soft mode: no harmonic phonons in {phon} yet.")
+        return None
+
+    label, _ = assess_stability(stability)
+    if label not in FOLLOWABLE_ASSESSMENTS:
+        print(f"Not following a soft mode ({label}): {NOT_FOLLOWABLE_ADVICE[label]}")
+        return None
+
+    struct_dir = phon.parent
+    q = _soft_mode_q(stability, label)
+    new_dir = struct_dir.parent / f"{struct_dir.name}_soft_{_soft_mode_tag(q)}"
+    new_poscar = new_dir / "POSCAR"
+    if new_poscar.exists():
+        print(
+            f"{new_poscar} already exists (this soft mode was followed before) - "
+            "left as it is."
+        )
+        return new_poscar
+
+    try:
+        import phonopy
+        from phonopy.interface.vasp import write_vasp
+
+        ph = _load_harmonic(phonopy, phon)
+        distorted, info = soft_mode_distortion(ph, q, amplitude)
+        new_dir.mkdir(parents=True, exist_ok=True)
+        write_vasp(str(new_poscar), distorted)
+    except Exception as exc:
+        print(f"ERROR: could not build the distorted structure ({exc}).")
+        return None
+
+    record = {
+        "parent_structure": str(struct_dir),
+        "assessment": label,
+        "q_point": q,
+        "frequency_THz": round(info["frequency"], 4),
+        "degeneracy": info["degeneracy"],
+        "cell_repeat": info["repeat"],
+        "space_group": info["space_group"],
+        "max_displacement_A": amplitude,
+        "n_atoms": len(distorted.symbols),
+    }
+    with open(new_dir / SOFT_MODE_RECORD, "w", encoding="utf-8") as handle:
+        json.dump(record, handle, indent=2)
+
+    rep = "x".join(str(n) for n in info["repeat"])
+    print(
+        f"Followed the {info['frequency']:.3f} THz mode at q = {_format_q(q)}: "
+        f"{rep} unit cells ({len(distorted.symbols)} atoms, space group "
+        f"{info['space_group']}), largest displacement {amplitude:g} A."
+    )
+    print(f"  Written to {new_poscar}")
+    if info["degeneracy"] > 1:
+        print(
+            f"\n  The mode is {info['degeneracy']}-fold degenerate: of its "
+            "combinations, the most symmetric was taken (typically polarisation "
+            "or tilt about one axis). Lower-symmetry combinations (about two or "
+            "three axes) are separate candidates if the ground state matters."
+        )
+    return new_poscar
 
 
 def phonopy_band_plot(opt_folder_path):
@@ -1535,12 +2643,94 @@ def phonopy_irreps(opt_folder_path, qpoint=(0, 0, 0)):
 #   lepsilon  DFPT (density functional perturbation theory) - the default, and the
 #             cheaper of the two.
 #   lcalceps  finite electric field (PEAD). The fallback for the cases DFPT will
-#             not do: it works where the linear-response solver fails to converge
-#             or is unsupported for the functional/pseudopotential in use.
+#             not do - VASP's DFPT is limited to LDA/GGA, so hybrids (LHFCALC)
+#             and meta-GGAs (METAGGA) - or where its linear-response solver fails.
+#
+# VASP's DFPT only treats q = 0 (Gamma) perturbations. That is all this run
+# needs: the Born charges, epsilon_inf and the ionic dielectric/piezo terms are
+# Gamma-point quantities. Phonons at finite q come from phonopy's supercells.
+#   auto      choose per structure from its INCAR (see :func:`born_auto_method`).
+#
+# The band gap is deliberately NOT a reason to switch to lcalceps: the finite
+# field must satisfy e|E . a_i| < E_gap / (10 N_i) or the electrons tunnel
+# across the gap (Zener breakdown; see safe_efield_pead), so a small gap makes
+# PEAD *more* fragile, not less. The small-gap remedy is a denser k-mesh (see
+# SMALL_GAP_KMESH_FACTOR). When lcalceps is used, the mesh is Gamma-centred and
+# EFIELD_PEAD sized to the gap automatically (see _prepare_pead).
 #
 # VASP rejects having both switched on at once, so the chosen tag is set to .TRUE.
 # and the other forced to .FALSE.
 BORN_METHODS = ("lepsilon", "lcalceps")
+BORN_METHOD_AUTO = "auto"
+
+# This one run is the structure's ONLY dielectric calculation, so the ions are
+# moved as well (IBRION 5-8): that adds the ionic contribution to the dielectric
+# tensor (and the ionic piezoelectric tensor), which AMSET's static_dielectric
+# needs and an IBRION = -1 run does not produce. The BORN file is unaffected -
+# phonopy-vasp-born reads only the electronic epsilon and the Born charges.
+#
+#   IBRION 8  DFPT for the ions too - the default with LEPSILON
+#   IBRION 6  finite differences - the route for LCALCEPS, and for LEPSILON
+#             whenever DFPT's ionic response is unavailable: VASP does not
+#             support IBRION 7/8 with van der Waals corrections (IVDW) or
+#             hybrid functionals (LHFCALC)
+BORN_IBRION_DFPT = 8
+BORN_IBRION_FINITE_DIFF = 6
+# finite-difference settings for IBRION 6: central differences, 0.015 A steps
+BORN_FINITE_DIFF_TAGS = {"NFREE": 2, "POTIM": 0.015}
+
+
+def born_ibrion(method, incar):
+    """The IBRION for the dielectric run, and why (for the log).
+
+    ``incar`` is the parsed INCAR the run will use; it decides whether DFPT's
+    ionic response is available (see the notes above).
+    """
+    if method == "lcalceps":
+        return BORN_IBRION_FINITE_DIFF, "finite differences (LCALCEPS)"
+    ivdw = str(incar.get("IVDW", "0")).strip()
+    if ivdw not in ("0", ""):
+        return (
+            BORN_IBRION_FINITE_DIFF,
+            f"finite differences - DFPT ionic response is not available with "
+            f"IVDW = {ivdw}",
+        )
+    beyond_gga = _beyond_gga_functional(incar)
+    if beyond_gga:
+        return (
+            BORN_IBRION_FINITE_DIFF,
+            f"finite differences - DFPT is limited to LDA/GGA ({beyond_gga})",
+        )
+    return BORN_IBRION_DFPT, "DFPT"
+
+
+def _beyond_gga_functional(incar):
+    """Name the functional in the parsed INCAR that VASP's DFPT cannot handle.
+
+    VASP's DFPT routines are limited to LDA and GGA functionals (VASP manual,
+    linear response), so a hybrid (LHFCALC) or a meta-GGA (METAGGA) rules them
+    out - for the electronic response (LEPSILON) and the ionic one (IBRION 7/8)
+    alike. Returns a short description for the log, or None for LDA/GGA.
+    """
+    if str(incar.get("LHFCALC", ".FALSE.")).upper().strip(".") in ("TRUE", "T"):
+        return "hybrid functional, LHFCALC"
+    metagga = str(incar.get("METAGGA", "")).strip().upper()
+    if metagga not in ("", "NONE", "--"):
+        return f"meta-GGA, METAGGA = {metagga}"
+    return None
+
+
+def born_auto_method(incar):
+    """The dielectric method ``auto`` resolves to, and why (for the log).
+
+    DFPT (LEPSILON) for LDA/GGA; the finite-field route (LCALCEPS) for a hybrid
+    or meta-GGA, which VASP's DFPT does not support. The band gap is not
+    consulted: see the note above BORN_METHODS.
+    """
+    beyond_gga = _beyond_gga_functional(incar)
+    if beyond_gga:
+        return "lcalceps", f"{beyond_gga} - DFPT is limited to LDA/GGA"
+    return "lepsilon", "LDA/GGA functional - DFPT is the cheaper, standard route"
 
 # Gaps (eV) that decide whether Born charges are meaningful at all. Both the
 # dielectric tensor and the Born charges are defined for an insulator; in a metal
@@ -1549,6 +2739,214 @@ BORN_METHODS = ("lepsilon", "lcalceps")
 # k-mesh that was fine for the total energy usually is not.
 METALLIC_GAP = 0.05
 NEAR_METALLIC_GAP = 0.5
+
+# For a small gap the dielectric run's k-mesh is scaled up from the optimisation's
+# by this factor per axis (about 3.4x the k-points): the electronic response
+# converges much more slowly with k than the total energy the optimisation mesh
+# was converged for.
+SMALL_GAP_KMESH_FACTOR = 1.5
+
+
+def densify_kmesh(mesh, factor=SMALL_GAP_KMESH_FACTOR):
+    """Scale a k-mesh up by ``factor``, keeping each axis's parity.
+
+    Odd meshes contain Gamma and even Monkhorst-Pack ones are shifted off it;
+    flipping parity would change which points (and, on hexagonal cells, which
+    symmetry) the mesh samples, so a parity change is rounded up to the next
+    matching size. Axes with a single point (vacuum directions) stay at 1.
+    """
+    dense = []
+    for n in mesh:
+        if n <= 1:
+            dense.append(n)
+            continue
+        m = math.ceil(n * factor)
+        if m % 2 != n % 2:
+            m += 1
+        dense.append(m)
+    return dense
+
+
+def _densify_kpoints_file(kpoints_path, factor=SMALL_GAP_KMESH_FACTOR):
+    """Scale an automatic-mesh KPOINTS file in place; return (old, new) or None.
+
+    Only the subdivisions line changes - the comment, scheme (Gamma or
+    Monkhorst-Pack) and shift are kept. Returns None, leaving the file alone,
+    for anything other than an automatic three-integer mesh (an explicit
+    k-list, or the fully-automatic length mode).
+    """
+    parsed = _automatic_mesh(kpoints_path)
+    if parsed is None:
+        return None
+    lines, old = parsed
+    new = densify_kmesh(old, factor)
+    lines[3] = f"{new[0]}  {new[1]}  {new[2]}\n"
+    Path(kpoints_path).write_text("".join(lines))
+    return old, new
+
+
+def _automatic_mesh(kpoints_path):
+    """(lines, mesh) for an automatic three-integer KPOINTS mesh, else None."""
+    lines = Path(kpoints_path).read_text().splitlines(keepends=True)
+    try:
+        if len(lines) < 4 or int(lines[1].split()[0]) != 0:
+            return None
+        mesh = [int(x) for x in lines[3].split()[:3]]
+    except (ValueError, IndexError):
+        return None
+    return (lines, mesh) if len(mesh) == 3 else None
+
+
+def _gamma_centre_kpoints(kpoints_path):
+    """Make an automatic mesh Gamma-centred in place; True if it was changed.
+
+    Applied to every dielectric/Born run. VASP's PEAD (LCALCEPS) routines "only
+    work for regular meshes of k-points that include the Gamma-point" (VASP
+    wiki, EFIELD_PEAD), and for DFPT an even Monkhorst-Pack mesh, shifted off
+    Gamma, breaks the symmetry of hexagonal and fcc lattices. The workflow now
+    writes Gamma meshes, but optimisations set up before that carry MP ones.
+    The subdivisions and shift line are kept; only the scheme line changes.
+    """
+    parsed = _automatic_mesh(kpoints_path)
+    if parsed is None:
+        return False
+    lines, _ = parsed
+    if lines[2].strip()[:1].upper() == "G":
+        return False
+    lines[2] = "Gamma\n"
+    Path(kpoints_path).write_text("".join(lines))
+    return True
+
+
+# VASP's EFIELD_PEAD default (eV/Angstrom per Cartesian direction) with
+# LCALCEPS; values below EFIELD_PEAD_MIN are reset to the default by VASP.
+EFIELD_PEAD_DEFAULT = 0.01
+EFIELD_PEAD_MIN = 1e-5
+
+# EDIFF (eV) for a finite-field run. VASP converges the field-polarised ground
+# state to EDIFF/100, which "may be very costly and in rare cases even
+# impossible" (VASP wiki, EFIELD_PEAD) - the phonon template's 1E-08 would ask
+# for 1E-10. 1E-06 is the wiki's own PEAD example, and also meets the
+# finite-difference forces' need for EDIFF <= 1E-06 (VASP wiki, IBRION).
+PEAD_EDIFF = 1e-6
+
+
+def safe_efield_pead(gap, lattice_lengths, mesh):
+    """Largest finite field (eV/A) that keeps PEAD clear of Zener breakdown.
+
+    VASP warns - and past it the electric enthalpy loses its minimum - unless
+    e|E . a_i| < E_gap / (10 N_i) for every lattice vector a_i, with N_i the
+    k-points along b_i (VASP wiki, EFIELD_PEAD). The field is applied along
+    each Cartesian axis in turn, so |E . a_i| <= E |a_i| is the worst case,
+    giving E < E_gap / (10 max_i |a_i| N_i).
+    """
+    worst = max(a * n for a, n in zip(lattice_lengths, mesh))
+    return gap / (10.0 * worst)
+
+
+def _floor_2sf(x):
+    """Round a positive number down to two significant figures."""
+    step = 10.0 ** (math.floor(math.log10(x)) - 1)
+    return math.floor(x / step) * step
+
+
+def _set_pead_ediff(incar_path):
+    """Set EDIFF to PEAD_EDIFF for a finite-field run, logging any change.
+
+    Set both ways: a tighter value makes the EDIFF/100 field-polarised
+    convergence impractical, a looser one is too coarse for the
+    finite-difference forces (IBRION 6) the same run computes.
+    """
+    current = vp.parse_incar(incar_path).get("EDIFF")
+    try:
+        if current is not None and math.isclose(float(current), PEAD_EDIFF):
+            return
+    except (TypeError, ValueError):
+        pass
+    vp.incar_change(incar_path, ["EDIFF"], [f"{PEAD_EDIFF:.0E}"], add_missing=True)
+    print(
+        f"EDIFF set to {PEAD_EDIFF:.0E} (was {current}) for the finite-field run: "
+        "VASP converges the field-polarised state to EDIFF/100."
+    )
+
+
+def _prepare_pead(born_folder_path, gap):
+    """Check a finite-field (LCALCEPS) run's mesh; return a field to set or None.
+
+    The caller has already Gamma-centred the KPOINTS (PEAD needs Gamma in the
+    mesh). Checks VASP's default field against the gap condition (see
+    safe_efield_pead) and returns a smaller EFIELD_PEAD (eV/A) when the default
+    would break down, or None when the default is safe or the check cannot be
+    made.
+    """
+    kpoints_path = born_folder_path / "KPOINTS"
+    parsed = _automatic_mesh(kpoints_path)
+    if parsed is None:
+        print(
+            "WARNING: KPOINTS is not an automatic mesh - check it is regular and "
+            "includes Gamma, as VASP's finite-field (PEAD) routines require."
+        )
+        return None
+    if gap is None or gap <= METALLIC_GAP:
+        print(
+            "WARNING: no band gap to size EFIELD_PEAD against; VASP's default "
+            f"({EFIELD_PEAD_DEFAULT} eV/A) is used - watch the OUTCAR for its "
+            "field-too-large warning."
+        )
+        return None
+    try:
+        lengths = vp.get_lattice_lengths_from_poscar(born_folder_path / "POSCAR")
+    except (OSError, ValueError, StopIteration):
+        print("WARNING: could not read the lattice to size EFIELD_PEAD.")
+        return None
+
+    _, mesh = parsed
+    limit = safe_efield_pead(gap, lengths, mesh)
+    if limit >= EFIELD_PEAD_DEFAULT:
+        return None
+    field = _floor_2sf(limit)
+    if field < EFIELD_PEAD_MIN:
+        print(
+            f"WARNING: the gap ({gap:.3f} eV) and k-mesh "
+            f"{'x'.join(map(str, mesh))} only allow a field below "
+            f"{EFIELD_PEAD_MIN} eV/A, which VASP resets to its default - the "
+            "finite-field run is likely to break down. Prefer DFPT (LEPSILON) "
+            "if the functional allows it."
+        )
+        return None
+    print(
+        f"EFIELD_PEAD set to {field:.2g} eV/A (VASP default "
+        f"{EFIELD_PEAD_DEFAULT}): the largest field below the Zener limit "
+        f"E_gap/(10 |a_i| N_i) for a {gap:.3f} eV gap on a "
+        f"{'x'.join(map(str, mesh))} mesh."
+    )
+    return field
+
+
+def born_status(opt_folder_path):
+    """Whether this structure has the BORN file its later stages need.
+
+    There is ONE dielectric/Born-charge calculation per structure
+    (2_phonopy_calcs/born_calc) and ONE BORN file built from it
+    (2_phonopy_calcs/BORN). The phonopy NAC, the phono3py NAC and the POP
+    frequency all read that file - the phono3py folder only ever holds a copy -
+    so this is the single place the "is it there, and does it need to be" answer
+    comes from. Returns ``(status, gap_eV)`` with status one of:
+
+        "present"  BORN exists in the harmonic folder
+        "metal"    no BORN, and none is defined (gap <= METALLIC_GAP)
+        "missing"  no BORN, but the material is gapped - NAC would be skipped
+        "unknown"  no BORN, and the band gap could not be read to judge
+
+    ``gap_eV`` is None when the gap was not read (it is not needed when present).
+    """
+    if (_phon_folder(opt_folder_path) / "BORN").exists():
+        return "present", None
+    gap_result = vp.get_band_gap_from_dir(opt_folder_path)
+    if gap_result is None:
+        return "unknown", None
+    gap = gap_result[0]
+    return ("metal" if gap <= METALLIC_GAP else "missing"), gap
 
 
 def report_band_gap(opt_folder_path):
@@ -1581,10 +2979,12 @@ def report_band_gap(opt_folder_path):
     elif gap < NEAR_METALLIC_GAP:
         print(
             f"WARNING: small gap ({gap:.3f} eV). The Born charges are defined but "
-            "the calculation is delicate: use a denser k-mesh than the "
-            "optimisation needed, keep ISMEAR = 0 with a small SIGMA, and expect "
-            "the DFPT (LEPSILON) run to struggle - the finite-field (LCALCEPS) "
-            "method is the more robust choice here."
+            "the dielectric response converges slowly with k-points, so the BORN "
+            f"run's k-mesh is scaled up {SMALL_GAP_KMESH_FACTOR}x per axis from "
+            "the optimisation's automatically (keep ISMEAR = 0 with a small "
+            "SIGMA). Stay with DFPT (LEPSILON): the finite-field (LCALCEPS) "
+            "method is more fragile at small gaps, where its field can drive "
+            "Zener breakdown across the gap."
         )
     else:
         print(
@@ -1598,20 +2998,29 @@ def phonopy_born_submit(
     opt_folder_path,
     resources=hpc.JobResources(12, "1-0", 1),
     dry_run=False,
-    method="lepsilon",
+    method=BORN_METHOD_AUTO,
 ):
     """Submit the calculation that yields the dielectric tensor and Born charges.
 
-    Sets up a ``born_calc`` subfolder with the phonon unit cell and a static INCAR
-    (IBRION=-1, NSW=0, LREAL=.FALSE.) that makes VASP compute the macroscopic
-    dielectric tensor and Born effective charges, by DFPT or by finite electric
-    field depending on ``method`` (see :data:`BORN_METHODS`). The BORN file is
+    Sets up a ``born_calc`` subfolder with the phonon unit cell and an INCAR that
+    makes VASP compute the macroscopic dielectric tensor and Born effective
+    charges, by DFPT or by finite electric field depending on ``method`` (see
+    :data:`BORN_METHODS`; ``"auto"`` picks per structure via
+    :func:`born_auto_method`), with the ions moved (IBRION 8, or 6 - see
+    :func:`born_ibrion`) so the same run also gives the ionic dielectric and
+    piezoelectric contributions AMSET needs. This is the structure's only
+    dielectric calculation: BORN, the POP frequency and the AMSET dielectric
+    settings all come from it. The BORN file is
     generated from the result afterwards (BORN menu, option 3). Only needed for
     polar/insulating systems where LO-TO splitting matters - the band gap is
-    reported first, since neither quantity exists for a metal.
+    reported first, since neither quantity exists for a metal. For a small gap
+    the k-mesh is densified (see :data:`SMALL_GAP_KMESH_FACTOR`).
     """
-    if method not in BORN_METHODS:
-        print(f"ERROR: unknown BORN method '{method}'; expected one of {BORN_METHODS}.")
+    if method not in (*BORN_METHODS, BORN_METHOD_AUTO):
+        print(
+            f"ERROR: unknown BORN method '{method}'; expected one of "
+            f"{(*BORN_METHODS, BORN_METHOD_AUTO)}."
+        )
         return
 
     python_template_dir = files("gogophono") / "templates" / "python_jobs"
@@ -1665,29 +3074,101 @@ def phonopy_born_submit(
     src_kpoints = opt_kpoints if opt_kpoints.exists() else phon_folder_path / "KPOINTS"
     shutil.copy(src_kpoints, born_folder_path / "KPOINTS")
 
+    # Gamma-centre it whatever the method: PEAD needs Gamma in the mesh, and for
+    # DFPT an even Monkhorst-Pack mesh (optimisations set up before the workflow
+    # switched to Gamma meshes) breaks hexagonal/fcc symmetry - see
+    # _gamma_centre_kpoints. Done before densifying, which keeps the scheme.
+    if _gamma_centre_kpoints(born_folder_path / "KPOINTS"):
+        print(
+            "KPOINTS switched from Monkhorst-Pack to Gamma-centred for the "
+            "dielectric run (same subdivisions)."
+        )
+
     # warn (but carry on - the user asked for this run) when the bands say the
     # quantities this computes do not exist
-    gap = vp.get_band_gap_from_dir(opt_folder_path)
-    if gap is not None and gap[0] <= METALLIC_GAP:
+    gap_result = vp.get_band_gap_from_dir(opt_folder_path)
+    gap = gap_result[0] if gap_result is not None else None
+    if gap is not None and gap <= METALLIC_GAP:
         print(
-            f"*** WARNING: the optimisation has no band gap ({gap[0]:.3f} eV). "
+            f"*** WARNING: the optimisation has no band gap ({gap:.3f} eV). "
             "The dielectric tensor and Born charges are not defined for a metal, "
             "so this run will not give a usable BORN file. ***"
         )
+    elif gap is not None and gap < NEAR_METALLIC_GAP:
+        # the response converges far more slowly with k than the total energy
+        # the optimisation mesh was converged for. The KPOINTS was copied fresh
+        # just above, so a re-submission never compounds the scaling.
+        scaled = _densify_kpoints_file(born_folder_path / "KPOINTS")
+        if scaled is None:
+            print(
+                f"WARNING: small gap ({gap:.3f} eV) but KPOINTS is not an "
+                "automatic mesh, so it was left as is - check it is dense enough "
+                "for the dielectric response."
+            )
+        else:
+            old, new = scaled
+            print(
+                f"Small gap ({gap:.3f} eV): k-mesh densified "
+                f"{'x'.join(map(str, old))} -> {'x'.join(map(str, new))} for the "
+                "dielectric response."
+            )
 
-    # switch the INCAR to a static dielectric + Born-charge calculation, by the
-    # chosen method. Both need LREAL=.FALSE.; IBRION=-1/NSW=0 keep it a single
-    # static step. The method not chosen is forced off - VASP refuses both at once.
+    # resolve "auto" from the functional in the INCAR this run will use
+    if method == BORN_METHOD_AUTO:
+        method, reason = born_auto_method(vp.parse_incar(born_incar_path))
+        print(f"Dielectric method (auto): {method.upper()} - {reason}.")
+    efield = None
+    if method == "lcalceps":
+        efield = _prepare_pead(born_folder_path, gap)
+
+    # switch the INCAR to a dielectric + Born-charge calculation, by the chosen
+    # method, with the ions moved too so the ionic dielectric contribution comes
+    # out of the same run (see born_ibrion). NSW = 1 is what VASP expects for
+    # IBRION 5-8. ISIF depends on the route: DFPT (IBRION 8) has no strain
+    # perturbation (VASP wiki, phonons from DFPT), so ISIF = 3 strains nothing -
+    # the SrTiO3 reference run at IBRION 8 / ISIF 3 printed the internal-strain
+    # tensor and the IONIC piezoelectric contribution with no strained cells.
+    # Under finite differences (IBRION 6) ISIF >= 3 would add strained cells,
+    # i.e. a full elastic calculation, so ISIF = 2 there. Should a run print no
+    # ionic piezo table, vasp_tensors reports the piezo tensor as missing rather
+    # than passing the clamped-ion part to AMSET. LREAL = .FALSE. for the response.
+    # The method not chosen is forced off - VASP refuses both at once. These are
+    # added if absent: a user's template copy in ~/.config is never refreshed, so
+    # one made before LCALCEPS was shipped lacks it, and a replace-only change
+    # would leave the chosen method unset (an ordinary static run, empty BORN).
     chosen, other = (
         ("LEPSILON", "LCALCEPS")
         if method == "lepsilon"
         else ("LCALCEPS", "LEPSILON")
     )
+    ibrion, ibrion_reason = born_ibrion(method, vp.parse_incar(born_incar_path))
     vp.incar_change(
         born_incar_path,
-        [chosen, other, "IBRION", "NSW", "LREAL"],
-        [".TRUE.", ".FALSE.", -1, 0, ".FALSE."],
+        [chosen, other, "LREAL"],
+        [".TRUE.", ".FALSE.", ".FALSE."],
+        add_missing=True,
     )
+    isif = 3 if ibrion == BORN_IBRION_DFPT else 2
+    vp.incar_change(
+        born_incar_path, ["IBRION", "NSW", "ISIF"], [ibrion, 1, isif], add_missing=True
+    )
+    if ibrion == BORN_IBRION_FINITE_DIFF:
+        vp.incar_change(
+            born_incar_path,
+            list(BORN_FINITE_DIFF_TAGS),
+            list(BORN_FINITE_DIFF_TAGS.values()),
+            add_missing=True,
+        )
+    if efield is not None:
+        vp.incar_change(
+            born_incar_path,
+            ["EFIELD_PEAD"],
+            [f"{efield:.2g} {efield:.2g} {efield:.2g}"],
+            add_missing=True,
+        )
+    if method == "lcalceps":
+        _set_pead_ediff(born_incar_path)
+    print(f"Ionic contribution by {ibrion_reason} (IBRION = {ibrion}).")
 
     # size cores/nodes from the unit cell (no-op unless auto mode)
     resources = hpc.resolve_resources_for_poscar(
@@ -1702,20 +3183,6 @@ def phonopy_born_submit(
     # With neither tag VASP defaults to NPAR = number of ranks, which is accepted;
     # the band-level parallelism this gives up costs little on a unit cell.
     vp.incar_change(born_incar_path, ["NCORE", "NPAR"], [None, None])
-
-    # incar_change only *replaces* tags, so the settings above land only if the
-    # phonon INCAR template already carries them (the shipped templates carry both
-    # LEPSILON and LCALCEPS, as .FALSE.). A user-edited template that dropped the
-    # chosen one would otherwise run an ordinary static calculation and yield a
-    # BORN file with no Born charges in it - so refuse rather than submit a
-    # silently wrong run.
-    if vp.parse_incar(born_incar_path).get(chosen) != ".TRUE.":
-        print(
-            f"ERROR: could not set {chosen} = .TRUE. in {born_incar_path}. Add a "
-            f"{chosen} line to the phonon INCAR template and try again - without "
-            "it VASP computes no dielectric tensor or Born charges."
-        )
-        return
 
     # copy the single-run driver and submit
     python_template_path = Path(python_template_dir / "run_phon_born.py")
@@ -1740,11 +3207,32 @@ def phonopy_born_submit(
     _submit_or_dry(sub_job_path, dry_run)
 
 
+def _primitive_matrix(disp_yaml_path):
+    """The 3x3 primitive matrix phonopy recorded in phonopy_disp.yaml, or None.
+
+    None (no key - the displacements used the unit cell as the primitive cell -
+    or an unreadable file) means phonopy-vasp-born's own default, the identity.
+    """
+    import yaml
+
+    try:
+        with open(disp_yaml_path, "r", encoding="utf-8") as handle:
+            data = yaml.safe_load(handle)
+        matrix = data.get("primitive_matrix")
+        rows = [[float(v) for v in row] for row in matrix]
+    except Exception:
+        return None
+    if len(rows) != 3 or any(len(row) != 3 for row in rows):
+        return None
+    return rows
+
+
 def phonopy_born_generate(opt_folder_path):
     """Generate the BORN file from a completed dielectric/Born-charge calculation.
 
-    Runs ``phonopy-vasp-born`` on born_calc/vasprun.xml (with --pa=auto to match
-    the primitive cell used for the displacements) and writes the result to a
+    Runs ``phonopy-vasp-born`` on born_calc/vasprun.xml (with the primitive
+    matrix recorded in phonopy_disp.yaml, to match the primitive cell used for
+    the displacements) and writes the result to a
     BORN file in the phonopy folder, where phonopy-load picks it up for the
     non-analytical term correction. Works for either method the run was set up
     with (LEPSILON or LCALCEPS). Returns the BORN path, or None on failure.
@@ -1768,10 +3256,19 @@ def phonopy_born_generate(opt_folder_path):
         )
         return None
 
-    # phonopy-vasp-born reads vasprun.xml and prints the BORN file to stdout
+    # phonopy-vasp-born reads vasprun.xml and prints the BORN file to stdout.
+    # The Born charges it lists are those of the independent atoms of the
+    # PRIMITIVE cell, so it must be told the primitive matrix the displacements
+    # were built with. It only accepts numbers ('--pa=auto' makes it crash), so
+    # the matrix phonopy recorded in phonopy_disp.yaml is passed explicitly.
+    born_args = ["phonopy-vasp-born"]
+    primitive = _primitive_matrix(phon_folder_path / "phonopy_disp.yaml")
+    if primitive is not None:
+        born_args.append("--pa=" + " ".join(f"{v:.12g}" for row in primitive for v in row))
+    born_args.append("vasprun.xml")
     try:
         result = sp.run(
-            ["phonopy-vasp-born", "--pa=auto", "vasprun.xml"],
+            born_args,
             cwd=born_folder_path,
             check=True,
             capture_output=True,
@@ -1798,6 +3295,14 @@ def phonopy_born_generate(opt_folder_path):
         f"BORN file written to {born_path}. It will be used automatically for "
         "LO-TO splitting in the band/DOS steps."
     )
+
+    # this is the single source of BORN: the phono3py folder only holds a copy,
+    # so refresh that copy now rather than leave a stale (or absent) one for the
+    # conductivity runs to pick up
+    phon3_folder_path = Path(opt_folder_path).parent / PHON3PY_DIR_NAME
+    if phon3_folder_path.is_dir():
+        shutil.copy(born_path, phon3_folder_path / "BORN")
+        print(f"  ...and copied to {phon3_folder_path} for the phono3py stage.")
     return born_path
 
 

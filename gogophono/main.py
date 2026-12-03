@@ -1,12 +1,29 @@
 import os
 from pathlib import Path
-from art import tprint
 
 ## internal functions
+# every question goes through ask(): Esc raises Cancelled, which the
+# `with cancellable():` around each menu's options turns into "back to this
+# menu"; Ctrl+C raises Quit, which leaves the program from any depth (see
+# main()). Options ask all their questions before changing anything.
+from gogophono.io_menu.prompts import (
+    ask,
+    pause,
+    clear_screen,
+    menu_title,
+    section,
+    item,
+    register,
+    menu_choice,
+    cancellable,
+    undo_created,
+)
 from gogophono.tools.vasp_parse import check_incar, check_poscar, check_k_points
 from gogophono.tools.common_file_conversion import (
     conversion,
     cif_convert,
+    cif_missing_hydrogens,
+    warn_missing_hydrogens,
     setup_gas_confs,
     batch_confs,
     tidy_cifs,
@@ -33,6 +50,7 @@ from gogophono.optimisation.opt_process import (
     check_opt_results,
     relaxation_sanity_check,
     unsym_force_check,
+    unsym_check_state,
     restart_optimisation,
     plot_ionic_trajectory,
 )
@@ -58,15 +76,57 @@ from gogophono.phonopy_calcs.phonopy_process import (
     phonopy_qha_phonons,
     phonopy_qha_process,
     phonopy_stability_check,
+    follow_soft_mode,
     report_qha_results,
     phonopy_gruneisen,
+    PHON_DIR_NAME,
+    PHON3PY_DIR_NAME,
+    SOFT_MODE_AMPLITUDE,
+)
+from gogophono.phono3py_calcs.phono3py_process import (
+    harmonic_dim,
+    report_harmonic_inheritance,
+    phono3py_setup,
+    phono3py_forces_submit,
+    phono3py_force_sets,
+    phono3py_inherit_fc2,
+    phono3py_force_constants,
+    phono3py_kappa_submit,
+    phono3py_kappa_collect,
+    phono3py_kappa_export,
+    phono3py_kaccum,
+    phono3py_inherit_born,
+    check_harmonic_stability,
+    kappa_sweep_meshes,
+    sweep_sizes,
+    DEFAULT_KAPPA_TOLERANCE_PCT,
+)
+from gogophono.phonopy_calcs.phonopy_process import (
+    born_status,
+    working_folder_opt_path,
 )
 import gogophono.workflow.workflow as workflow
 from gogophono.io_menu.hpc_scripts import prompt_job_resources
-from gogophono.io_menu.config import load_workflow_config
+
+# asked whenever a soft mode is followed (single structure or batch)
+INHERIT_CONVERGENCE_PROMPT = (
+    "Reuse the original's converged ENCUT and k-point spacing for the distorted "
+    "structure, skipping its convergence test? Fine for a small distortion; say no "
+    "if it could change the electronic character (a gap opening or closing) or "
+    "the magnetic order. (y/n): "
+)
+from gogophono.io_menu.config import (
+    load_workflow_config,
+    ensure_user_templates,
+    ensure_user_workflow_config,
+    get_config,
+)
+from gogophono.io_menu import config_tools
+from gogophono.tools import potcar_select
 from gogophono.io_menu import output
 from gogophono.io_menu import mode
 from gogophono.io_menu import magnetism
+from gogophono.io_menu import accuracy
 from gogophono.io_menu import defaults
 from gogophono.workflow import status_report
 from gogophono.tools import lattice_energy
@@ -91,20 +151,15 @@ mode.set_mode_setting(struct_mode)
 # default here (and on change) propagates to gogophono.tools.vasp_parse.write_incar.
 magnetism.set_magnetism(defaults.MAGNETISM)
 
-# ensure yaml file is present - copy if not
+# Which of VASP's recommended potential tables new POTCARs use ('standard' /
+# 'gw' / 'high'): applying the default here (and on change) propagates to
+# gogophono.tools.vasp_parse.create_potcar.
+accuracy.set_accuracy(defaults.POTCAR_ACCURACY)
+
+# ensure yaml file and VASP input templates are present in ~/.config - copy any
+# that are missing (never overwrites the user's edited copies)
 load_workflow_config()
-
-
-# clear the screen to tidy menu
-def clear_screen():
-    # "cls" on Windows, "clear" on macOS/Linux
-    os.system("cls" if os.name == "nt" else "clear")
-    tprint("GoGoPhono", font="small")
-
-
-# pause so the user can read output before the screen is cleared
-def pause():
-    input("Press Enter to continue...")
+ensure_user_templates()
 
 
 # prompt for optional INCAR tag/value replacements (shared by re-optimisation
@@ -114,7 +169,7 @@ def prompt_incar_changes():
         return None, None
     tags = [
         tag.strip()
-        for tag in input(
+        for tag in ask(
             "Type replacement parameter keys from INCAR (e.g. ISIF or IVDW) separated by commas: "
         )
         .upper()
@@ -122,7 +177,7 @@ def prompt_incar_changes():
     ]
     values = [
         value.strip()
-        for value in input(
+        for value in ask(
             "Type new values for INCAR parameters (e.g. number or .TRUE.) separated by commas: "
         ).split(",")
     ]
@@ -142,7 +197,7 @@ def get_valid_dir(prompt_str):
 def get_float(prompt="Enter a float value: "):
     while True:
         try:
-            return float(input(prompt))
+            return float(ask(prompt))
         except ValueError:
             print("Invalid input. Please enter a valid number.")
 
@@ -154,7 +209,7 @@ def get_float(prompt="Enter a float value: "):
 def get_positive_int(prompt="Enter a positive int value: "):
     while True:
         try:
-            value = int(input(prompt))
+            value = int(ask(prompt))
         except ValueError:
             print("Invalid input. Please enter a valid number.")
             continue
@@ -163,16 +218,88 @@ def get_positive_int(prompt="Enter a positive int value: "):
         print("Invalid input. Please enter a number greater than zero.")
 
 
+# the q-mesh for the imaginary-mode check. Blank (the default) lets each
+# structure's mesh be picked from its cell and supercell, with borderline results
+# re-sampled at double density automatically; one number gives NxNxN, three give
+# an explicit mesh.
+def get_stability_mesh():
+    prompt = (
+        "Sampling mesh - Enter for automatic (from the cell and supercell), "
+        "N for NxNxN, or 'a b c': "
+    )
+    while True:
+        parts = ask(prompt).replace("x", " ").split()
+        if not parts:
+            return None
+        try:
+            values = [int(p) for p in parts]
+        except ValueError:
+            print("Invalid input. Enter nothing, one number, or three numbers.")
+            continue
+        if len(values) not in (1, 3) or min(values) <= 0:
+            print("Invalid input. Enter one or three numbers greater than zero.")
+            continue
+        return tuple(values * 3) if len(values) == 1 else tuple(values)
+
+
+def _pick_numbered(count, prompt):
+    """Ask which entries of a numbered list (1..count) to act on.
+
+    Accepts "all", numbers and ranges such as "1,3" or "2-4", or a blank line
+    for none; asks again on anything else. Returns 0-based indices, sorted.
+    """
+    while True:
+        text = ask(prompt).strip().lower()
+        if not text:
+            return []
+        if text == "all":
+            return list(range(count))
+        picked = set()
+        try:
+            for part in text.replace(" ", "").split(","):
+                if not part:
+                    continue
+                if "-" in part:
+                    lo, hi = (int(x) for x in part.split("-", 1))
+                    picked.update(range(lo, hi + 1))
+                else:
+                    picked.add(int(part))
+        except ValueError:
+            print("Enter numbers from the list (e.g. 1,3 or 2-4), 'all', or a blank line.")
+            continue
+        if not picked or min(picked) < 1 or max(picked) > count:
+            print(f"Numbers must be between 1 and {count}.")
+            continue
+        return sorted(i - 1 for i in picked)
+
+
 # loop for user confirmation
 def get_confirm(prompt):
     while True:
-        response = input(prompt).strip().lower()
+        response = ask(prompt).strip().lower()
         if response == "y":
             return True
         elif response == "n":
             return False
         else:
             print("Invalid input. Please enter 'y' or 'n'.")
+
+
+def prompt_born_method():
+    """Ask how the dielectric/Born-charge run is computed; Enter means auto.
+
+    Auto picks DFPT (LEPSILON) unless the INCAR uses a hybrid functional, where
+    VASP's DFPT is unsupported and finite field (LCALCEPS) is used instead (see
+    phonopy_process.born_auto_method). The forced choices are for overrides.
+    """
+    choices = {"": "auto", "a": "auto", "d": "lepsilon", "f": "lcalceps"}
+    while True:
+        response = ask(
+            "Method - [a]uto, [d] LEPSILON, [f] LCALCEPS (Enter = auto): "
+        ).strip().lower()
+        if response in choices:
+            return choices[response]
+        print("Invalid input. Please enter 'a', 'd' or 'f'.")
 
 
 def check_mode_recommendation(struct_path):
@@ -219,109 +346,116 @@ def convergence_menu():
 
     while True:
         clear_screen()
-        print("\n--- Convergence Menu ---")
-        print("1. Set up convergence calculation")
-        print("2. Check convergence reached")
-        print(f"3. Activate / deactivate safe mode (currently {safe_mode})")
-        print("4. Change k-points threshold")
-        print("5. Change planewave cutoff threshold")
-        print("6. Plot convergence curves")
-        print("7. Resume / resubmit an incomplete convergence test")
-        print("8. Export chosen convergence parameters (CSV)")
-        print("q. Return to main menu \n")
+        menu_title("Convergence Menu")
+        section("Calculation")
+        item("1. Set up convergence calculation")
+        item("2. Check convergence reached")
+        section("Thresholds")
+        item(f"3. Activate / deactivate safe mode (currently {safe_mode})")
+        item("4. Change k-points threshold")
+        item("5. Change planewave cutoff threshold")
+        section("Results & recovery")
+        item("6. Plot convergence curves")
+        item("7. Resume / resubmit an incomplete convergence test")
+        item("8. Export chosen convergence parameters (CSV)")
+        item("\nq. Return to main menu \n")
         # print values for cutoffs for reference
         print(f"k-points threshold = {threshold_k} kbar")
         print(f"Planewave cutoff = {threshold_cut} meV per atom\n")
-        choice = input("\nChoose a convergence option: ").strip().lower()
+        choice = menu_choice("\nChoose a convergence option: ")
 
-        match choice:
-            case "1":
-                print("Set up convergence calculation: ")
-                struct_path = get_file_path("POSCAR or CIF for convergence calc")
-                if not validate_file(struct_path, silent=False):
-                    print("Input structure does not exist.")
-                else:
-                    # a CIF is converted to a POSCAR first; a POSCAR is used as-is
-                    if struct_path.suffix.lower() == ".cif":
+        with cancellable():
+            match choice:
+                case "1":
+                    struct_path = get_file_path("POSCAR or CIF for convergence calc")
+                    if not validate_file(struct_path, silent=False):
+                        print("Input structure does not exist.")
+                        pause()
+                        continue
+                    # a CIF is converted to a POSCAR first; a POSCAR is used
+                    # as-is. The hydrogen question is asked now, with the rest,
+                    # so cancelling at any question leaves nothing written.
+                    is_cif = struct_path.suffix.lower() == ".cif"
+                    add_h = False
+                    if is_cif and cif_missing_hydrogens(struct_path):
+                        warn_missing_hydrogens(struct_path)
+                        add_h = get_confirm("Add hydrogens programmatically now? (y/n): ")
+                    # flag whether this structure looks molecular or extended
+                    # before its INCARs are written (a preview; reads only)
+                    check_mode_recommendation(struct_path)
+                    resources = prompt_job_resources()
+                    if is_cif:
                         print("CIF provided - converting to POSCAR.")
-                        poscar_path = cif_convert(struct_path, interactive=True)
+                        poscar_path = cif_convert(struct_path, add_hydrogens=add_h)
                     else:
                         poscar_path = struct_path
-
                     if poscar_path and validate_file(poscar_path, silent=False):
-                        # flag whether this structure looks molecular or extended
-                        # and offer to align the mode before writing INCARs
-                        check_mode_recommendation(poscar_path)
-                        resources = prompt_job_resources()
                         conv_setup(poscar_path, resources)
                     else:
                         print("Could not obtain a valid POSCAR from the CIF.")
-                pause()
+                    pause()
 
-            case "2":
-                poscar_path = get_file_path("POSCAR for convergence calc")
-                if validate_file(poscar_path, silent=False):
-                    conv_csv_path = get_file_path("csv containing convergence data")
-                    if validate_file(conv_csv_path, silent=False):
-                        process_conv(
-                            poscar_path,
-                            conv_csv_path,
-                            threshold_k,
-                            threshold_cut,
-                            safe_mode,
-                        )
+                case "2":
+                    poscar_path = get_file_path("POSCAR for convergence calc")
+                    if validate_file(poscar_path, silent=False):
+                        conv_csv_path = get_file_path("csv containing convergence data")
+                        if validate_file(conv_csv_path, silent=False):
+                            process_conv(
+                                poscar_path,
+                                conv_csv_path,
+                                threshold_k,
+                                threshold_cut,
+                                safe_mode,
+                            )
+                        else:
+                            print("csv path does not exist.")
                     else:
-                        print("csv path does not exist.")
-                else:
-                    print("POSCAR does not exist.")
-                pause()
+                        print("POSCAR does not exist.")
+                    pause()
 
-            case "3":
-                if safe_mode:
-                    safe_mode = False
-                    print("Safe mode disabled. First converged value will be used.")
-                else:
-                    safe_mode = True
-                    print(
-                        "Safe mode enabled. All subsequent values must be converged for parameters to be chosen."
+                case "3":
+                    if safe_mode:
+                        safe_mode = False
+                        print("Safe mode disabled. First converged value will be used.")
+                    else:
+                        safe_mode = True
+                        print(
+                            "Safe mode enabled. All subsequent values must be converged for parameters to be chosen."
+                        )
+                case "4":
+                    threshold_k = get_float(
+                        "Enter a new value for k-points cutoff (kbar): "
                     )
-            case "4":
-                threshold_k = get_float(
-                    "Enter a new value for k-points cutoff (kbar): "
-                )
-            case "5":
-                threshold_cut = get_float(
-                    "Enter a new value for planewaves cutoff (meV/atom): "
-                )
-            case "6":
-                print("Plot convergence curves:")
-                conv_dir = get_valid_dir("Convergence test folder")
-                if conv_dir is None:
+                case "5":
+                    threshold_cut = get_float(
+                        "Enter a new value for planewaves cutoff (meV/atom): "
+                    )
+                case "6":
+                    conv_dir = get_valid_dir("Convergence test folder")
+                    if conv_dir is None:
+                        pause()
+                        continue
+                    plot_convergence(conv_dir, threshold_k, threshold_cut)
                     pause()
-                    continue
-                plot_convergence(conv_dir, threshold_k, threshold_cut)
-                pause()
-            case "7":
-                print("Resume / resubmit an incomplete convergence test:")
-                conv_dir = get_valid_dir("Convergence test folder")
-                if conv_dir is None:
+                case "7":
+                    conv_dir = get_valid_dir("Convergence test folder")
+                    if conv_dir is None:
+                        pause()
+                        continue
+                    resume_convergence(conv_dir)
                     pause()
-                    continue
-                resume_convergence(conv_dir)
-                pause()
-            case "8":
-                print("Export chosen convergence parameters (CSV):")
-                conv_dir = get_valid_dir("Convergence test folder")
-                if conv_dir is None:
+                case "8":
+                    conv_dir = get_valid_dir("Convergence test folder")
+                    if conv_dir is None:
+                        pause()
+                        continue
+                    export_convergence_summary(conv_dir)
                     pause()
-                    continue
-                export_convergence_summary(conv_dir)
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in convergence menu.")
-                pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in convergence menu.")
+                    pause()
 
 
 def optimisation_diagnostics_menu():
@@ -333,42 +467,40 @@ def optimisation_diagnostics_menu():
         return
     while True:
         clear_screen()
-        print("\n--- Optimisation: Diagnostics ---")
-        print("1. Relaxation sanity check")
-        print("2. Unsymmetrised force / drift check (ISYM=0 static)")
-        print("3. Plot ionic convergence trajectory")
-        print("q. Back to optimisation menu")
+        menu_title("Optimisation: Diagnostics")
+        item("1. Relaxation sanity check")
+        item("2. Unsymmetrised force / drift check (ISYM=0 static)")
+        item("3. Plot ionic convergence trajectory")
+        item("\nq. Back to optimisation menu")
         print(f"\nOptimised folder = {opt_path}")
 
-        choice = input("\nChoose a diagnostic: ").strip().lower()
+        choice = menu_choice("\nChoose a diagnostic: ")
 
-        match choice:
-            case "1":
-                print("Relaxation sanity check:")
-                relaxation_sanity_check(opt_path)
-                pause()
-            case "2":
-                print("Unsymmetrised force / drift check (ISYM=0 static):")
-                # this is a two-step check: submit an ISYM=0 static run, then read
-                # its raw drift once it finishes. Only prompt for job resources on
-                # the submit step - if the run folder already exists we are either
-                # reading results or waiting, and no submission is needed.
-                unsym_outcar = Path(opt_path) / "unsym_check" / "OUTCAR"
-                if unsym_outcar.is_file():
-                    unsym_force_check(opt_path)
-                else:
-                    resources = prompt_job_resources()
-                    unsym_force_check(opt_path, resources)
-                pause()
-            case "3":
-                print("Plot ionic convergence trajectory:")
-                plot_ionic_trajectory(opt_path)
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in diagnostics menu.")
-                pause()
+        with cancellable():
+            match choice:
+                case "1":
+                    relaxation_sanity_check(opt_path)
+                    pause()
+                case "2":
+                    # this is a two-step check: submit an ISYM=0 static run, then read
+                    # its raw drift once it finishes. Only prompt for job resources on
+                    # the submit step - once submitted we are either reading results
+                    # or waiting (a queued check has no OUTCAR yet), so no submission
+                    # is needed.
+                    if unsym_check_state(opt_path) == "ready":
+                        resources = prompt_job_resources()
+                        unsym_force_check(opt_path, resources)
+                    else:
+                        unsym_force_check(opt_path)
+                    pause()
+                case "3":
+                    plot_ionic_trajectory(opt_path)
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in diagnostics menu.")
+                    pause()
 
 
 ####### optimisation menu function ######
@@ -393,16 +525,19 @@ def optimisation_menu():
             if override:
                 conv_loaded = True
 
-        print("\n--- Optimisation Menu ---")
-        print("1. Update path to converged calculation folder")
-        print("2. Set up optimisation calculation")
-        print("3. Check optimisation calculation results")
-        print("4. Override k-points choice")
-        print("5. Override planewave cutoff")
-        print("6. Reoptimise with new parameters")
-        print("7. Restart a stalled optimisation (continue from CONTCAR)")
-        print("8. Diagnostics (sanity check / unsymmetrised drift / trajectory)")
-        print("q. Return to main menu \n")
+        menu_title("Optimisation Menu")
+        section("Run")
+        item("1. Update path to converged calculation folder")
+        item("2. Set up optimisation calculation")
+        item("3. Check optimisation calculation results")
+        section("Override converged values (risky)")
+        item("4. Override k-points choice")
+        item("5. Override planewave cutoff")
+        section("Fix / re-run")
+        item("6. Reoptimise with new parameters")
+        item("7. Restart a stalled optimisation (continue from CONTCAR)")
+        item("8. Diagnostics (sanity check / unsymmetrised drift / trajectory)")
+        item("\nq. Return to main menu \n")
 
         if conv_loaded:
             # print values for cutoffs for reference
@@ -415,122 +550,130 @@ def optimisation_menu():
             print(f"\nNO CONVERGENCE DATA FOUND IN SELECTED PATH {convergence_path}")
             print("PLEASE SELECT A FOLDER CONTAINING A COMPLETED CONVERGENCE TEST.")
 
-        choice = input("\nChoose an optimisation option: ").strip().lower()
+        choice = menu_choice("\nChoose an optimisation option: ")
 
-        match choice:
-            # choose path to read converged files
-            case "1":
-                print("1. Update path to converged calculation folder: ")
-                convergence_path = get_file_path("Converged calculation folder")
-                if validate_conv_dir(convergence_path, silent=False):
-                    print("New converged calculation folder selected.")
-                    override = False
-                else:
-                    print(
-                        "Error with converged calculation folder. Please check your results."
-                    )
-                pause()
-            # setup optimisation
-            case "2":
-                print("Set up optimisation calculation: ")
-                # flag to go ahead with calculation or not
-                confirm = False
-                # if values have been overridden - make new files with user inputs
-                if override:
-                    print("Override of converged k-point and encut values detected.")
-                    print(
-                        "Would you like to skip convergence and use your own input values? (RISKY)"
-                    )
-                    # ask for confirmation first
-                    if get_confirm("Do you want to continue? (y/n): "):
-                        print("Running with user values.")
-                        confirm = True
-                    else:
-                        print("Optimisation cancelled.")
-                        confirm = False
-                # if no override - use values from converged calcs
-                else:
+        with cancellable():
+            match choice:
+                # choose path to read converged files
+                case "1":
+                    convergence_path = get_file_path("Converged calculation folder")
                     if validate_conv_dir(convergence_path, silent=False):
-                        print("Valid convergence folder found. Continuing.")
-                        confirm = True
-                # will only go ahead if confirmation given
-                if confirm:
-                    resources = prompt_job_resources()
-                    opt_setup(
-                        convergence_path,
-                        conv_values,
-                        override,
-                        conv_existing,
-                        resources,
+                        print("New converged calculation folder selected.")
+                        override = False
+                    else:
+                        print(
+                            "Error with converged calculation folder. Please check your results."
+                        )
+                    pause()
+                # setup optimisation
+                case "2":
+                    # flag to go ahead with calculation or not
+                    confirm = False
+                    # if values have been overridden - make new files with user inputs
+                    if override:
+                        print("Override of converged k-point and encut values detected.")
+                        print(
+                            "Would you like to skip convergence and use your own input values? (RISKY)"
+                        )
+                        # ask for confirmation first
+                        if get_confirm("Do you want to continue? (y/n): "):
+                            print("Running with user values.")
+                            confirm = True
+                        else:
+                            print("Optimisation cancelled.")
+                            confirm = False
+                    # if no override - use values from converged calcs
+                    else:
+                        if validate_conv_dir(convergence_path, silent=False):
+                            print("Valid convergence folder found. Continuing.")
+                            confirm = True
+                    # will only go ahead if confirmation given
+                    if confirm:
+                        # with no convergence folder to copy from, the user
+                        # supplies the POSCAR - asked here, before the
+                        # optimisation folder is made, so cancelling leaves
+                        # nothing behind
+                        poscar_path = None
+                        if override and not conv_existing:
+                            print(
+                                "User inputs chosen, a POSCAR is needed for atom "
+                                "positions."
+                            )
+                            poscar_path = get_file_path("POSCAR for optimisation calc")
+                        resources = prompt_job_resources()
+                        opt_setup(
+                            convergence_path,
+                            conv_values,
+                            override,
+                            conv_existing,
+                            resources,
+                            poscar_path=poscar_path,
+                        )
+                    else:
+                        print("OPTIMISATION CANCELLED - NO INPUT DATA AVAILABLE")
+                    pause()
+                case "3":
+                    # optimisation folders sit alongside the convergence folder;
+                    # auto-detect the latest one (highest label) to check.
+                    parent_folder = Path(convergence_path).parent
+                    if not find_opt_dirs(parent_folder):
+                        print(
+                            f"No optimisation folders found in {parent_folder}. "
+                            "Set up an optimisation calculation first (option 2)."
+                        )
+                    else:
+                        opt_path = find_opt_final(parent_folder)
+                        if validate_opt_dir(opt_path, silent=False):
+                            check_opt_results(opt_path)
+                        else:
+                            print(
+                                "Error with optimised calculation folder. Please check your results."
+                            )
+                    pause()
+                case "4":
+                    kx = get_positive_int("Enter a new number for kx points: ")
+                    ky = get_positive_int("Enter a new number for ky points: ")
+                    kz = get_positive_int("Enter a new number for kz points: ")
+                    conv_values[0:3] = [kx, ky, kz]
+                    override = True
+                    ## function to edit kpoints file
+                case "5":
+                    conv_values[3] = get_float(
+                        "Enter a new value for planewave cutoff (eV): "
                     )
-                else:
-                    print("OPTIMISATION CANCELLED - NO INPUT DATA AVAILABLE")
-                pause()
-            case "3":
-                print("Check optimisation calculation results: ")
-                # optimisation folders sit alongside the convergence folder;
-                # auto-detect the latest one (highest label) to check.
-                parent_folder = Path(convergence_path).parent
-                if not find_opt_dirs(parent_folder):
-                    print(
-                        f"No optimisation folders found in {parent_folder}. "
-                        "Set up an optimisation calculation first (option 2)."
-                    )
-                else:
-                    opt_path = find_opt_final(parent_folder)
+                    override = True
+                case "6":
+                    incar_tag_change, incar_value_change = prompt_incar_changes()
+                    opt_path = get_file_path("Optimised calculation folder")
                     if validate_opt_dir(opt_path, silent=False):
-                        check_opt_results(opt_path)
+                        print("Optimised calculation folder selected.")
+                        resources = prompt_job_resources()
+                        reopt_setup(
+                            opt_path,
+                            incar_tag_change,
+                            incar_value_change,
+                            resources,
+                        )
                     else:
                         print(
                             "Error with optimised calculation folder. Please check your results."
                         )
-                pause()
-            case "4":
-                kx = get_positive_int("Enter a new number for kx points: ")
-                ky = get_positive_int("Enter a new number for ky points: ")
-                kz = get_positive_int("Enter a new number for kz points: ")
-                conv_values[0:3] = [kx, ky, kz]
-                override = True
-                ## function to edit kpoints file
-            case "5":
-                conv_values[3] = get_float(
-                    "Enter a new value for planewave cutoff (eV): "
-                )
-                override = True
-            case "6":
-                print("Set up a reoptimisation with new parameters")
-                incar_tag_change, incar_value_change = prompt_incar_changes()
-                opt_path = get_file_path("Optimised calculation folder")
-                if validate_opt_dir(opt_path, silent=False):
-                    print("Optimised calculation folder selected.")
-                    resources = prompt_job_resources()
-                    reopt_setup(
-                        opt_path,
-                        incar_tag_change,
-                        incar_value_change,
-                        resources,
-                    )
-                else:
-                    print(
-                        "Error with optimised calculation folder. Please check your results."
-                    )
-                pause()
-            case "7":
-                print("Restart a stalled optimisation (continue from CONTCAR):")
-                opt_path = get_valid_dir("Optimisation folder to continue")
-                if opt_path is None:
                     pause()
-                    continue
-                resources = prompt_job_resources()
-                restart_optimisation(opt_path, resources)
-                pause()
-            case "8":
-                optimisation_diagnostics_menu()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in optimisation menu.")
-                pause()
+                case "7":
+                    opt_path = get_valid_dir("Optimisation folder to continue")
+                    if opt_path is None:
+                        pause()
+                        continue
+                    resources = prompt_job_resources()
+                    restart_optimisation(opt_path, resources)
+                    pause()
+                case "8":
+                    optimisation_diagnostics_menu()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in optimisation menu.")
+                    pause()
 
 
 # phonopy-qha fits an equation of state through the E-V points, which needs a
@@ -570,64 +713,96 @@ def _linspace_strains(smin, smax, npts):
     return [smin + step * i for i in range(npts)]
 
 
-def phonopy_born_menu(opt_path, dry_run=False):
+def _path_line(opt_path):
+    """The 'which structure is this' line the stage menus print.
+
+    Without an optimisation the menus pass a stand-in path inside the working
+    folder (working_folder_opt_path), which does not exist - so name the
+    working folder instead of a path the user cannot find.
+    """
+    if validate_opt_dir(opt_path):
+        return f"Optimised calc path = {opt_path}"
+    return f"Working folder = {Path(opt_path).parent} (no completed optimisation)"
+
+
+def prompt_working_path(stage_folders):
+    """Option 1 of the phonopy / phono3py / analysis menus: re-point the path.
+
+    Accepts either a completed optimisation folder or any other directory. A
+    plain directory becomes the working folder, with its latest completed
+    optimisation picked up if it holds one. ``stage_folders`` names what the
+    menu creates or reads there (for the message). Returns ``(last_opt_path,
+    parent_folder)``, or None when the path is not a directory.
+    """
+    new_path = get_file_path("Optimised calculation folder, or a working folder")
+    if validate_opt_dir(new_path, silent=False):
+        print(f"New optimised calculation folder selected: {new_path}")
+        return Path(new_path), Path(new_path).parent.resolve()
+    if os.path.isdir(new_path):
+        parent_folder = Path(new_path).resolve()
+        found = find_opt_final(parent_folder)
+        if validate_opt_dir(found):
+            print(f"Working folder set. Optimisation found: {found}")
+            return found, parent_folder
+        print(
+            f"Working folder set to {parent_folder}.\n"
+            f"No completed optimisation in it - {stage_folders} will be "
+            "created here."
+        )
+        return parent_folder, parent_folder
+    print(f"Not a directory: {new_path}")
+    return None
+
+
+def phonopy_born_menu(opt_path, dry_run=False, back_to="phonopy menu"):
     # The Born effective charges / dielectric tensor and everything built on them
     # live together in their own sub-menu: they are only needed for polar or
     # insulating systems, and the POP frequency below is derived from them.
-    # dry_run is inherited from the phonopy menu.
+    # dry_run is inherited from the calling menu; back_to names it, since the
+    # same sub-menu is reached from both the phonopy and phono3py menus.
     while True:
         clear_screen()
-        print("\n--- BORN / Dielectric Menu ---")
-        print("1. Check band gap (are Born charges defined?)")
-        print("2. Submit BORN/dielectric calculation")
-        print("3. Generate BORN file")
-        print("4. Compute POP frequency (for AMSET)")
-        print("q. Back to phonopy menu")
+        menu_title("BORN / Dielectric Menu")
+        item("1. Check band gap (are Born charges defined?)")
+        item("2. Submit BORN/dielectric calculation")
+        item("3. Generate BORN file")
+        item("4. Compute POP frequency (for AMSET)")
+        item(f"\nq. Back to {back_to}")
         if dry_run:
             print("\n[DRY RUN] option 2 will prepare inputs but NOT submit.")
-        print(f"\nOptimised calc path = {opt_path}")
+        print(f"\n{_path_line(opt_path)}")
 
-        choice = input("\nChoose BORN option: ").strip().lower()
+        choice = menu_choice("\nChoose BORN option: ")
 
-        match choice:
-            case "1":
-                print("Checking band gap:")
-                # the dielectric tensor and Born charges only exist for an
-                # insulator, so the gap decides whether options 2-4 are worth
-                # running at all - and which method option 2 should use
-                report_band_gap(opt_path)
-                pause()
-            case "2":
-                print("Submit BORN/dielectric calculation:")
-                # separate static run for the dielectric tensor and Born effective
-                # charges. DFPT (LEPSILON) is the cheaper default; the finite-field
-                # (LCALCEPS) route is the fallback for the cases it cannot do
-                if get_confirm(
-                    "Use DFPT (LEPSILON)? n selects finite field (LCALCEPS), "
-                    "which is slower but works where DFPT fails (y/n): "
-                ):
-                    method = "lepsilon"
-                else:
-                    method = "lcalceps"
-                resources = prompt_job_resources()
-                phonopy_born_submit(opt_path, resources, dry_run, method)
-                pause()
-            case "3":
-                print("Generating BORN file:")
-                # build the BORN file from the completed run (option 2)
-                phonopy_born_generate(opt_path)
-                pause()
-            case "4":
-                print("Computing POP frequency:")
-                # effective polar optical phonon frequency, averaged over the
-                # Gamma-point modes; needs FORCE_SETS and the BORN file
-                phonopy_pop_frequency(opt_path)
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in BORN menu.")
-                pause()
+        with cancellable():
+            match choice:
+                case "1":
+                    # the dielectric tensor and Born charges only exist for an
+                    # insulator, so the gap decides whether options 2-4 are worth
+                    # running at all - and which method option 2 should use
+                    report_band_gap(opt_path)
+                    pause()
+                case "2":
+                    # separate static run for the dielectric tensor and Born effective
+                    # charges; auto picks the method from the INCAR's functional
+                    method = prompt_born_method()
+                    resources = prompt_job_resources()
+                    phonopy_born_submit(opt_path, resources, dry_run, method)
+                    pause()
+                case "3":
+                    # build the BORN file from the completed run (option 2)
+                    phonopy_born_generate(opt_path)
+                    pause()
+                case "4":
+                    # effective polar optical phonon frequency, averaged over the
+                    # Gamma-point modes; needs FORCE_SETS and the BORN file
+                    phonopy_pop_frequency(opt_path)
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in BORN menu.")
+                    pause()
 
 
 def phonopy_qha_menu(opt_path, opt_exists, dry_run=False):
@@ -637,57 +812,56 @@ def phonopy_qha_menu(opt_path, opt_exists, dry_run=False):
     disp_values = [0, 0, 0]
     while True:
         clear_screen()
-        print("\n--- Quasi-Harmonic Approximation (QHA) Menu ---")
-        print("1. Set up volumes & submit energy calcs")
-        print("2. Set up & submit phonons for each volume")
-        print("3. Process results & run QHA analysis")
-        print("q. Back to phonopy menu")
+        menu_title("Quasi-Harmonic Approximation (QHA) Menu")
+        item("1. Set up volumes & submit energy calcs")
+        item("2. Set up & submit phonons for each volume")
+        item("3. Process results & run QHA analysis")
+        item("\nq. Back to phonopy menu")
         if dry_run:
             print("\n[DRY RUN] stages 1-2 will prepare inputs but NOT submit.")
-        print(f"\nOptimised calc path = {opt_path}")
+        print(f"\n{_path_line(opt_path)}")
 
-        choice = input("\nChoose QHA option: ").strip().lower()
+        choice = menu_choice("\nChoose QHA option: ")
 
-        match choice:
-            case "1":
-                if not opt_exists:
-                    print("An optimised calculation is required to set up QHA.")
+        with cancellable():
+            match choice:
+                case "1":
+                    if not opt_exists:
+                        print("An optimised calculation is required to set up QHA.")
+                        pause()
+                        continue
+                    print("Set up QHA volumes:")
+                    relax = get_confirm(
+                        "Relax ions at each fixed volume (ISIF=4)? "
+                        "y for low-symmetry/molecular, n for high-symmetry/static (y/n): "
+                    )
+                    smin = get_float("Enter minimum volume strain (%, e.g. -5): ")
+                    smax = get_float("Enter maximum volume strain (%, e.g. 5): ")
+                    npts = get_positive_int("Enter number of volumes (e.g. 11): ")
+                    strains = _linspace_strains(smin, smax, npts)
+                    if strains is None:
+                        pause()
+                        continue
+                    resources = prompt_job_resources()
+                    phonopy_qha_setup(opt_path, strains, relax, resources, dry_run)
                     pause()
-                    continue
-                print("Set up QHA volumes:")
-                relax = get_confirm(
-                    "Relax ions at each fixed volume (ISIF=4)? "
-                    "y for low-symmetry/molecular, n for high-symmetry/static (y/n): "
-                )
-                smin = get_float("Enter minimum volume strain (%, e.g. -5): ")
-                smax = get_float("Enter maximum volume strain (%, e.g. 5): ")
-                npts = get_positive_int("Enter number of volumes (e.g. 11): ")
-                strains = _linspace_strains(smin, smax, npts)
-                if strains is None:
+                case "2":
+                    na = get_positive_int("Enter value for supercell (a-axis): ")
+                    nb = get_positive_int("Enter value for supercell (b-axis): ")
+                    nc = get_positive_int("Enter value for supercell (c-axis): ")
+                    disp_values = [na, nb, nc]
+                    resources = prompt_job_resources()
+                    phonopy_qha_phonons(opt_path, disp_values, resources, dry_run)
                     pause()
-                    continue
-                resources = prompt_job_resources()
-                phonopy_qha_setup(opt_path, strains, relax, resources, dry_run)
-                pause()
-            case "2":
-                print("Set up & submit phonons for each volume:")
-                na = get_positive_int("Enter value for supercell (a-axis): ")
-                nb = get_positive_int("Enter value for supercell (b-axis): ")
-                nc = get_positive_int("Enter value for supercell (c-axis): ")
-                disp_values = [na, nb, nc]
-                resources = prompt_job_resources()
-                phonopy_qha_phonons(opt_path, disp_values, resources, dry_run)
-                pause()
-            case "3":
-                print("Process results & run QHA:")
-                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                phonopy_qha_process(opt_path, (mesh, mesh, mesh))
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in QHA menu.")
-                pause()
+                case "3":
+                    mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                    phonopy_qha_process(opt_path, (mesh, mesh, mesh))
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in QHA menu.")
+                    pause()
 
 
 def phonopy_force_menu(opt_path, opt_exists, dry_run=False):
@@ -697,80 +871,86 @@ def phonopy_force_menu(opt_path, opt_exists, dry_run=False):
     disp_values = [0, 0, 0]
     while True:
         clear_screen()
-        print("\n--- Phonopy: Force generation ---")
-        print("1. Create displaced supercells")
-        print("2. Submit force calculations")
-        print("3. Create force sets")
-        print("4. Write force constants (FORCE_CONSTANTS + hdf5)")
-        print("q. Back to phonopy menu")
+        menu_title("Phonopy: Force generation")
+        item("1. Create displaced supercells")
+        item("2. Submit force calculations")
+        item("3. Create force sets")
+        item("4. Write force constants (FORCE_CONSTANTS + hdf5)")
+        item("\nq. Back to phonopy menu")
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
-        print(f"\nOptimised calc path = {opt_path}")
+        print(f"\n{_path_line(opt_path)}")
 
-        choice = input("\nChoose force-generation option: ").strip().lower()
+        choice = menu_choice("\nChoose force-generation option: ")
 
-        match choice:
-            case "1":
-                print("Create displaced supercells:")
-                na = get_positive_int("Enter value for supercell (a-axis): ")
-                nb = get_positive_int("Enter value for supercell (b-axis): ")
-                nc = get_positive_int("Enter value for supercell (c-axis): ")
-                disp_values = [na, nb, nc]
-                # when there is no optimisation to inherit converged
-                # INCAR/KPOINTS from, optionally let the user supply them - but
-                # make the risk explicit and require confirmation
-                proceed = True
-                manual_params = None
-                if not opt_exists:
-                    print(
-                        "\n*** WARNING: no optimised calculation found in the "
-                        "selected path. ***"
-                    )
-                    print(
-                        "Building phonons from an unrelaxed structure with "
-                        "manually entered, UN-CONVERGED ENCUT/KPOINTS gives "
-                        "UNRELIABLE frequencies. Only continue if you understand "
-                        "the risk."
-                    )
-                    if get_confirm(
-                        "Enter ENCUT/KPOINTS manually and continue? (y/n): "
-                    ):
-                        encut = get_positive_int("Enter ENCUT (eV): ")
-                        ka = get_positive_int("Enter unit-cell KPOINTS (a-axis): ")
-                        kb = get_positive_int("Enter unit-cell KPOINTS (b-axis): ")
-                        kc = get_positive_int("Enter unit-cell KPOINTS (c-axis): ")
-                        manual_params = (encut, [ka, kb, kc])
-                    else:
-                        print("Aborting displaced supercell creation.")
-                        proceed = False
-                if proceed:
-                    phonopy_setup(disp_values, opt_path, opt_exists, manual_params)
-                pause()
-            case "2":
-                print("Submit force calculations:")
-                # one static VASP run per displacement (POSCAR-001..N), driven
-                # by a single job script
-                resources = prompt_job_resources()
-                phonopy_forces_submit(opt_path, resources, dry_run)
-                pause()
-            case "3":
-                print("Extract 1st derivative force sets data:")
-                # collect disp-XXX/vasprun.xml forces into FORCE_SETS (the
-                # printed per-displacement drift forces are a symmetry check)
-                phonopy_force_sets(opt_path)
-                pause()
-            case "4":
-                print("Write force constants (FORCE_CONSTANTS + hdf5):")
-                # build the real-space force constants from FORCE_SETS and write
-                # them in both the text and HDF5 formats phonopy / downstream
-                # tools read
-                phonopy_force_constants(opt_path)
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in force-generation menu.")
-                pause()
+        with cancellable():
+            match choice:
+                case "1":
+                    na = get_positive_int("Enter value for supercell (a-axis): ")
+                    nb = get_positive_int("Enter value for supercell (b-axis): ")
+                    nc = get_positive_int("Enter value for supercell (c-axis): ")
+                    disp_values = [na, nb, nc]
+                    # when there is no optimisation to inherit converged
+                    # INCAR/KPOINTS from, optionally let the user supply them - but
+                    # make the risk explicit and require confirmation
+                    proceed = True
+                    manual_params = None
+                    poscar_path = None
+                    if not opt_exists:
+                        print(
+                            "\n*** WARNING: no optimised calculation found in the "
+                            "selected path. ***"
+                        )
+                        print(
+                            "Building phonons from an unrelaxed structure with "
+                            "manually entered, UN-CONVERGED ENCUT/KPOINTS gives "
+                            "UNRELIABLE frequencies. Only continue if you understand "
+                            "the risk."
+                        )
+                        if get_confirm(
+                            "Enter ENCUT/KPOINTS manually and continue? (y/n): "
+                        ):
+                            encut = get_positive_int("Enter ENCUT (eV): ")
+                            ka = get_positive_int("Enter unit-cell KPOINTS (a-axis): ")
+                            kb = get_positive_int("Enter unit-cell KPOINTS (b-axis): ")
+                            kc = get_positive_int("Enter unit-cell KPOINTS (c-axis): ")
+                            manual_params = (encut, [ka, kb, kc])
+                            print("Choose own POSCAR - risky if not optimised")
+                            poscar_path = get_file_path("POSCAR for phonopy calc")
+                        else:
+                            print("Aborting displaced supercell creation.")
+                            proceed = False
+                    if proceed:
+                        phonopy_setup(
+                            disp_values,
+                            opt_path,
+                            opt_exists,
+                            manual_params,
+                            poscar_path=poscar_path,
+                        )
+                    pause()
+                case "2":
+                    # one static VASP run per displacement (POSCAR-001..N), driven
+                    # by a single job script
+                    resources = prompt_job_resources()
+                    phonopy_forces_submit(opt_path, resources, dry_run)
+                    pause()
+                case "3":
+                    # collect disp-XXX/vasprun.xml forces into FORCE_SETS (the
+                    # printed per-displacement drift forces are a symmetry check)
+                    phonopy_force_sets(opt_path)
+                    pause()
+                case "4":
+                    # build the real-space force constants from FORCE_SETS and write
+                    # them in both the text and HDF5 formats phonopy / downstream
+                    # tools read
+                    phonopy_force_constants(opt_path)
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in force-generation menu.")
+                    pause()
 
 
 def phonopy_checks_menu(opt_path):
@@ -778,36 +958,58 @@ def phonopy_checks_menu(opt_path):
     # checks can be added without crowding the main phonopy menu.
     while True:
         clear_screen()
-        print("\n--- Phonopy: Checks ---")
-        print("1. Phonon stability check (imaginary modes)")
-        print("q. Back to phonopy menu")
-        print(f"\nOptimised calc path = {opt_path}")
+        menu_title("Phonopy: Checks")
+        item("1. Phonon stability check (imaginary modes)")
+        item("2. Follow the soft mode (write a distorted structure)")
+        item("\nq. Back to phonopy menu")
+        print(f"\n{_path_line(opt_path)}")
 
-        choice = input("\nChoose a check: ").strip().lower()
+        choice = menu_choice("\nChoose a check: ")
 
-        match choice:
-            case "1":
-                print("Phonon stability check:")
-                # sample the frequencies on a mesh and flag any imaginary modes;
-                # needs FORCE_SETS from the force-generation steps
-                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                phonopy_stability_check(opt_path, (mesh, mesh, mesh))
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in checks menu.")
-                pause()
+        with cancellable():
+            match choice:
+                case "1":
+                    # sample the frequencies on a mesh and flag any imaginary modes;
+                    # needs FORCE_SETS from the force-generation steps
+                    phonopy_stability_check(opt_path, get_stability_mesh())
+                    pause()
+                case "2":
+                    # displace along the softest real imaginary mode and write the
+                    # result as a new structure folder beside this one
+                    exclude = get_confirm(
+                        "Exclude this structure from later batch stages in favour of "
+                        "the distorted one? It can be restored later. (y/n): "
+                    )
+                    inherit = get_confirm(INHERIT_CONVERGENCE_PROMPT)
+                    new_poscar = follow_soft_mode(
+                        opt_path, supersede=exclude, inherit_convergence=inherit
+                    )
+                    if new_poscar is not None:
+                        inherited = (
+                            new_poscar.parent / "0_convergence_test"
+                            / "convergence_inherited.json"
+                        ).is_file()
+                        print(
+                            "\nNext: run the new folder through "
+                            + ("optimisation" if inherited else "convergence, optimisation")
+                            + " and phonons as a new structure, then check its "
+                            "stability again."
+                        )
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in checks menu.")
+                    pause()
 
 
 def phonopy_menu():
     # dry-run mode prepares job inputs/scripts without submitting to the queue,
     # so a setup can be validated before committing HPC time
     dry_run = False
-    # where the program was started, unless option 1 points somewhere else. The
-    # phonopy folder is created alongside whichever path is in use, so this has
-    # to be re-pointable: without an optimisation to select, it is the only thing
-    # that decides where 2_phonopy_calcs lands.
+    # where the program was started, unless option 1 points somewhere else.
+    # Without an optimisation to select, this working folder is what decides
+    # where 2_phonopy_calcs lands - inside it (see working_folder_opt_path).
     parent_folder = Path("./").resolve()
     last_opt_path = find_opt_final(parent_folder)
     opt_exists = False
@@ -819,17 +1021,21 @@ def phonopy_menu():
             opt_path = last_opt_path
             opt_exists = True
         else:
-            opt_path = parent_folder
+            opt_path = working_folder_opt_path(parent_folder)
             opt_exists = False
-        print("\n--- Phonopy Menu ---")
-        print("1. Update path (optimised calc folder, or a working folder)")
-        print("2. Analyse symmetry / standardise cell")
-        print("3. Force generation (displacements -> force constants)")
-        print("4. Checks (phonon stability / imaginary modes)")
-        print("5. BORN / dielectric & POP frequency (optional - polar/insulating)")
-        print("6. Quasi-harmonic approximation (QHA)")
-        print(f"D. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
-        print("q. Return to main menu")
+        menu_title("Phonopy Menu")
+        section("Setup")
+        item("1. Update path (optimised calc folder, or a working folder)")
+        item("2. Analyse symmetry / standardise cell")
+        section("Harmonic phonons")
+        item("3. Force generation (displacements -> force constants)")
+        item("4. Checks (phonon stability / imaginary modes)")
+        section("Optional extras")
+        item("5. BORN / dielectric & POP frequency (optional - polar/insulating)")
+        item("6. Quasi-harmonic approximation (QHA)")
+        section("Settings")
+        item(f"d. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
+        item("\nq. Return to main menu")
 
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
@@ -838,159 +1044,494 @@ def phonopy_menu():
             # print values for cutoffs for reference
             print(f"Default optimised calc path = {opt_path}")
         else:
-            print(f"\nNO OPTIMISED STRUCTURE FOUND IN {Path(opt_path).resolve()}")
+            print(f"\nNO OPTIMISED STRUCTURE FOUND IN {parent_folder}")
             print(
                 "Select a folder containing a completed optimisation (option 1), "
-                "or work from this folder without one - the force-generation step "
-                "will warn before building phonons from an unrelaxed structure."
+                f"or work from this folder without one - {PHON_DIR_NAME} is "
+                "created inside it, and the force-generation step will warn "
+                "before building phonons from an unrelaxed structure."
             )
 
-        choice = input("\nChoose phonopy option: ").strip().lower()
+        choice = menu_choice("\nChoose phonopy option: ")
 
-        match choice:
-            case "1":
-                print("Update path:")
-                new_path = get_file_path("Optimised calculation folder")
-                if validate_opt_dir(new_path, silent=False):
-                    last_opt_path = new_path
-                    parent_folder = Path(new_path).parent
-                    print(f"New optimised calculation folder selected: {new_path}")
-                elif os.path.isdir(new_path):
-                    # not an optimisation, but a real directory: take it as the
-                    # working folder. Either it holds an optimisation this picks
-                    # up, or the no-optimisation route builds phonons there -
-                    # which was unreachable while this only accepted opt folders.
-                    parent_folder = Path(new_path)
-                    found = find_opt_final(parent_folder)
-                    if validate_opt_dir(found):
-                        last_opt_path = found
-                        print(f"Working folder set. Optimisation found: {found}")
-                    else:
-                        last_opt_path = parent_folder
-                        print(
-                            f"Working folder set to {parent_folder}.\n"
-                            "No completed optimisation in it - phonon folders "
-                            "will be created here."
+        with cancellable():
+            match choice:
+                case "1":
+                    # an optimisation, or any real directory as the working folder:
+                    # the no-optimisation route builds phonons there
+                    chosen = prompt_working_path("phonon folders")
+                    if chosen:
+                        last_opt_path, parent_folder = chosen
+                    pause()
+                case "2":
+                    # without an optimisation (and no POSCAR placed yet) the
+                    # structure is asked for before the phonopy folder is made
+                    poscar_path = None
+                    phon_poscar = Path(opt_path).parent / PHON_DIR_NAME / "POSCAR"
+                    if not opt_exists and not phon_poscar.exists():
+                        print("Choose own POSCAR - risky if not optimised")
+                        poscar_path = get_file_path("POSCAR to reduce to primitive")
+                    reduce_to_primitive(opt_path, opt_exists, poscar_path=poscar_path)
+                    pause()
+                case "3":
+                    # displacements -> force calcs -> force sets -> force constants
+                    phonopy_force_menu(opt_path, opt_exists, dry_run)
+                case "4":
+                    # sanity checks on the completed phonon data (stability, ...)
+                    phonopy_checks_menu(opt_path)
+                case "5":
+                    # DFPT dielectric/Born-charge run, the BORN file built from it and
+                    # the POP frequency derived from both (polar/insulating systems)
+                    phonopy_born_menu(opt_path, dry_run)
+                case "6":
+                    phonopy_qha_menu(opt_path, opt_exists, dry_run)
+                case "d":
+                    dry_run = not dry_run
+                    print(f"Dry-run mode {'ON' if dry_run else 'OFF'}.")
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in phonopy menu.")
+                    pause()
+
+
+def phono3py_force_menu(opt_path, dry_run=False):
+    # The third-order pipeline (pair displacements -> force calcs -> FORCES_FC3
+    # -> fc3.hdf5), with the harmonic fc2 taken over from the phonopy stage
+    # rather than recomputed. Each step feeds the next; dry_run is inherited.
+    while True:
+        clear_screen()
+        menu_title("Phono3py: Force generation")
+        item("1. Create pair-displaced supercells (fc3)")
+        item("2. Submit force calculations")
+        item("3. Create force sets (FORCES_FC3)")
+        item(f"4. Build fc2.hdf5 from the {PHON_DIR_NAME} force constants")
+        item("5. Write third-order force constants (fc3.hdf5)")
+        item("\nq. Back to phono3py menu")
+        if dry_run:
+            print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
+        print(f"\n{_path_line(opt_path)}")
+
+        choice = menu_choice("\nChoose force-generation option: ")
+
+        with cancellable():
+            match choice:
+                case "1":
+                    # imaginary harmonic modes are dropped from kappa by phono3py,
+                    # so check first - before asking anything that would be wasted
+                    # on a structure the user then decides not to continue with.
+                    # The verdict is handed to the setup so it is not recomputed.
+                    stable, stability = check_harmonic_stability(opt_path)
+                    allow_unstable = False
+                    if not stable:
+                        allow_unstable = get_confirm(
+                            "\nCreate the displacements anyway (e.g. a high-symmetry "
+                            "phase studied on purpose)? (y/n): "
                         )
-                else:
-                    print(f"Not a directory: {new_path}")
-                pause()
-            case "2":
-                print("Analysing symmetry / standardising cell:")
-                reduce_to_primitive(opt_path, opt_exists)
-                pause()
-            case "3":
-                # displacements -> force calcs -> force sets -> force constants
-                phonopy_force_menu(opt_path, opt_exists, dry_run)
-            case "4":
-                # sanity checks on the completed phonon data (stability, ...)
-                phonopy_checks_menu(opt_path)
-            case "5":
-                # DFPT dielectric/Born-charge run, the BORN file built from it and
-                # the POP frequency derived from both (polar/insulating systems)
-                phonopy_born_menu(opt_path, dry_run)
-            case "6":
-                phonopy_qha_menu(opt_path, opt_exists, dry_run)
-            case "d":
-                dry_run = not dry_run
-                print(f"Dry-run mode {'ON' if dry_run else 'OFF'}.")
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in phonopy menu.")
-                pause()
+                        if not allow_unstable:
+                            pause()
+                            continue
+                    # the fc3 supercell defaults to the harmonic one. Both orders
+                    # then share a supercell, so the inherited fc2 matches without
+                    # --dim-fc2; a smaller one is the usual reason to overrule it,
+                    # since the pair displacement count grows steeply with size
+                    harmonic = harmonic_dim(opt_path)
+                    disp = None
+                    if harmonic:
+                        print(
+                            f"Harmonic supercell was {harmonic[0]}x{harmonic[1]}x"
+                            f"{harmonic[2]}."
+                        )
+                    if not harmonic or not get_confirm(
+                        "Use the same supercell for the fc3 displacements? "
+                        "n lets you enter a smaller one (y/n): "
+                    ):
+                        na = get_positive_int("Enter value for fc3 supercell (a-axis): ")
+                        nb = get_positive_int("Enter value for fc3 supercell (b-axis): ")
+                        nc = get_positive_int("Enter value for fc3 supercell (c-axis): ")
+                        disp = [na, nb, nc]
+                    # the pair cutoff is what keeps the displacement count feasible;
+                    # skipping it keeps every pair, which is often thousands of runs
+                    cutoff = None
+                    if get_confirm(
+                        "Set a cutoff pair distance to cut the displacement count? "
+                        "(y/n): "
+                    ):
+                        cutoff = get_float("Enter cutoff pair distance (Angstrom): ")
+                    # disp stays None to inherit the harmonic supercell
+                    phono3py_setup(
+                        disp,
+                        opt_path,
+                        cutoff_pair_distance=cutoff,
+                        allow_unstable=allow_unstable,
+                        stability_result=stability,
+                    )
+                    pause()
+                case "2":
+                    # one static VASP run per pair displacement, as a job array
+                    resources = prompt_job_resources()
+                    phono3py_forces_submit(opt_path, resources, dry_run)
+                    pause()
+                case "3":
+                    # collect disp-XXXXX/vasprun.xml forces into FORCES_FC3
+                    phono3py_force_sets(opt_path)
+                    pause()
+                case "4":
+                    # reuse the phonopy stage's force constants rather than running a
+                    # second harmonic displacement set here, building them from its
+                    # FORCE_SETS first if that stage stopped short of writing them
+                    phono3py_inherit_fc2(opt_path)
+                    pause()
+                case "5":
+                    # symmetrise FORCES_FC3 into fc3.hdf5, alongside the inherited fc2
+                    phono3py_force_constants(opt_path)
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in force-generation menu.")
+                    pause()
+
+
+def _prompt_sweep_sizes():
+    """Ask for a q-point sweep's longest-axis sizes; shared by both sweep menus.
+
+    Gamma-centred meshes sample the region around Gamma differently for odd and
+    even N, so a sequence that mixes the two looks noisy even when it is
+    converging: the step must be even (default 2), keeping every size the
+    parity of the first, and the other axes are scaled to the cell without
+    breaking that parity (see kappa_sweep_meshes). Returns the sizes, or None.
+    """
+    print(
+        "A sweep runs the same force constants at several meshes - no further "
+        "VASP work, so this is cheap. Sizes are for the longest reciprocal axis; "
+        "the others are scaled to the cell, keeping the same odd/even parity."
+    )
+    start = get_positive_int("Enter the coarsest mesh (e.g. 8 for 8x8x8): ")
+    stop = get_positive_int("Enter the densest mesh (e.g. 28 for 28x28x28): ")
+    step_text = ask("Step between meshes, even [2]: ").strip()
+    try:
+        step = int(step_text) if step_text else 2
+    except ValueError:
+        print(f"ERROR: '{step_text}' is not a whole number.")
+        return None
+    return sweep_sizes(start, stop, step)
+
+
+def _prompt_mesh_sweep(opt_path):
+    """Collect the q-point meshes for an interactive convergence sweep."""
+    values = _prompt_sweep_sizes()
+    if not values:
+        return None
+    meshes = kappa_sweep_meshes(opt_path, values)
+    labels = ", ".join("x".join(str(n) for n in mesh) for mesh in meshes)
+    print(f"\n{len(meshes)} mesh(es) to run: {labels}")
+    if not get_confirm("Proceed? (y/n): "):
+        return None
+    return meshes
+
+
+def _submit_kappa_interactive(opt_path, meshes, mode, dry_run):
+    """Ask the questions a conductivity submission needs, then submit.
+
+    A gapped material with no BORN file is refused by the submission itself;
+    here the user can choose to go ahead without NAC instead.
+    """
+    allow_no_nac = False
+    status, gap = born_status(opt_path)
+    if status == "missing":
+        print(
+            f"*** This material has a {gap:.3f} eV gap but no BORN file, so "
+            "LO-TO splitting (NAC) would be missing from kappa. ***"
+        )
+        allow_no_nac = get_confirm(
+            "Submit WITHOUT NAC anyway? n goes back so you can generate BORN "
+            "(BORN / dielectric menu) (y/n): "
+        )
+        if not allow_no_nac:
+            return
+    temperature_range = None
+    if get_confirm(
+        "Custom temperature range? n keeps phono3py's 0-1000 K in 10 K steps, "
+        "which covers the 200-1000 K zT grid (y/n): "
+    ):
+        tmin = get_float("Minimum temperature (K): ")
+        tmax = get_float("Maximum temperature (K): ")
+        tstep = get_float("Temperature step (K): ")
+        temperature_range = (tmin, tmax, tstep)
+    resources = prompt_job_resources()
+    phono3py_kappa_submit(
+        opt_path,
+        meshes,
+        resources,
+        dry_run,
+        mode=mode,
+        allow_no_nac=allow_no_nac,
+        temperature_range=temperature_range,
+    )
+
+
+def _prompt_treatment(prompt="Treatment"):
+    """Ask which transport treatment's results to use; returns its mode or None."""
+    choice = ask(f"{prompt}: 1 RTA, 2 LBTE, 3 Wigner [1]: ").strip() or "1"
+    mode = {"1": "rta", "2": "lbte", "3": "wigner"}.get(choice)
+    if mode is None:
+        print("ERROR: choose 1, 2 or 3.")
+    return mode
+
+
+def phono3py_kappa_menu(opt_path, dry_run=False):
+    # Lattice thermal conductivity: the q-point convergence sweep, the single
+    # production runs (RTA / LBTE / Wigner) and the analysis that reads their
+    # kappa-mNNN.hdf5 files back. All of these reuse the same fc2/fc3, so only
+    # the force generation before them costs VASP time. dry_run is inherited.
+    while True:
+        clear_screen()
+        menu_title("Phono3py: Thermal conductivity")
+        section("Mesh convergence (RTA)")
+        item("1. q-point convergence sweep (RTA over several meshes)")
+        item("2. Collect & plot the RTA sweep, select the converged mesh")
+        item("3. Cumulative kappa vs frequency / mean free path")
+        section("Production runs (at the converged mesh)")
+        item("4. Single RTA calculation")
+        item("5. Direct solution of the LBTE")
+        item("6. Wigner transport equation (coherences)")
+        section("Export")
+        item("7. Export kappa_lattice vs temperature (RTA / LBTE / Wigner)")
+        item("\nq. Back to phono3py menu")
+        if dry_run:
+            print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
+        print(f"\n{_path_line(opt_path)}")
+
+        choice = menu_choice("\nChoose a conductivity option: ")
+
+        with cancellable():
+            match choice:
+                case "1":
+                    meshes = _prompt_mesh_sweep(opt_path)
+                    if meshes:
+                        _submit_kappa_interactive(opt_path, meshes, "rta", dry_run)
+                    pause()
+                case "2":
+                    # reads every kappa-mNNN.hdf5 written so far and tabulates the
+                    # change between successive meshes
+                    temp = get_float("Temperature to compare at (K, e.g. 300): ")
+                    tolerance = DEFAULT_KAPPA_TOLERANCE_PCT
+                    if not get_confirm(
+                        f"Converged = within {tolerance:g}% of every denser mesh. "
+                        "Keep that tolerance? (y/n): "
+                    ):
+                        tolerance = get_float("Tolerance (%): ")
+                    # kappa converges worst at low T, so the selection can be
+                    # checked at several temperatures and the strictest kept
+                    extra = ask(
+                        "Also require convergence at other temperatures? Enter them "
+                        "comma-separated (e.g. 200,1000), or blank for none: "
+                    ).strip()
+                    check_temps = [temp]
+                    try:
+                        check_temps += [float(v) for v in extra.split(",") if v.strip()]
+                    except ValueError:
+                        print(
+                            f"Could not read those temperatures - using only {temp:g} K."
+                        )
+                    phono3py_kappa_collect(
+                        opt_path,
+                        temp,
+                        tolerance_pct=tolerance,
+                        check_temperatures=check_temps,
+                    )
+                    pause()
+                case "3":
+                    # the sharper convergence diagnostic: a stepped or still-rising
+                    # low-frequency tail means the mesh misses the modes that carry
+                    # most of the heat, even when the total looks settled
+                    mode = _prompt_treatment("Which runs to read")
+                    if mode is None:
+                        pause()
+                        continue
+                    by_mfp = get_confirm(
+                        "Plot against mean free path? n uses frequency (y/n): "
+                    )
+                    phono3py_kaccum(opt_path, versus_mfp=by_mfp, mode=mode)
+                    pause()
+                case "4" | "5" | "6":
+                    mode = {"4": "rta", "5": "lbte", "6": "wigner"}[choice]
+                    if mode == "lbte":
+                        print(
+                            "NOTE: the direct LBTE solution is far more expensive in "
+                            "time and memory than RTA - converge the mesh under RTA "
+                            "first, then run this once at the chosen mesh."
+                        )
+                    na = get_positive_int("Enter sampling mesh (a-axis): ")
+                    nb = get_positive_int("Enter sampling mesh (b-axis): ")
+                    nc = get_positive_int("Enter sampling mesh (c-axis): ")
+                    _submit_kappa_interactive(opt_path, [[na, nb, nc]], mode, dry_run)
+                    pause()
+                case "7":
+                    # the lattice thermal conductivity the zT calculation takes. RTA
+                    # exports the mesh option 2 selected; LBTE / Wigner export their
+                    # production run (made at that mesh), each to its own file
+                    mode = _prompt_treatment("Which treatment to export")
+                    if mode is not None:
+                        phono3py_kappa_export(opt_path, mode=mode)
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in conductivity menu.")
+                    pause()
 
 
 def phono3py_menu():
+    # dry-run mode prepares job inputs/scripts without submitting to the queue,
+    # so a setup can be validated before committing HPC time
+    dry_run = False
+    # this stage always builds on a completed harmonic run, so the path is
+    # selected the same way as in the phonopy menu: the 3_phono3py_calcs folder
+    # is created alongside 2_phonopy_calcs, next to the optimisation
+    parent_folder = Path("./").resolve()
+    last_opt_path = find_opt_final(parent_folder)
     while True:
         clear_screen()
-        print("\n--- Phono3py Menu (WIP) ---")
-        print("1. Create displaced supercells.")
-        print("2. Create force sets.")
-        print("3. Boltzmann Transport Equation (BTE).")
-        print("4. Wigner corrections.")
-        print("5. Lifetime calculations.")
-        print("6. JDOS and weighted JDOS calculation.")
-        print("q. Return to main menu")
-        choice = input("\nChoose a phono3py option: ").strip().lower()
+        if validate_opt_dir(last_opt_path):
+            opt_path = last_opt_path
+        else:
+            # stage folders inside the working folder, as in the phonopy menu
+            opt_path = working_folder_opt_path(parent_folder)
+        menu_title("Phono3py Menu")
+        section("Setup")
+        item("1. Update path (optimised calc folder, or a working folder)")
+        item(f"2. Harmonic inheritance status (what {PHON_DIR_NAME} provides)")
+        section("Lattice thermal conductivity")
+        item("3. Force generation (pair displacements -> fc3)")
+        item("4. BORN / dielectric (needed for LO-TO; shared with phonopy menu)")
+        item("5. Thermal conductivity (convergence, RTA / LBTE / Wigner)")
+        section("Planned")
+        item("6. Lifetime calculations (WIP)")
+        item("7. JDOS and weighted JDOS calculation (WIP)")
+        section("Settings")
+        item(f"d. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
+        item("\nq. Return to main menu")
 
-        match choice:
-            case "1":
-                print("Create displaced supercells: ")
-                # read displacement size
-                # phono3py produce displaced files
-                # parameters for displaced cells
-                # call job script
-            case "2":
-                print("Extract 2nd derivative force sets data: ")
-                # Show drifts values to help with symmetry?
-                # parameters for force sets calcs - what params to change?
-                # Run force sets calc command with phonopy
-            case "3":
-                print("LBTE calcs.")
-                # placeholder - will need to discuss
-            case "4":
-                print("Wigner corrections.")
-                # placeholder - will need to discuss
-            case "5":
-                print("Lifetime calculations.")
-                # placeholder - will need to discuss
-            case "6":
-                print("JDOS / weighted JDOS.")
-                # placeholder - will need to discuss
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in phono3py menu.")
-                pause()
+        if dry_run:
+            print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
+
+        print(f"\n{_path_line(opt_path)}")
+        # the harmonic supercell is what an inherited fc2 has to match, so show
+        # up front whether there is a readable harmonic run to inherit from
+        harmonic = harmonic_dim(opt_path)
+        if harmonic:
+            print(
+                f"Harmonic run found: {harmonic[0]}x{harmonic[1]}x{harmonic[2]} "
+                "supercell (fc2 can be inherited)."
+            )
+        else:
+            print(
+                f"NO HARMONIC RUN FOUND - the anharmonic stage inherits its "
+                f"inputs and fc2 from {PHON_DIR_NAME}. Check option 2, or run "
+                "the phonopy menu's force generation first."
+            )
+
+        choice = menu_choice("\nChoose a phono3py option: ")
+
+        with cancellable():
+            match choice:
+                case "1":
+                    chosen = prompt_working_path("phono3py folders")
+                    if chosen:
+                        last_opt_path, parent_folder = chosen
+                    pause()
+                case "2":
+                    # one place that says which parts of the harmonic stage are
+                    # actually present, since every later step depends on some of it
+                    report_harmonic_inheritance(opt_path)
+                    pause()
+                case "3":
+                    # pair displacements -> force calcs -> FORCES_FC3 -> fc3.hdf5
+                    phono3py_force_menu(opt_path, dry_run)
+                case "4":
+                    # the same sub-menu the phonopy menu offers, on the same folder:
+                    # BORN belongs to the harmonic stage but is needed here, so it is
+                    # reachable from both rather than duplicated or hunted for
+                    phonopy_born_menu(opt_path, dry_run, back_to="phono3py menu")
+                    # a BORN made just now is only picked up by the phono3py folder
+                    # if it is copied across, so offer that straight away
+                    if (Path(opt_path).parent / PHON3PY_DIR_NAME).is_dir():
+                        phono3py_inherit_born(opt_path)
+                        pause()
+                case "5":
+                    # convergence sweep, RTA / LBTE / Wigner runs, and the analysis
+                    # that reads their kappa-mNNN.hdf5 files back
+                    phono3py_kappa_menu(opt_path, dry_run)
+                case "6":
+                    print("Not implemented yet.")
+                    # placeholder - will need to discuss
+                    pause()
+                case "7":
+                    print("Not implemented yet.")
+                    # placeholder - will need to discuss
+                    pause()
+                case "d":
+                    dry_run = not dry_run
+                    print(f"Dry-run mode {'ON' if dry_run else 'OFF'}.")
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in phono3py menu.")
+                    pause()
 
 
 def amset_menu():
     while True:
         clear_screen()
-        print("\n--- Amset Menu (WIP) ---")
-        print("1. Wavefunction calculation.")
-        print("2. Deformation calculation.")
-        print("3. Elastic calculation.")
-        print("4. Dielectric calculation.")
-        print("5. Convergence run.")
-        print("6. Production run.")
-        print("q. Return to main menu")
-        choice = input("\nChoose an amset menu option: ").strip().lower()
+        menu_title("Amset Menu (WIP)")
+        section("Input calculations")
+        item("1. Wavefunction calculation.")
+        item("2. Deformation calculation.")
+        item("3. Elastic calculation.")
+        item("4. Dielectric calculation.")
+        section("AMSET runs")
+        item("5. Convergence run.")
+        item("6. Production run.")
+        item("\nq. Return to main menu")
+        choice = menu_choice("\nChoose an amset menu option: ")
 
-        match choice:
-            case "1":
-                print("Calculate wavefunction: ")
-                # one calc for pbesol
-                # one hybrid
-                # h5 file and band gap
-            case "2":
-                print("Deformation calculation: ")
-                # Create deform files
-                # Extract h5 file and bands
-            case "3":
-                print("Elastic calculation: ")
-                # Run and write matrix section from elastic
-            case "4":
-                print("Dielectric calculation: ")
-                # Calculations with single, double and triple KPOINTS
-                # Need BORN file here
-            case "5":
-                print("Convergence run.")
-                # check all files are present
-                # need POP file if not generated yet.
-                # sort out csv files and where things will be loaded
-                # check convergence from amset files
-            case "6":
-                print("Production run.")
-                # rerun with converged choice
-                # also use tighter spacing
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in amset menu.")
-                pause()
+        with cancellable():
+            match choice:
+                case "1":
+                    print("Calculate wavefunction: ")
+                    # one calc for pbesol
+                    # one hybrid
+                    # h5 file and band gap
+                case "2":
+                    print("Deformation calculation: ")
+                    # Create deform files
+                    # Extract h5 file and bands
+                case "3":
+                    print("Elastic calculation: ")
+                    # Run and write matrix section from elastic
+                case "4":
+                    print("Dielectric calculation: ")
+                    # Calculations with single, double and triple KPOINTS
+                    # Need BORN file here
+                case "5":
+                    print("Convergence run.")
+                    # check all files are present
+                    # need POP file if not generated yet.
+                    # sort out csv files and where things will be loaded
+                    # check convergence from amset files
+                case "6":
+                    print("Production run.")
+                    # rerun with converged choice
+                    # also use tighter spacing
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in amset menu.")
+                    pause()
 
 
 def analysis_plots_menu(opt_path):
@@ -999,58 +1540,54 @@ def analysis_plots_menu(opt_path):
     # they are grouped together here.
     while True:
         clear_screen()
-        print("\n--- Analysis: Phonon plots ---")
-        print("1. Band structure")
-        print("2. Phonon DOS")
-        print("3. Projected DOS (PDOS)")
-        print("4. Band structure + DOS/PDOS")
-        print("5. All plots (band + DOS + PDOS + band/DOS)")
-        print("q. Back to analysis menu")
+        menu_title("Analysis: Phonon plots")
+        item("1. Band structure")
+        item("2. Phonon DOS")
+        item("3. Projected DOS (PDOS)")
+        item("4. Band structure + DOS/PDOS")
+        item("5. All plots (band + DOS + PDOS + band/DOS)")
+        item("\nq. Back to analysis menu")
         print("\n(each plot also writes a CSV of its data)")
-        print(f"\nOptimised calc path = {opt_path}")
+        print(f"\n{_path_line(opt_path)}")
 
-        choice = input("\nChoose a plot: ").strip().lower()
+        choice = menu_choice("\nChoose a plot: ")
 
-        match choice:
-            case "1":
-                print("Generating band plot:")
-                phonopy_band_plot(opt_path)
-                pause()
-            case "2":
-                print("Plotting phonon DOS:")
-                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                phonopy_dos_plot(opt_path, (mesh, mesh, mesh))
-                pause()
-            case "3":
-                print("Plotting projected DOS (PDOS):")
-                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                phonopy_pdos_plot(opt_path, (mesh, mesh, mesh))
-                pause()
-            case "4":
-                print("Plotting band structure + DOS/PDOS together:")
-                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                # pair the bands with either the total DOS or the atom-projected DOS
-                projected = get_confirm(
-                    "Use projected DOS (PDOS) alongside the bands? (y/n): "
-                )
-                phonopy_band_dos_plot(opt_path, (mesh, mesh, mesh), projected)
-                pause()
-            case "5":
-                print("Generating all phonon plots:")
-                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                projected = get_confirm(
-                    "Use projected DOS (PDOS) alongside the bands? (y/n): "
-                )
-                phonopy_band_plot(opt_path)
-                phonopy_dos_plot(opt_path, (mesh, mesh, mesh))
-                phonopy_pdos_plot(opt_path, (mesh, mesh, mesh))
-                phonopy_band_dos_plot(opt_path, (mesh, mesh, mesh), projected)
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in plots menu.")
-                pause()
+        with cancellable():
+            match choice:
+                case "1":
+                    phonopy_band_plot(opt_path)
+                    pause()
+                case "2":
+                    mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                    phonopy_dos_plot(opt_path, (mesh, mesh, mesh))
+                    pause()
+                case "3":
+                    mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                    phonopy_pdos_plot(opt_path, (mesh, mesh, mesh))
+                    pause()
+                case "4":
+                    mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                    # pair the bands with either the total DOS or the atom-projected DOS
+                    projected = get_confirm(
+                        "Use projected DOS (PDOS) alongside the bands? (y/n): "
+                    )
+                    phonopy_band_dos_plot(opt_path, (mesh, mesh, mesh), projected)
+                    pause()
+                case "5":
+                    mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                    projected = get_confirm(
+                        "Use projected DOS (PDOS) alongside the bands? (y/n): "
+                    )
+                    phonopy_band_plot(opt_path)
+                    phonopy_dos_plot(opt_path, (mesh, mesh, mesh))
+                    phonopy_pdos_plot(opt_path, (mesh, mesh, mesh))
+                    phonopy_band_dos_plot(opt_path, (mesh, mesh, mesh), projected)
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in plots menu.")
+                    pause()
 
 
 def analysis_thermo_menu(opt_path):
@@ -1058,37 +1595,35 @@ def analysis_thermo_menu(opt_path):
     # quasi-harmonic (QHA) results. Both write CSVs.
     while True:
         clear_screen()
-        print("\n--- Analysis: Thermodynamics ---")
-        print("1. Thermal properties (F, S, Cv vs T)")
-        print("2. QHA results summary (collate outputs + locate plots)")
-        print("3. Lattice free energy vs T (E_lattice + vibrational F)")
-        print("q. Back to analysis menu")
-        print(f"\nOptimised calc path = {opt_path}")
+        menu_title("Analysis: Thermodynamics")
+        item("1. Thermal properties (F, S, Cv vs T)")
+        item("2. QHA results summary (collate outputs + locate plots)")
+        item("3. Lattice free energy vs T (E_lattice + vibrational F)")
+        item("\nq. Back to analysis menu")
+        print(f"\n{_path_line(opt_path)}")
 
-        choice = input("\nChoose an option: ").strip().lower()
+        choice = menu_choice("\nChoose an option: ")
 
-        match choice:
-            case "1":
-                print("Computing thermal properties:")
-                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                phonopy_thermal_properties(opt_path, (mesh, mesh, mesh))
-                pause()
-            case "2":
-                print("Collating QHA results:")
-                # reads the phonopy-qha outputs produced by the QHA stage
-                report_qha_results(opt_path)
-                pause()
-            case "3":
-                print("Plotting lattice free energy vs temperature:")
-                # combines the static lattice energy with the harmonic
-                # vibrational free energy F_vib(T); needs both to be available
-                plot_lattice_free_energy(opt_path)
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in thermodynamics menu.")
-                pause()
+        with cancellable():
+            match choice:
+                case "1":
+                    mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                    phonopy_thermal_properties(opt_path, (mesh, mesh, mesh))
+                    pause()
+                case "2":
+                    # reads the phonopy-qha outputs produced by the QHA stage
+                    report_qha_results(opt_path)
+                    pause()
+                case "3":
+                    # combines the static lattice energy with the harmonic
+                    # vibrational free energy F_vib(T); needs both to be available
+                    plot_lattice_free_energy(opt_path)
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in thermodynamics menu.")
+                    pause()
 
 
 def analysis_menu():
@@ -1097,7 +1632,7 @@ def analysis_menu():
     # phonon post-processing steps (band/DOS/PDOS/thermal/irreps) read the
     # FORCE_SETS produced by the phonopy menu, so they share its optimised-calc
     # path auto-detection.
-    parent_folder = Path("./")
+    parent_folder = Path("./").resolve()
     last_opt_path = find_opt_final(parent_folder)
     opt_exists = False
     while True:
@@ -1107,105 +1642,107 @@ def analysis_menu():
             opt_path = last_opt_path
             opt_exists = True
         else:
-            opt_path = parent_folder
+            # reads the stage folders inside the working folder, where the
+            # phonopy menu creates them without an optimisation
+            opt_path = working_folder_opt_path(parent_folder)
             opt_exists = False
-        print("\n--- Analysis Menu ---")
-        print("1. Update path to optimised calculation folder")
-        print("2. Phonon plots (band / DOS / PDOS / band+DOS)")
-        print("3. Thermodynamics (thermal properties / QHA results)")
-        print("4. Irreducible representations")
-        print("5. Mode Grueneisen parameters")
-        print("6. Compute lattice energies")
-        print("7. Compare polymorph free energies vs temperature")
-        print("8. ZT plots (WIP)")
-        print("q. Return to main menu")
+        menu_title("Analysis Menu")
+        section("Setup")
+        item("1. Update path (optimised calc folder, or a working folder)")
+        section("Phonon properties")
+        item("2. Phonon plots (band / DOS / PDOS / band+DOS)")
+        item("3. Thermodynamics (thermal properties / QHA results)")
+        item("4. Irreducible representations")
+        item("5. Mode Grueneisen parameters")
+        section("Energetics")
+        item("6. Compute lattice energies")
+        item("7. Compare polymorph free energies vs temperature")
+        section("Transport")
+        item("8. ZT plots (WIP)")
+        item("\nq. Return to main menu")
 
         if opt_exists:
             # print path for reference
             print(f"\nDefault optimised calc path = {opt_path}")
         else:
-            print(f"\nNO OPTIMISED STRUCTURE FOUND IN SELECTED PATH {opt_path}")
-            print("PLEASE SELECT A FOLDER CONTAINING A COMPLETED OPTIMISATION.")
+            print(f"\nNO OPTIMISED STRUCTURE FOUND IN {parent_folder}")
+            print(
+                "Select a folder containing a completed optimisation (option 1), "
+                "or the working folder a no-optimisation phonon run used."
+            )
 
-        choice = input("\nChoose analysis option: ").strip().lower()
+        choice = menu_choice("\nChoose analysis option: ")
 
-        match choice:
-            case "1":
-                print("Update path to optimised calculation folder:")
-                new_path = get_file_path("Optimised calculation folder")
-                if validate_opt_dir(new_path, silent=False):
-                    last_opt_path = new_path
-                    print("New optimisation calculation folder selected.")
-                else:
-                    print(
-                        "Error with optimised calculation folder. Please check your results."
-                    )
-                pause()
-            case "2":
-                # band / DOS / PDOS / band+DOS plots (each also writes a CSV)
-                analysis_plots_menu(opt_path)
-            case "3":
-                # harmonic thermal properties + collated QHA results
-                analysis_thermo_menu(opt_path)
-            case "4":
-                print("Determining irreducible representations:")
-                # default to the Gamma point, but allow any q-point
-                if get_confirm("Use the Gamma point (0 0 0)? (y/n): "):
-                    qpoint = (0.0, 0.0, 0.0)
-                else:
-                    qx = get_float("Enter q-point component (a*): ")
-                    qy = get_float("Enter q-point component (b*): ")
-                    qz = get_float("Enter q-point component (c*): ")
-                    qpoint = (qx, qy, qz)
-                phonopy_irreps(opt_path, qpoint)
-                pause()
-            case "5":
-                print("Computing mode Grueneisen parameters:")
-                # needs the three-volume phonons from the QHA stage
-                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                phonopy_gruneisen(opt_path, (mesh, mesh, mesh))
-                pause()
-            case "6":
-                print("Compute lattice energies")
-                parent_dir = get_valid_dir("Parent dir containing calculations")
-                if parent_dir is None:
+        with cancellable():
+            match choice:
+                case "1":
+                    # same rule as the phonopy / phono3py menus, so a structure
+                    # set up through the no-optimisation route can be analysed too
+                    chosen = prompt_working_path("analysis outputs")
+                    if chosen:
+                        last_opt_path, parent_folder = chosen
                     pause()
-                    continue
-                lattice_energy.report_lattice_energies(parent_dir)
-                pause()
-            case "7":
-                print("Compare polymorph free energies vs temperature:")
-                print(
-                    "Select two or more optimised crystal folders (each with a "
-                    "completed phonon thermal-properties run)."
-                )
-                poly_paths = []
-                while True:
-                    d = get_valid_dir(
-                        f"Optimised folder for polymorph {len(poly_paths) + 1}"
-                    )
-                    if d is None:
-                        if not get_confirm("Path not found. Try again? (y/n): "):
-                            break
+                case "2":
+                    # band / DOS / PDOS / band+DOS plots (each also writes a CSV)
+                    analysis_plots_menu(opt_path)
+                case "3":
+                    # harmonic thermal properties + collated QHA results
+                    analysis_thermo_menu(opt_path)
+                case "4":
+                    # default to the Gamma point, but allow any q-point
+                    if get_confirm("Use the Gamma point (0 0 0)? (y/n): "):
+                        qpoint = (0.0, 0.0, 0.0)
+                    else:
+                        qx = get_float("Enter q-point component (a*): ")
+                        qy = get_float("Enter q-point component (b*): ")
+                        qz = get_float("Enter q-point component (c*): ")
+                        qpoint = (qx, qy, qz)
+                    phonopy_irreps(opt_path, qpoint)
+                    pause()
+                case "5":
+                    # needs the three-volume phonons from the QHA stage
+                    mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                    phonopy_gruneisen(opt_path, (mesh, mesh, mesh))
+                    pause()
+                case "6":
+                    parent_dir = get_valid_dir("Parent dir containing calculations")
+                    if parent_dir is None:
+                        pause()
                         continue
-                    poly_paths.append(d)
-                    if not get_confirm("Add another polymorph to compare? (y/n): "):
-                        break
-                if len(poly_paths) < 2:
-                    print("Need at least two structures to compare.")
-                else:
-                    compare_polymorph_free_energies(poly_paths)
-                pause()
-            case "8":
-                # not implemented yet - say so rather than clearing the screen
-                # on an empty branch, which read as the menu ignoring the key
-                print("ZT plots are not implemented yet (WIP).")
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in analysis menu.")
-                pause()
+                    lattice_energy.report_lattice_energies(parent_dir)
+                    pause()
+                case "7":
+                    print(
+                        "Select two or more optimised crystal folders (each with a "
+                        "completed phonon thermal-properties run)."
+                    )
+                    poly_paths = []
+                    while True:
+                        d = get_valid_dir(
+                            f"Optimised folder for polymorph {len(poly_paths) + 1}"
+                        )
+                        if d is None:
+                            if not get_confirm("Path not found. Try again? (y/n): "):
+                                break
+                            continue
+                        poly_paths.append(d)
+                        if not get_confirm("Add another polymorph to compare? (y/n): "):
+                            break
+                    if len(poly_paths) < 2:
+                        print("Need at least two structures to compare.")
+                    else:
+                        compare_polymorph_free_energies(poly_paths)
+                    pause()
+                case "8":
+                    # not implemented yet - say so rather than clearing the screen
+                    # on an empty branch, which read as the menu ignoring the key
+                    print("ZT plots are not implemented yet (WIP).")
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in analysis menu.")
+                    pause()
 
 
 def vasp_checks_menu():
@@ -1213,116 +1750,311 @@ def vasp_checks_menu():
     # offer higher-level structure tools alongside them
     while True:
         clear_screen()
-        print("\n--- Tools: Check VASP input files ---")
-        print("1. Check POSCAR for errors")
-        print("2. Check INCAR for errors")
-        print("3. Check KPOINTS")
-        print("q. Back to tools menu")
-        choice = input("\nChoose a file to check: ").strip().lower()
+        menu_title("Tools: Check VASP input files")
+        item("1. Check POSCAR for errors")
+        item("2. Check INCAR for errors")
+        item("3. Check KPOINTS")
+        item("\nq. Back to tools menu")
+        choice = menu_choice("\nChoose a file to check: ")
 
-        match choice:
-            case "1":
-                print("Checking POSCAR... ")
-                poscar_path = get_file_path("POSCAR for error checking")
-                if validate_file(poscar_path, silent=False):
-                    check_poscar(poscar_path)
-                else:
-                    print("POSCAR does not exist.")
-                pause()
-            case "2":
-                print("Checking INCAR... ")
-                incar_path = get_file_path("INCAR for error checking")
-                if validate_file(incar_path, silent=False):
-                    check_incar(incar_path)
-                else:
-                    print("INCAR does not exist.")
-                pause()
-            case "3":
-                print("Checking KPOINTS... ")
-                kpoints_path = get_file_path("KPOINTS for error checking")
-                if validate_file(kpoints_path, silent=False):
-                    check_k_points(kpoints_path)
-                else:
-                    print("KPOINTS does not exist.")
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in VASP checks menu.")
-                pause()
+        with cancellable():
+            match choice:
+                case "1":
+                    poscar_path = get_file_path("POSCAR for error checking")
+                    if validate_file(poscar_path, silent=False):
+                        check_poscar(poscar_path)
+                    else:
+                        print("POSCAR does not exist.")
+                    pause()
+                case "2":
+                    incar_path = get_file_path("INCAR for error checking")
+                    if validate_file(incar_path, silent=False):
+                        check_incar(incar_path)
+                    else:
+                        print("INCAR does not exist.")
+                    pause()
+                case "3":
+                    kpoints_path = get_file_path("KPOINTS for error checking")
+                    if validate_file(kpoints_path, silent=False):
+                        check_k_points(kpoints_path)
+                    else:
+                        print("KPOINTS does not exist.")
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in VASP checks menu.")
+                    pause()
 
 
 def tools_menu():
     while True:
         clear_screen()
-        print("\n--- Tools Menu ---")
-        print("1. Check VASP input files (POSCAR / INCAR / KPOINTS)")
-        print("2. Convert between common file types")
-        print("3. Tidy all CIFs (add missing hydrogens under a folder)")
-        print("4. Inspect a structure (formula, cell, symmetry, supercell)")
-        print("5. Compare two structures")
-        print("6. Clean calculation directory (reclaim disk)")
-        print("q. Return to main menu")
-        choice = input("\nChoose a tools menu option: ").strip().lower()
+        menu_title("Tools Menu")
+        section("Files")
+        item("1. Check VASP input files (POSCAR / INCAR / KPOINTS)")
+        item("2. Convert between common file types")
+        section("Structures")
+        item("3. Tidy all CIFs (add missing hydrogens under a folder)")
+        item("4. Inspect a structure (formula, cell, symmetry, supercell)")
+        item("5. Compare two structures")
+        section("Housekeeping")
+        item("6. Clean calculation directory (reclaim disk)")
+        section("Settings file (workflow_config.yaml)")
+        item("7. Add new options to my config, keeping my settings")
+        item("8. Restore my config to the defaults")
+        item("9. Show my current settings (system, VASP, POTCARs)")
+        section("VASP input templates (INCAR_*)")
+        item("10. Refresh my templates from the packaged versions")
+        item("\nq. Return to main menu")
+        choice = menu_choice("\nChoose a tools menu option: ")
 
-        match choice:
-            case "1":
-                vasp_checks_menu()
-            case "2":
-                print("Convert between common file types: ")
-                conversion()
-            case "3":
-                print("Tidy all CIFs (add missing hydrogens): ")
-                cif_dir = get_valid_dir("folder to scan for CIFs")
-                if cif_dir:
-                    # default keeps exact coords (overlays the input); optionally
-                    # reduce each output to its space group instead.
-                    symmetrise = get_confirm(
-                        "Symmetrise output to its space group instead of keeping "
-                        "exact coordinates? (y/n): "
-                    )
-                    tidy_cifs(cif_dir, symmetrise=symmetrise)
-                pause()
-            case "4":
-                print("Inspect a structure: ")
-                struct_path = get_file_path("POSCAR/CONTCAR/CIF to inspect")
-                if validate_file(struct_path, silent=False):
-                    struct_inspect.inspect_structure(struct_path)
-                else:
-                    print("Structure file does not exist.")
-                pause()
-            case "5":
-                print("Compare two structures: ")
-                path_a = get_file_path("first structure (A)")
-                path_b = get_file_path("second structure (B)")
-                if validate_file(path_a, silent=False) and validate_file(
-                    path_b, silent=False
-                ):
-                    struct_inspect.compare_structures(path_a, path_b)
-                else:
-                    print("One or both structure files do not exist.")
-                pause()
-            case "6":
-                print("Clean calculation directory (reclaim disk): ")
-                clean_dir = get_valid_dir("folder to clean")
-                if clean_dir is None:
+        with cancellable():
+            match choice:
+                case "1":
+                    vasp_checks_menu()
+                case "2":
+                    conversion()
                     pause()
-                    continue
-                # preview what would be removed, then require explicit confirmation
-                # before the (irreversible) deletion
-                paths, _ = housekeeping.preview_cleanup(clean_dir)
-                if paths and get_confirm(
-                    "Delete these scratch files? This cannot be undone. (y/n): "
-                ):
-                    housekeeping.clean_calc_directory(clean_dir, confirmed=True)
-                else:
-                    print("Nothing deleted.")
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in tools menu.")
-                pause()
+                case "3":
+                    cif_dir = get_valid_dir("folder to scan for CIFs")
+                    if cif_dir:
+                        # default keeps exact coords (overlays the input); optionally
+                        # reduce each output to its space group instead.
+                        symmetrise = get_confirm(
+                            "Symmetrise output to its space group instead of keeping "
+                            "exact coordinates? (y/n): "
+                        )
+                        tidy_cifs(cif_dir, symmetrise=symmetrise)
+                    pause()
+                case "4":
+                    struct_path = get_file_path("POSCAR/CONTCAR/CIF to inspect")
+                    if validate_file(struct_path, silent=False):
+                        struct_inspect.inspect_structure(struct_path)
+                    else:
+                        print("Structure file does not exist.")
+                    pause()
+                case "5":
+                    path_a = get_file_path("first structure (A)")
+                    path_b = get_file_path("second structure (B)")
+                    if validate_file(path_a, silent=False) and validate_file(
+                        path_b, silent=False
+                    ):
+                        struct_inspect.compare_structures(path_a, path_b)
+                    else:
+                        print("One or both structure files do not exist.")
+                    pause()
+                case "6":
+                    clean_dir = get_valid_dir("folder to clean")
+                    if clean_dir is None:
+                        pause()
+                        continue
+                    # preview what would be removed, then require explicit confirmation
+                    # before the (irreversible) deletion
+                    paths, _ = housekeeping.preview_cleanup(clean_dir)
+                    if paths and get_confirm(
+                        "Delete these scratch files? This cannot be undone. (y/n): "
+                    ):
+                        housekeeping.clean_calc_directory(clean_dir, confirmed=True)
+                    else:
+                        print("Nothing deleted.")
+                    pause()
+                case "7":
+                    update_config_menu()
+                    pause()
+                case "8":
+                    restore_config_menu()
+                    pause()
+                case "9":
+                    show_settings_menu()
+                    pause()
+                case "10":
+                    refresh_templates_menu()
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in tools menu.")
+                    pause()
+
+
+def _print_paths(title, paths, limit=25):
+    if not paths:
+        return
+    print(f"\n{title} ({len(paths)}):")
+    for path in paths[:limit]:
+        print(f"  {config_tools.format_path(path)}")
+    if len(paths) > limit:
+        print(f"  ... and {len(paths) - limit} more")
+
+
+def update_config_menu():
+    """Rebuild the user's config from the packaged one, keeping their settings."""
+    path = ensure_user_workflow_config()
+    try:
+        plan = config_tools.plan_update()
+    except ImportError:
+        print(
+            "Updating the config needs the ruamel.yaml package (it keeps the "
+            "file's comments): pip install ruamel.yaml"
+        )
+        return
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}")
+        return
+    if plan.unchanged:
+        print(f"{path} is already up to date - nothing to add.")
+        return
+    print(f"Updating {path}")
+    if plan.added:
+        _print_paths("New settings to add, with their default values", plan.added)
+    else:
+        print(
+            "\nNo settings are missing; the update brings in the current layout "
+            "and the comments describing each option (e.g. optional settings)."
+        )
+    _print_paths("Your values that differ from the defaults - kept", plan.changed)
+    _print_paths("Settings and systems of your own - kept", plan.custom)
+    print(
+        "\nEvery current setting is kept (checked by reloading the result), so "
+        "gogophono behaves exactly as before. Comments you wrote on their own "
+        "lines inside a block may not all carry over; the backup keeps them."
+    )
+    if not get_confirm("Write the updated config? (y/n): "):
+        print("Not written - your config is unchanged.")
+        return
+    backup = config_tools.apply_update(plan)
+    print(f"Updated. The previous file is saved as {backup}")
+
+
+def show_settings_menu():
+    """Print the main settings in use on this system (read-only)."""
+    import socket
+
+    from gogophono.io_menu.config import (
+        apply_profile,
+        get_all_configs,
+        get_system_name,
+        get_template_dir,
+    )
+
+    all_configs = get_all_configs()
+    path = ensure_user_workflow_config()
+    try:
+        system_name = get_system_name()
+    except RuntimeError as exc:
+        print(f"Settings file: {path}\n\nERROR: {exc}")
+        print(
+            "Add a system named after a part of this machine's hostname to the "
+            "settings file, or edit one of those listed."
+        )
+        return
+    raw_system = all_configs.get(system_name) or {}
+    try:
+        config = apply_profile(raw_system, system_name)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}")
+        return
+    lines = config_tools.settings_summary(
+        config,
+        system_name,
+        raw_system=raw_system,
+        settings_path=path,
+        template_dir=get_template_dir(),
+        hostname=socket.gethostname(),
+        other_systems=[name for name in all_configs if name != system_name],
+    )
+    print("\n".join(lines))
+    print(
+        "\nThese are the settings this session started with: your file laid over "
+        "the packaged defaults. Edits to the file apply when gogophono restarts."
+    )
+
+
+def _parse_template_choice(answer, names):
+    """Names picked by 'all' or by numbers such as '1 3' / '1,3'; None if invalid."""
+    answer = answer.strip().lower()
+    if answer == "all":
+        return list(names)
+    picked = []
+    for token in answer.replace(",", " ").split():
+        if not token.isdigit() or not 1 <= int(token) <= len(names):
+            return None
+        name = names[int(token) - 1]
+        if name not in picked:
+            picked.append(name)
+    return picked or None
+
+
+def refresh_templates_menu(diff_limit=40):
+    """Show which VASP templates differ from the packaged ones; replace chosen ones."""
+    status = config_tools.template_status()
+    print(f"VASP input templates: {status.user_dir}")
+    if status.custom:
+        print(
+            "Your own templates (not in the package, left alone): "
+            + ", ".join(status.custom)
+        )
+    if not status.differs:
+        print(
+            f"\nAll {len(status.same)} packaged templates match your copies - "
+            "nothing to refresh."
+        )
+        return
+    if status.same:
+        print(f"Already up to date: {', '.join(status.same)}")
+    print("\nTemplates that differ from the packaged version ('-' yours, '+' packaged):")
+    for number, name in enumerate(status.differs, 1):
+        print(f"\n{number}. {name}")
+        diff = config_tools.template_diff(name, status.user_dir)[2:]  # drop file headers
+        for line in diff[:diff_limit]:
+            print(f"    {line}")
+        if len(diff) > diff_limit:
+            print(f"    ... {len(diff) - diff_limit} more diff lines")
+    print(
+        "\nA difference may be an update to gogophono or an edit you made. "
+        "Refreshing replaces your copy with the packaged one; your current copy "
+        "is backed up first."
+    )
+    while True:
+        answer = ask(
+            "Templates to refresh - numbers (e.g. 1 3), 'all', or Enter to cancel: "
+        )
+        if not answer.strip():
+            print("Nothing refreshed - your templates are unchanged.")
+            return
+        chosen = _parse_template_choice(answer, status.differs)
+        if chosen is not None:
+            break
+        print(f"Please enter numbers from 1 to {len(status.differs)}, or 'all'.")
+    backup = config_tools.refresh_templates(chosen, status.user_dir)
+    print(
+        f"Refreshed: {', '.join(chosen)}\n"
+        f"Your previous copies are saved in {backup}\n"
+        "Calculations set up from now on use the refreshed templates."
+    )
+
+
+def restore_config_menu():
+    """Replace the user's config with the packaged defaults, after typing 'yes'."""
+    path = ensure_user_workflow_config()
+    print(
+        f"This replaces {path} with the packaged defaults.\n"
+        "Every setting in it goes back to default: accounts, modules, "
+        "executables, pot_dir, pot_overrides, resources - and any systems you "
+        "added are removed.\n"
+        "A backup of the current file is saved next to it first."
+    )
+    answer = ask("Type 'yes' to restore the defaults (anything else cancels): ")
+    if answer.strip().lower() != "yes":
+        print("Not restored - your config is unchanged.")
+        return
+    backup = config_tools.restore_defaults()
+    print(
+        f"Restored. The previous file is saved as {backup}\n"
+        "Restart gogophono to use the defaults - this session keeps the settings "
+        "it started with."
+    )
 
 
 ####### workflow sub-menus (high-throughput batch stages) ######
@@ -1333,80 +2065,71 @@ def workflow_convergence_menu():
     threshold_cut = defaults.THRESHOLD_CUT
     while True:
         clear_screen()
-        print("\n--- Workflow: Batch Convergence ---")
-        print("1. Batch convergence calc CIFs")
-        print("2. Batch convergence calc POSCARs")
-        print("3. Batch compute convergence thresholds")
-        print("q. Back to workflow menu")
-        choice = input("\nChoose an option: ").strip().lower()
+        menu_title("Workflow: Batch Convergence")
+        item("1. Set up & submit convergence tests (CIFs and/or POSCARs)")
+        item("2. Compute convergence thresholds (once the tests have finished)")
+        item("\nq. Back to workflow menu")
+        choice = menu_choice("\nChoose an option: ")
 
-        match choice:
-            case "1":
-                print("Batch convergence submit for CIFs")
-                cif_dir = get_valid_dir("dir containing CIFs")
-                if cif_dir is None:
-                    pause()
-                    continue
-                workflow.cif_convert_batch(cif_dir)
-                # only set up jobs if the conversion actually produced POSCARs
-                if workflow.find_files(cif_dir, "poscar"):
+        with cancellable():
+            match choice:
+                case "1":
+                    parent_dir = get_valid_dir("dir containing CIFs and/or POSCARs")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # CIFs become structure folders with a POSCAR first; any
+                    # POSCARs given directly are picked up alongside them. The
+                    # conversion has to run before the job-resource question
+                    # (it decides whether there is anything to submit), so what
+                    # it made is removed again if that question is cancelled.
+                    if workflow.find_files(parent_dir, "cif"):
+                        undo_created(workflow.cif_convert_batch(parent_dir))
+                    # scan before prompting for job resources so we don't ask
+                    # the user for cores/time/nodes when there is nothing to run
+                    poscars = workflow.starting_poscars(parent_dir, warn=True)
+                    if not poscars:
+                        print(
+                            f"No structures needing a convergence test under "
+                            f"'{parent_dir}' (no readable CIFs or POSCARs, or all "
+                            "of them already have one). Nothing to submit."
+                        )
+                        pause()
+                        continue
                     resources = prompt_job_resources()
-                    workflow.POSCAR_convert_batch(cif_dir, resources)
-                else:
-                    print(
-                        "No POSCARs were produced from the CIFs in "
-                        f"'{cif_dir}'. Nothing to submit."
-                    )
-                pause()
-            case "2":
-                print("Batch convergence submit for POSCARs")
-                poscar_parent_dir = get_valid_dir("Parent dir containing POSCARs")
-                if poscar_parent_dir is None:
+                    workflow.POSCAR_convert_batch(parent_dir, resources, poscars)
                     pause()
-                    continue
-                # scan before prompting for job resources so we don't ask
-                # the user for cores/time/nodes when there is nothing to run
-                if not workflow.find_files(poscar_parent_dir, "poscar"):
-                    print(
-                        "No POSCARs found under "
-                        f"'{poscar_parent_dir}'. Nothing to submit."
+                case "2":
+                    # run batch convergence threshold check
+                    parent_dir = get_valid_dir("Parent dir containing converged calcs")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # answers are held in locals and only kept for the next
+                    # run once every question is answered, so a cancel part
+                    # way through leaves the menu's settings as they were
+                    run_safe = get_confirm("Run in safe mode? (y/n): ")
+                    run_k, run_cut = threshold_k, threshold_cut
+                    # check if user wants to change k points conv threshold value
+                    if get_confirm("Override KPOINTS convergence threshold? (y/n): "):
+                        run_k = get_float(
+                            "Enter a new value for k-points cutoff (kbar): "
+                        )
+                    # check if user wants to change encut conv threshold value
+                    if get_confirm("Override planewave energy cutoff threshold? (y/n): "):
+                        run_cut = get_float(
+                            "Enter a new value for planewaves cutoff (meV/atom): "
+                        )
+                    safe_mode, threshold_k, threshold_cut = run_safe, run_k, run_cut
+                    workflow.batch_convergence_param_calc(
+                        parent_dir, safe_mode, threshold_cut, threshold_k
                     )
                     pause()
-                    continue
-                resources = prompt_job_resources()
-                workflow.POSCAR_convert_batch(poscar_parent_dir, resources)
-                pause()
-            case "3":
-                # run batch convergence threshold check
-                print("Batch calculate convergence thresholds")
-                parent_dir = get_valid_dir("Parent dir containing converged calcs")
-                if parent_dir is None:
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in workflow convergence menu.")
                     pause()
-                    continue
-                # check if user wants to override safe mode
-                if get_confirm("Run in safe mode? (y/n): "):
-                    safe_mode = True
-                else:
-                    safe_mode = False
-                # check if user wants to change k points conv threshold value
-                if get_confirm("Override KPOINTS convergence threshold? (y/n): "):
-                    threshold_k = get_float(
-                        "Enter a new value for k-points cutoff (kbar): "
-                    )
-                # check if user wants to change encut conv threshold value
-                if get_confirm("Override planewave energy cutoff threshold? (y/n): "):
-                    threshold_cut = get_float(
-                        "Enter a new value for planewaves cutoff (meV/atom): "
-                    )
-                workflow.batch_convergence_param_calc(
-                    parent_dir, safe_mode, threshold_cut, threshold_k
-                )
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in workflow convergence menu.")
-                pause()
 
 
 def workflow_optimisation_menu():
@@ -1415,233 +2138,394 @@ def workflow_optimisation_menu():
         # reset per-operation state so user overrides don't leak between runs
         conv_values = [0, 0, 0, 0]
         override = False
-        print("\n--- Workflow: Batch Optimisation ---")
-        print("1. Batch optimisation of converged calcs")
-        print("2. Batch reoptimisation of optimised calcs")
-        print("3. Batch gas conformer calculation")
-        print("4. Batch reoptimisation of gas conformers")
-        print("q. Back to workflow menu")
-        choice = input("\nChoose an option: ").strip().lower()
+        menu_title("Workflow: Batch Optimisation")
+        section("Crystals")
+        item("1. Batch optimisation of converged calcs")
+        item("2. Batch reoptimisation of optimised calcs")
+        section("Gas-phase molecules (lattice-energy references)")
+        item("3. Batch gas conformer calculation")
+        item("4. Batch reoptimisation of gas conformers")
+        section("Recovery & diagnostics")
+        item("5. Restart stalled optimisations (continue from CONTCAR)")
+        item("6. Relaxation sanity check (forces, drift, cell change)")
+        item("7. Unsymmetrised force / drift check (ISYM=0 static: submit, then read)")
+        item("8. Plot ionic convergence trajectories")
+        item("\nq. Back to workflow menu")
+        choice = menu_choice("\nChoose an option: ")
 
-        match choice:
-            case "1":
-                print("Batch calculate optimisation on converged calculations")
-                parent_dir = get_valid_dir(
-                    "Parent dir containing completed convergence tests"
-                )
-                if parent_dir is None:
-                    pause()
-                    continue
-                # bail before prompting if there are no completed convergence tests
-                if not workflow.find_files(parent_dir, "converge_full"):
-                    print(
-                        "No processed convergence tests (full_convergence_data.csv) "
-                        f"found under '{parent_dir}'. Run 'Batch compute convergence "
-                        "thresholds' (convergence sub-menu) first. Nothing to submit."
+        with cancellable():
+            match choice:
+                case "1":
+                    parent_dir = get_valid_dir(
+                        "Parent dir containing completed convergence tests"
                     )
-                    pause()
-                    continue
-                # check if user wants to override kpoints with value
-                if get_confirm("Override convergence set with user values? (y/n): "):
-                    kx = get_positive_int("Enter a new number for kx points: ")
-                    ky = get_positive_int("Enter a new number for ky points: ")
-                    kz = get_positive_int("Enter a new number for kz points: ")
-                    encut = get_float("Enter a new value for planewave cutoff (eV): ")
-                    conv_values = [kx, ky, kz, encut]
-                    override = True
-                resources = prompt_job_resources()
-                workflow.batch_optimise_calc(
-                    parent_dir,
-                    override,
-                    conv_values,
-                    resources,
-                )
-
-                pause()
-            case "2":
-                print("Batch reoptimisation on optimised calculations")
-                parent_dir = get_valid_dir(
-                    "Parent dir containing completed convergence tests"
-                )
-                if parent_dir is None:
-                    pause()
-                    continue
-                # bail before prompting if there are no completed optimisations
-                if not workflow.find_files(parent_dir, "opt"):
-                    print(
-                        "No completed optimisations (POSCAR.Opt) found under "
-                        f"'{parent_dir}'. Nothing to reoptimise."
-                    )
-                    pause()
-                    continue
-                incar_tag_change, incar_value_change = prompt_incar_changes()
-
-                resources = prompt_job_resources()
-                workflow.batch_reopt_calc(
-                    parent_dir,
-                    incar_tag_change,
-                    incar_value_change,
-                    resources,
-                )
-
-                pause()
-            case "3":
-                print("Extract all unique molecules for gas phase calc.")
-                cif_path = get_file_path(
-                    "CIF to extract molecules or directory containing batch of CIFs"
-                )
-                # extract confs first
-                if validate_file(cif_path, silent=False):
-                    setup_gas_confs(cif_path)
-                elif os.path.isdir(cif_path):
-                    batch_confs(cif_path)
-                else:
-                    print("CIF does not exist.")
-                    pause()
-                    continue
-                # ask to run opts
-                if get_confirm("Run optimisation on gas structure? (y/n): "):
-                    # bail before prompting if no gas POSCARs were produced
-                    if not workflow.find_files(cif_path, "gas"):
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # bail before prompting if there are no completed convergence tests
+                    if not workflow.find_files(parent_dir, "converge_ready"):
                         print(
-                            "No gas-phase POSCARs (*.poscar) were produced from "
-                            f"'{cif_path}'. Nothing to submit."
+                            "No processed convergence tests (full_convergence_data.csv) "
+                            f"found under '{parent_dir}'. Run 'Batch compute convergence "
+                            "thresholds' (convergence sub-menu) first. Nothing to submit."
                         )
                         pause()
                         continue
-                    # ask to override conv values
-                    if get_confirm(
-                        "Override convergence set with user values (applies to files)? (y/n): "
-                    ):
-                        # gas molecules use a single k-point (gamma) per axis
-                        encut = get_float(
-                            "Enter a new value for planewave cutoff (eV): "
-                        )
-                        conv_values = [1, 1, 1, encut]
+                    # check if user wants to override kpoints with value
+                    if get_confirm("Override convergence set with user values? (y/n): "):
+                        kx = get_positive_int("Enter a new number for kx points: ")
+                        ky = get_positive_int("Enter a new number for ky points: ")
+                        kz = get_positive_int("Enter a new number for kz points: ")
+                        encut = get_float("Enter a new value for planewave cutoff (eV): ")
+                        conv_values = [kx, ky, kz, encut]
                         override = True
                     resources = prompt_job_resources()
-                    print("running gas opt")
-                    workflow.batch_gas_optimise_calc(
-                        cif_path,
+                    workflow.batch_optimise_calc(
+                        parent_dir,
                         override,
                         conv_values,
                         resources,
                     )
-                pause()
-            case "4":
-                print("Batch reoptimisation of gas conformers")
-                print(
-                    "Use this to re-run the gas references after changing an "
-                    "energy-critical INCAR tag (e.g. IVDW) on the crystals, so the "
-                    "lattice energies stay consistent."
-                )
-                parent_dir = get_valid_dir(
-                    "Parent dir containing Gas_mols reference optimisations"
-                )
-                if parent_dir is None:
+
                     pause()
-                    continue
-                # bail before prompting if there are no gas optimisations to reopt
-                if not status_report.find_gas_optimisations(parent_dir):
+                case "2":
+                    parent_dir = get_valid_dir(
+                        "Parent dir containing completed convergence tests"
+                    )
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # bail before prompting if there are no completed optimisations
+                    if not workflow.find_files(parent_dir, "opt"):
+                        print(
+                            "No completed optimisations (POSCAR.Opt) found under "
+                            f"'{parent_dir}'. Nothing to reoptimise."
+                        )
+                        pause()
+                        continue
+                    incar_tag_change, incar_value_change = prompt_incar_changes()
+
+                    resources = prompt_job_resources()
+                    workflow.batch_reopt_calc(
+                        parent_dir,
+                        incar_tag_change,
+                        incar_value_change,
+                        resources,
+                    )
+
+                    pause()
+                case "3":
+                    cif_path = get_file_path(
+                        "CIF to extract molecules or directory containing batch of CIFs"
+                    )
+                    if validate_file(cif_path, silent=False):
+                        extract = setup_gas_confs
+                    elif os.path.isdir(cif_path):
+                        extract = batch_confs
+                    else:
+                        print("CIF does not exist.")
+                        pause()
+                        continue
+                    # every question is asked before the molecules are
+                    # extracted, so cancelling at any of them writes nothing
+                    run_opt = get_confirm("Run optimisation on gas structure? (y/n): ")
+                    if run_opt:
+                        # ask to override conv values
+                        if get_confirm(
+                            "Override convergence set with user values (applies to files)? (y/n): "
+                        ):
+                            # gas molecules use a single k-point (gamma) per axis
+                            encut = get_float(
+                                "Enter a new value for planewave cutoff (eV): "
+                            )
+                            conv_values = [1, 1, 1, encut]
+                            override = True
+                        resources = prompt_job_resources()
+                    extract(cif_path)
+                    if run_opt:
+                        if not workflow.find_files(cif_path, "gas"):
+                            print(
+                                "No gas-phase POSCARs (*.poscar) were produced from "
+                                f"'{cif_path}'. Nothing to submit."
+                            )
+                            pause()
+                            continue
+                        print("running gas opt")
+                        workflow.batch_gas_optimise_calc(
+                            cif_path,
+                            override,
+                            conv_values,
+                            resources,
+                        )
+                    pause()
+                case "4":
                     print(
-                        "No gas-phase optimisations (Gas_mols/1_*_optimisation) "
-                        f"found under '{parent_dir}'. Nothing to reoptimise."
+                        "Use this to re-run the gas references after changing an "
+                        "energy-critical INCAR tag (e.g. IVDW) on the crystals, so the "
+                        "lattice energies stay consistent."
+                    )
+                    parent_dir = get_valid_dir(
+                        "Parent dir containing Gas_mols reference optimisations"
+                    )
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # bail before prompting if there are no gas optimisations to reopt
+                    if not status_report.find_gas_optimisations(parent_dir):
+                        print(
+                            "No gas-phase optimisations (Gas_mols/1_*_optimisation) "
+                            f"found under '{parent_dir}'. Nothing to reoptimise."
+                        )
+                        pause()
+                        continue
+                    incar_tag_change, incar_value_change = prompt_incar_changes()
+                    resources = prompt_job_resources()
+                    workflow.batch_gas_reopt_calc(
+                        parent_dir,
+                        incar_tag_change,
+                        incar_value_change,
+                        resources,
                     )
                     pause()
-                    continue
-                incar_tag_change, incar_value_change = prompt_incar_changes()
-                resources = prompt_job_resources()
-                workflow.batch_gas_reopt_calc(
-                    parent_dir,
-                    incar_tag_change,
-                    incar_value_change,
-                    resources,
-                )
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in workflow optimisation menu.")
-                pause()
+                case "5":
+                    parent_dir = get_valid_dir("Parent dir containing the optimisations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    rows = workflow.unfinished_optimisations(parent_dir)
+                    if not rows:
+                        print(
+                            f"No unfinished optimisations under '{parent_dir}': each "
+                            "structure's newest optimisation has finished (POSCAR.Opt) "
+                            "or has not written a geometry (CONTCAR) to continue from."
+                        )
+                        pause()
+                        continue
+                    print(f"Unfinished optimisations under {parent_dir}:\n")
+                    workflow.print_unfinished_optimisations(rows)
+                    print()
+                    print(output.wrap(
+                        "gogophono cannot see the queue, so check these have stopped "
+                        "(walltime or memory kill) before restarting them - a job "
+                        "that is still running would end up optimising the same "
+                        "structure twice. A long time since the last output usually "
+                        "means it has stopped."
+                    ))
+                    picked = _pick_numbered(
+                        len(rows),
+                        "\nRestart which? Numbers (e.g. 1,3 or 2-4), 'all', or "
+                        "blank for none: ",
+                    )
+                    if not picked:
+                        print("Nothing restarted.")
+                        pause()
+                        continue
+                    resources = prompt_job_resources()
+                    workflow.batch_restart_optimisations(
+                        [rows[i]["opt_dir"] for i in picked], resources
+                    )
+                    pause()
+                case "6":
+                    parent_dir = get_valid_dir("Parent dir containing the optimisations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    workflow.batch_relaxation_check(parent_dir)
+                    pause()
+                case "7":
+                    # two-step like the single-structure check: submit the ISYM=0
+                    # static runs not done yet, read the finished ones
+                    parent_dir = get_valid_dir("Parent dir containing the optimisations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    overview = workflow.unsym_overview(parent_dir)
+                    if overview is None:
+                        pause()
+                        continue
+                    resources = None
+                    ready = overview["ready"]
+                    if ready:
+                        print(
+                            f"Not checked yet ({len(ready)}): "
+                            + ", ".join(d.parent.name for d in ready)
+                        )
+                        print(output.wrap(
+                            "The check is one ISYM=0 static VASP run per structure on "
+                            "its relaxed geometry: submitted now, read the next time "
+                            "this option is run."
+                        ))
+                        if get_confirm(f"\nSubmit the {len(ready)} check(s)? (y/n): "):
+                            resources = prompt_job_resources()
+                    workflow.batch_unsym_check(parent_dir, overview, resources)
+                    pause()
+                case "8":
+                    parent_dir = get_valid_dir("Parent dir containing the optimisations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    workflow.batch_plot_trajectories(parent_dir)
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in workflow optimisation menu.")
+                    pause()
 
 
 def workflow_phonon_menu():
     while True:
         clear_screen()
-        print("\n--- Workflow: Batch Phonons ---")
-        print("1. Batch phonopy setup + force calcs")
-        print("2. Batch force sets + force constants")
-        print("q. Back to workflow menu")
-        choice = input("\nChoose an option: ").strip().lower()
+        menu_title("Workflow: Batch Phonons")
+        section("Harmonic phonons")
+        item("1. Batch phonopy setup + force calcs")
+        item("2. Batch force sets + force constants")
+        section("Stability & soft modes")
+        item("3. Batch stability check (find structures with imaginary modes)")
+        item("4. Follow soft modes (write distorted structures for unstable ones)")
+        item("5. Superseded structures (list / restore / exclude again)")
+        item("\nq. Back to workflow menu")
+        choice = menu_choice("\nChoose an option: ")
 
-        match choice:
-            case "1":
-                print("Batch phonopy setup + force calculations")
-                parent_dir = get_valid_dir(
-                    "Parent dir containing completed optimisations"
-                )
-                if parent_dir is None:
+        with cancellable():
+            match choice:
+                case "1":
+                    parent_dir = get_valid_dir(
+                        "Parent dir containing completed optimisations"
+                    )
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # bail before prompting if there are no completed optimisations
+                    if not workflow.find_files(parent_dir, "opt"):
+                        print(
+                            "No completed optimisations (POSCAR.Opt) found under "
+                            f"'{parent_dir}'. Run 'Batch optimisation of converged "
+                            "calcs' (optimisation sub-menu) first. Nothing to submit."
+                        )
+                        pause()
+                        continue
+                    # each structure's supercell is auto-sized from its own optimised
+                    # lattice to reach this target edge length, so short cells get a
+                    # larger multiplier and long cells a smaller one
+                    target_length = get_float(
+                        "Enter target minimum supercell length in Angstrom (e.g. 15): "
+                    )
+                    # optionally override specific structures with an explicit
+                    # supercell via a CSV (structure,na,nb,nc)
+                    override_map = None
+                    if get_confirm(
+                        "Provide a CSV of per-structure supercell overrides? (y/n): "
+                    ):
+                        csv_path = get_file_path(
+                            "CSV of supercell overrides (structure,na,nb,nc)"
+                        )
+                        if validate_file(csv_path, silent=False):
+                            override_map = workflow.load_supercell_overrides(csv_path)
+                            print(f"Loaded {len(override_map)} supercell override(s).")
+                        else:
+                            print("CSV not found - auto-sizing every structure instead.")
+                    # dry run prepares displacements/inputs/scripts without queueing,
+                    # so a large batch can be validated before spending HPC time
+                    dry_run = get_confirm(
+                        "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                    )
+                    resources = prompt_job_resources()
+                    workflow.batch_phonopy_setup(
+                        parent_dir,
+                        target_length,
+                        resources,
+                        dry_run,
+                        override_map,
+                    )
                     pause()
-                    continue
-                # bail before prompting if there are no completed optimisations
-                if not workflow.find_files(parent_dir, "opt"):
+                case "2":
+                    parent_dir = get_valid_dir(
+                        "Parent dir containing completed phonopy force calcs"
+                    )
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # runs phonopy locally (no HPC submission), so no resource prompt
+                    workflow.batch_force_constants(parent_dir)
+                    pause()
+                case "3":
+                    parent_dir = get_valid_dir(
+                        "Parent dir (one structure, or a folder of many)"
+                    )
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # local phonopy runs, unstable structures listed first + CSV
+                    workflow.batch_stability_check(parent_dir, get_stability_mesh())
+                    pause()
+                case "4":
                     print(
-                        "No completed optimisations (POSCAR.Opt) found under "
-                        f"'{parent_dir}'. Run 'Batch optimisation of converged "
-                        "calcs' (optimisation sub-menu) first. Nothing to submit."
+                        "Each structure with a real soft mode is displaced along it "
+                        "(largest move "
+                        f"{SOFT_MODE_AMPLITUDE:g} A) and written as a "
+                        "new structure folder beside it. Runs locally; nothing is "
+                        "submitted."
+                    )
+                    parent_dir = get_valid_dir(
+                        "Parent dir (one structure, or a folder of many)"
+                    )
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    exclude = get_confirm(
+                        "Exclude each original from later batch stages (BORN, "
+                        "phono3py, QHA, analysis) in favour of its distorted "
+                        "structure? It can be restored later. (y/n): "
+                    )
+                    inherit = get_confirm(INHERIT_CONVERGENCE_PROMPT)
+                    workflow.batch_follow_soft_modes(
+                        parent_dir, exclude_original=exclude, inherit_convergence=inherit
                     )
                     pause()
-                    continue
-                # each structure's supercell is auto-sized from its own optimised
-                # lattice to reach this target edge length, so short cells get a
-                # larger multiplier and long cells a smaller one
-                target_length = get_float(
-                    "Enter target minimum supercell length in Angstrom (e.g. 15): "
-                )
-                # optionally override specific structures with an explicit
-                # supercell via a CSV (structure,na,nb,nc)
-                override_map = None
-                if get_confirm(
-                    "Provide a CSV of per-structure supercell overrides? (y/n): "
-                ):
-                    csv_path = get_file_path(
-                        "CSV of supercell overrides (structure,na,nb,nc)"
+                case "5":
+                    parent_dir = get_valid_dir(
+                        "Parent dir (one structure, or a folder of many)"
                     )
-                    if validate_file(csv_path, silent=False):
-                        override_map = workflow.load_supercell_overrides(csv_path)
-                        print(f"Loaded {len(override_map)} supercell override(s).")
-                    else:
-                        print("CSV not found - auto-sizing every structure instead.")
-                # dry run prepares displacements/inputs/scripts without queueing,
-                # so a large batch can be validated before spending HPC time
-                dry_run = get_confirm(
-                    "Dry run (prepare inputs but do NOT submit)? (y/n): "
-                )
-                resources = prompt_job_resources()
-                workflow.batch_phonopy_setup(
-                    parent_dir,
-                    target_length,
-                    resources,
-                    dry_run,
-                    override_map,
-                )
-                pause()
-            case "2":
-                print("Batch force sets + force constants")
-                parent_dir = get_valid_dir(
-                    "Parent dir containing completed phonopy force calcs"
-                )
-                if parent_dir is None:
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # lists only; both questions are answered before either
+                    # change is made, so a cancel leaves the marks untouched
+                    marked = workflow.batch_superseded(parent_dir)
+                    included = workflow.soft_mode_replacements(parent_dir)
+                    restore = exclude = None
+                    if marked and get_confirm(
+                        "Restore any of them to the batch stages? (y/n): "
+                    ):
+                        names = ask(
+                            "Structure names to restore (space-separated), or 'all': "
+                        ).split()
+                        if names:
+                            restore = "all" if names == ["all"] else names
+                    if included and get_confirm(
+                        "Exclude any included structure in favour of its soft-mode "
+                        "distortion? (y/n): "
+                    ):
+                        names = ask(
+                            "Structure names to exclude (space-separated), or 'all': "
+                        ).split()
+                        if names == ["all"]:
+                            # 'all' means all of those listed above, not the
+                            # ones being restored in this same step
+                            names = [original.name for original, _ in included]
+                        if names:
+                            exclude = names
+                    if restore is not None or exclude is not None:
+                        workflow.batch_superseded(
+                            parent_dir, restore=restore, exclude=exclude
+                        )
                     pause()
-                    continue
-                # runs phonopy locally (no HPC submission), so no resource prompt
-                workflow.batch_force_constants(parent_dir)
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in workflow phonon menu.")
-                pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in workflow phonon menu.")
+                    pause()
 
 
 def _workflow_batch_analysis(tasks, need_mesh=True, ask_projected=False):
@@ -1688,74 +2572,70 @@ def workflow_analysis_menu():
     # structure under a parent directory that has FORCE_SETS
     while True:
         clear_screen()
-        print("\n--- Workflow: Batch Analysis & Plotting ---")
-        print("1. Batch band plots")
-        print("2. Batch DOS plots")
-        print("3. Batch projected DOS (PDOS) plots")
-        print("4. Batch band structure + DOS/PDOS plots")
-        print("5. Batch thermal properties")
-        print("6. Batch irreducible representations (Gamma point)")
-        print("7. Batch POP frequencies (for AMSET)")
-        print("8. Batch ALL plots + thermal properties")
-        print("9. Batch lattice energies")
-        print("q. Back to workflow menu")
-        choice = input("\nChoose an option: ").strip().lower()
+        menu_title("Workflow: Batch Analysis & Plotting")
+        section("Phonon plots")
+        item("1. Batch band plots")
+        item("2. Batch DOS plots")
+        item("3. Batch projected DOS (PDOS) plots")
+        item("4. Batch band structure + DOS/PDOS plots")
+        section("Phonon properties")
+        item("5. Batch thermal properties")
+        item("6. Batch irreducible representations (Gamma point)")
+        item("7. Batch POP frequencies (for AMSET)")
+        section("All at once")
+        item("8. Batch ALL plots + thermal properties")
+        section("Energetics")
+        item("9. Batch lattice energies")
+        item("\nq. Back to workflow menu")
+        choice = menu_choice("\nChoose an option: ")
 
-        match choice:
-            case "1":
-                print("Batch band plots")
-                _workflow_batch_analysis(["band"], need_mesh=False)
-                pause()
-            case "2":
-                print("Batch DOS plots")
-                _workflow_batch_analysis(["dos"])
-                pause()
-            case "3":
-                print("Batch projected DOS plots")
-                _workflow_batch_analysis(["pdos"])
-                pause()
-            case "4":
-                print("Batch band structure + DOS/PDOS plots")
-                _workflow_batch_analysis(["band_dos"], ask_projected=True)
-                pause()
-            case "5":
-                print("Batch thermal properties")
-                _workflow_batch_analysis(["thermal"])
-                pause()
-            case "6":
-                print("Batch irreducible representations (Gamma point)")
-                _workflow_batch_analysis(["irreps"], need_mesh=False)
-                pause()
-            case "7":
-                print("Batch POP frequencies (for AMSET)")
-                # Gamma-only average, so no mesh is needed; structures without a
-                # BORN file are skipped (the batch reports which)
-                _workflow_batch_analysis(["pop"], need_mesh=False)
-                pause()
-            case "8":
-                print("Batch ALL plots + thermal properties")
-                # one shared mesh drives every mesh-based task per structure.
-                # POP is left out: it only applies to polar systems that have been
-                # through the BORN steps, so it has its own option above.
-                _workflow_batch_analysis(
-                    ["band", "dos", "pdos", "band_dos", "thermal"],
-                    ask_projected=True,
-                )
-                pause()
-            case "9":
-                print("Batch lattice energies")
-                # report_lattice_energies already walks a whole parent dir
-                parent_dir = get_valid_dir("Parent dir containing calculations")
-                if parent_dir is None:
+        with cancellable():
+            match choice:
+                case "1":
+                    _workflow_batch_analysis(["band"], need_mesh=False)
                     pause()
-                    continue
-                lattice_energy.report_lattice_energies(parent_dir)
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in workflow analysis menu.")
-                pause()
+                case "2":
+                    _workflow_batch_analysis(["dos"])
+                    pause()
+                case "3":
+                    _workflow_batch_analysis(["pdos"])
+                    pause()
+                case "4":
+                    _workflow_batch_analysis(["band_dos"], ask_projected=True)
+                    pause()
+                case "5":
+                    _workflow_batch_analysis(["thermal"])
+                    pause()
+                case "6":
+                    _workflow_batch_analysis(["irreps"], need_mesh=False)
+                    pause()
+                case "7":
+                    # Gamma-only average, so no mesh is needed; structures without a
+                    # BORN file are skipped (the batch reports which)
+                    _workflow_batch_analysis(["pop"], need_mesh=False)
+                    pause()
+                case "8":
+                    # one shared mesh drives every mesh-based task per structure.
+                    # POP is left out: it only applies to polar systems that have been
+                    # through the BORN steps, so it has its own option above.
+                    _workflow_batch_analysis(
+                        ["band", "dos", "pdos", "band_dos", "thermal"],
+                        ask_projected=True,
+                    )
+                    pause()
+                case "9":
+                    # report_lattice_energies already walks a whole parent dir
+                    parent_dir = get_valid_dir("Parent dir containing calculations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    lattice_energy.report_lattice_energies(parent_dir)
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in workflow analysis menu.")
+                    pause()
 
 
 def workflow_born_menu():
@@ -1763,40 +2643,46 @@ def workflow_born_menu():
     # dielectric/Born-charge calculation for every optimised structure at once
     while True:
         clear_screen()
-        print("\n--- Workflow: Batch BORN / dielectric ---")
-        print("1. Batch submit BORN/dielectric calculations")
-        print("q. Back to workflow menu")
-        choice = input("\nChoose an option: ").strip().lower()
+        menu_title("Workflow: Batch BORN / dielectric")
+        item("1. Batch submit BORN/dielectric calculations")
+        item("2. Batch generate BORN files (after the jobs finish)")
+        item("\nq. Back to workflow menu")
+        choice = menu_choice("\nChoose an option: ")
 
-        match choice:
-            case "1":
-                print("Batch BORN/dielectric submission")
-                parent_dir = get_valid_dir(
-                    "Parent dir containing completed phonopy setups"
-                )
-                if parent_dir is None:
+        with cancellable():
+            match choice:
+                case "1":
+                    parent_dir = get_valid_dir(
+                        "Parent dir containing completed phonopy setups"
+                    )
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # auto resolves per structure, so a batch mixing hybrid and
+                    # semi-local INCARs gets the right method for each
+                    method = prompt_born_method()
+                    dry_run = get_confirm(
+                        "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                    )
+                    resources = prompt_job_resources()
+                    workflow.batch_born_submit(parent_dir, resources, dry_run, method)
                     pause()
-                    continue
-                # DFPT (LEPSILON) is the cheaper default; finite field (LCALCEPS)
-                # is the fallback where DFPT fails
-                if get_confirm(
-                    "Use DFPT (LEPSILON)? n selects finite field (LCALCEPS), "
-                    "slower but more robust (y/n): "
-                ):
-                    method = "lepsilon"
-                else:
-                    method = "lcalceps"
-                dry_run = get_confirm(
-                    "Dry run (prepare inputs but do NOT submit)? (y/n): "
-                )
-                resources = prompt_job_resources()
-                workflow.batch_born_submit(parent_dir, resources, dry_run, method)
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in workflow BORN menu.")
-                pause()
+                case "2":
+                    # one BORN per structure, read by phonopy, phono3py and the POP
+                    # frequency alike; phono3py folders are refreshed with a copy
+                    parent_dir = get_valid_dir(
+                        "Parent dir containing finished BORN/dielectric calcs"
+                    )
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    workflow.batch_born_generate(parent_dir)
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in workflow BORN menu.")
+                    pause()
 
 
 def workflow_qha_menu():
@@ -1804,169 +2690,593 @@ def workflow_qha_menu():
     # across every optimised structure under the chosen parent directory
     while True:
         clear_screen()
-        print("\n--- Workflow: Batch Quasi-Harmonic Approximation (QHA) ---")
-        print("1. Set up volumes & submit energy calcs")
-        print("2. Set up & submit phonons for each volume")
-        print("3. Process results & run QHA analysis")
-        print("q. Back to workflow menu")
-        choice = input("\nChoose an option: ").strip().lower()
+        menu_title("Workflow: Batch Quasi-Harmonic Approximation (QHA)")
+        item("1. Set up volumes & submit energy calcs")
+        item("2. Set up & submit phonons for each volume")
+        item("3. Process results & run QHA analysis")
+        item("\nq. Back to workflow menu")
+        choice = menu_choice("\nChoose an option: ")
 
-        match choice:
-            case "1":
-                print("Batch QHA volumes & energy calcs")
-                parent_dir = get_valid_dir(
-                    "Parent dir containing completed optimisations"
-                )
-                if parent_dir is None:
+        with cancellable():
+            match choice:
+                case "1":
+                    parent_dir = get_valid_dir(
+                        "Parent dir containing completed optimisations"
+                    )
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    relax = get_confirm(
+                        "Relax ions at each fixed volume (ISIF=4)? "
+                        "y for low-symmetry/molecular, n for high-symmetry/static (y/n): "
+                    )
+                    smin = get_float("Enter minimum volume strain (%, e.g. -5): ")
+                    smax = get_float("Enter maximum volume strain (%, e.g. 5): ")
+                    npts = get_positive_int("Enter number of volumes (e.g. 11): ")
+                    strains = _linspace_strains(smin, smax, npts)
+                    if strains is None:
+                        pause()
+                        continue
+                    dry_run = get_confirm(
+                        "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                    )
+                    resources = prompt_job_resources()
+                    workflow.batch_qha_setup(parent_dir, strains, relax, resources, dry_run)
                     pause()
-                    continue
-                relax = get_confirm(
-                    "Relax ions at each fixed volume (ISIF=4)? "
-                    "y for low-symmetry/molecular, n for high-symmetry/static (y/n): "
-                )
-                smin = get_float("Enter minimum volume strain (%, e.g. -5): ")
-                smax = get_float("Enter maximum volume strain (%, e.g. 5): ")
-                npts = get_positive_int("Enter number of volumes (e.g. 11): ")
-                strains = _linspace_strains(smin, smax, npts)
-                if strains is None:
+                case "2":
+                    parent_dir = get_valid_dir("Parent dir containing QHA volume calcs")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # supercell auto-sized per structure from its optimised lattice
+                    target_length = get_float(
+                        "Enter target minimum supercell length in Angstrom (e.g. 15): "
+                    )
+                    dry_run = get_confirm(
+                        "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                    )
+                    resources = prompt_job_resources()
+                    workflow.batch_qha_phonons(
+                        parent_dir, target_length, resources, dry_run
+                    )
                     pause()
-                    continue
-                dry_run = get_confirm(
-                    "Dry run (prepare inputs but do NOT submit)? (y/n): "
-                )
-                resources = prompt_job_resources()
-                workflow.batch_qha_setup(parent_dir, strains, relax, resources, dry_run)
-                pause()
-            case "2":
-                print("Batch QHA phonons for each volume")
-                parent_dir = get_valid_dir("Parent dir containing QHA volume calcs")
-                if parent_dir is None:
+                case "3":
+                    parent_dir = get_valid_dir("Parent dir containing QHA phonon calcs")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
+                    workflow.batch_qha_process(parent_dir, (mesh, mesh, mesh))
                     pause()
-                    continue
-                # supercell auto-sized per structure from its optimised lattice
-                target_length = get_float(
-                    "Enter target minimum supercell length in Angstrom (e.g. 15): "
-                )
-                dry_run = get_confirm(
-                    "Dry run (prepare inputs but do NOT submit)? (y/n): "
-                )
-                resources = prompt_job_resources()
-                workflow.batch_qha_phonons(
-                    parent_dir, target_length, resources, dry_run
-                )
-                pause()
-            case "3":
-                print("Batch QHA processing")
-                parent_dir = get_valid_dir("Parent dir containing QHA phonon calcs")
-                if parent_dir is None:
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in workflow QHA menu.")
                     pause()
-                    continue
-                mesh = get_positive_int("Enter sampling mesh (e.g. 20 for 20x20x20): ")
-                workflow.batch_qha_process(parent_dir, (mesh, mesh, mesh))
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in workflow QHA menu.")
-                pause()
+
+
+def _prompt_triplet_overrides(what, columns, loader):
+    """Optionally load a structure,i,j,k override CSV; returns a dict or None."""
+    if not get_confirm(f"Provide a CSV of per-structure {what} overrides? (y/n): "):
+        return None
+    csv_path = get_file_path(f"CSV of {what} overrides ({columns})")
+    if validate_file(csv_path, silent=False):
+        overrides = loader(csv_path)
+        print(f"Loaded {len(overrides)} {what} override(s).")
+        return overrides
+    print("CSV not found - no overrides used.")
+    return None
+
+
+def workflow_phono3py_menu():
+    # Branch A of the parallel stage: lattice thermal conductivity for every
+    # structure whose harmonic phonons are done. Each option picks up only the
+    # structures ready for it, so it can be re-run as jobs finish.
+    while True:
+        clear_screen()
+        menu_title("Workflow: Batch phono3py (lattice thermal conductivity)")
+        section("Force constants")
+        item("1. Pair displacements + force calcs (needs harmonic FORCE_SETS)")
+        item("2. Force constants (FORCES_FC3 -> fc2 / fc3)")
+        section("Mesh convergence (RTA)")
+        item("3. q-point convergence sweep (RTA)")
+        item("4. Collect RTA sweep, select converged mesh, export kappa(T)")
+        section("Production runs")
+        item("5. Production run at the selected mesh (RTA / LBTE / Wigner)")
+        item("6. Export production kappa(T) (LBTE / Wigner)")
+        item("\nq. Back to workflow menu")
+        choice = menu_choice("\nChoose an option: ")
+
+        with cancellable():
+            match choice:
+                case "1":
+                    parent_dir = get_valid_dir(
+                        "Parent dir containing completed phonopy calcs"
+                    )
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # the fc3 supercell is inherited from the harmonic run unless
+                    # overridden; the pair cutoff keeps the displacement count down
+                    override_map = _prompt_triplet_overrides(
+                        "fc3 supercell", "structure,na,nb,nc",
+                        workflow.load_supercell_overrides,
+                    )
+                    cutoff = None
+                    if get_confirm(
+                        "Set a cutoff pair distance to cut the displacement count? "
+                        "(y/n): "
+                    ):
+                        cutoff = get_float("Enter cutoff pair distance (Angstrom): ")
+                    allow_unstable = get_confirm(
+                        "Include structures with imaginary harmonic modes? n skips "
+                        "and lists them (y/n): "
+                    )
+                    dry_run = get_confirm(
+                        "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                    )
+                    resources = prompt_job_resources()
+                    workflow.batch_phono3py_setup(
+                        parent_dir,
+                        resources,
+                        dry_run,
+                        override_map,
+                        cutoff_pair_distance=cutoff,
+                        allow_unstable=allow_unstable,
+                    )
+                    pause()
+                case "2":
+                    parent_dir = get_valid_dir("Parent dir containing phono3py calcs")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    workflow.batch_phono3py_force_constants(parent_dir)
+                    pause()
+                case "3":
+                    parent_dir = get_valid_dir("Parent dir containing phono3py calcs")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # the same prompt as the interactive sweep; each structure's
+                    # meshes are scaled to its own cell at submission
+                    sizes = _prompt_sweep_sizes()
+                    if not sizes:
+                        pause()
+                        continue
+                    allow_no_nac = get_confirm(
+                        "Run gapped structures that have no BORN file WITHOUT NAC? n "
+                        "skips and lists them (y/n): "
+                    )
+                    dry_run = get_confirm(
+                        "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                    )
+                    resources = prompt_job_resources()
+                    workflow.batch_kappa_submit(
+                        parent_dir,
+                        resources,
+                        sizes=sizes,
+                        dry_run=dry_run,
+                        mode="rta",
+                        allow_no_nac=allow_no_nac,
+                    )
+                    pause()
+                case "4":
+                    parent_dir = get_valid_dir("Parent dir containing phono3py calcs")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    temp = get_float("Temperature to compare at (K, e.g. 300): ")
+                    tolerance = DEFAULT_KAPPA_TOLERANCE_PCT
+                    if not get_confirm(
+                        f"Converged = within {tolerance:g}% of every denser mesh. "
+                        "Keep that tolerance? (y/n): "
+                    ):
+                        tolerance = get_float("Tolerance (%): ")
+                    extra = ask(
+                        "Also require convergence at other temperatures? Enter them "
+                        "comma-separated (e.g. 200,1000), or blank for none: "
+                    ).strip()
+                    check_temps = [temp]
+                    try:
+                        check_temps += [float(v) for v in extra.split(",") if v.strip()]
+                    except ValueError:
+                        print(f"Could not read those temperatures - using only {temp:g} K.")
+                    workflow.batch_kappa_collect(
+                        parent_dir,
+                        temp,
+                        tolerance_pct=tolerance,
+                        check_temperatures=check_temps,
+                    )
+                    pause()
+                case "5":
+                    parent_dir = get_valid_dir("Parent dir containing phono3py calcs")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    mode = _prompt_treatment()
+                    if mode is None:
+                        pause()
+                        continue
+                    if mode == "rta":
+                        print(
+                            "NOTE: the RTA sweep already contains the selected mesh - "
+                            "this only re-runs it (skipped where the file exists)."
+                        )
+                    mesh_overrides = _prompt_triplet_overrides(
+                        "q-mesh", "structure,qa,qb,qc", workflow.load_mesh_overrides
+                    )
+                    allow_no_nac = get_confirm(
+                        "Run gapped structures that have no BORN file WITHOUT NAC? n "
+                        "skips and lists them (y/n): "
+                    )
+                    dry_run = get_confirm(
+                        "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                    )
+                    resources = prompt_job_resources()
+                    workflow.batch_kappa_submit(
+                        parent_dir,
+                        resources,
+                        sizes=None,
+                        dry_run=dry_run,
+                        mode=mode,
+                        allow_no_nac=allow_no_nac,
+                        mesh_overrides=mesh_overrides,
+                    )
+                    pause()
+                case "6":
+                    # RTA is exported by option 4 alongside its mesh selection;
+                    # this is for the single LBTE / Wigner runs from option 5
+                    parent_dir = get_valid_dir("Parent dir containing phono3py calcs")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    choice = ask("Treatment: 1 LBTE, 2 Wigner [1]: ").strip() or "1"
+                    mode = {"1": "lbte", "2": "wigner"}.get(choice)
+                    if mode is None:
+                        print("ERROR: choose 1 or 2.")
+                        pause()
+                        continue
+                    temp = get_float("Temperature for the summary column (K, e.g. 300): ")
+                    workflow.batch_kappa_export(parent_dir, mode, temp)
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in workflow phono3py menu.")
+                    pause()
 
 
 def workflow_menu():
-    # the batch pipeline is staged (each stage waits on the HPC jobs from the
-    # one before), so the sub-menus follow the pipeline order
+    # The zT pipeline: convergence -> optimisation -> harmonic phonons must go
+    # in series, each waiting on the HPC jobs of the one before. The dielectric
+    # run only needs the phonon folder that 3's setup creates, so it is queued
+    # alongside the phonon force calcs rather than after them. After that it
+    # branches: phono3py (kappa_lattice) and the tensor stage need nothing from
+    # each other and run in parallel. AMSET then takes the values from both.
     while True:
         clear_screen()
-        print("\n--- Workflow Menu (high-throughput) ---")
-        print("1. Batch convergence (CIFs / POSCARs / thresholds)")
-        print("2. Batch optimisation (optimise / reoptimise / gas)")
-        print("3. Batch phonons (displacements + forces / force constants)")
-        print("4. Batch BORN / dielectric submission")
-        print("5. Batch quasi-harmonic approximation (QHA)")
-        print("6. Batch analysis & plotting")
-        print("7. Batch results summary (CSV)")
-        print("8. Batch cleanup (reclaim disk)")
-        print("9. Check calculation progress")
-        print("q. Return to main menu")
-        choice = input("\nChoose a workflow menu option: ").strip().lower()
+        menu_title("Workflow Menu (high-throughput)")
+        section("In series (each waits on the one before)")
+        item("1. Batch convergence (CIFs / POSCARs / thresholds)")
+        item("2. Batch optimisation (optimise / reoptimise / gas)")
+        item(
+            "3. Batch phonons (displacements + forces / force constants / "
+            "stability check / follow soft modes)"
+        )
+        section("Alongside 3 (submit once 3's setup has made the phonon folders)")
+        item("4. Batch BORN / dielectric (submit / generate BORN)")
+        section("In parallel (after 3 and 4)")
+        item("5. Branch A: batch phono3py (lattice thermal conductivity)")
+        item("6. Branch B: batch tensors (band gap, deformation, elastic) (WIP)")
+        section("Final (needs both branches)")
+        item("7. AMSET transport + zT (WIP)")
+        section("Extra stages")
+        item("8. Batch quasi-harmonic approximation (QHA)")
+        item("9. Batch analysis & plotting")
+        section("Reporting & housekeeping")
+        item("s. Batch results summary (CSV)")
+        item("c. Batch cleanup (reclaim disk)")
+        item("p. Check calculation progress")
+        item("\nq. Return to main menu")
+        choice = menu_choice("\nChoose a workflow menu option: ")
 
-        match choice:
-            case "1":
-                workflow_convergence_menu()
-            case "2":
-                workflow_optimisation_menu()
-            case "3":
-                workflow_phonon_menu()
-            case "4":
-                workflow_born_menu()
-            case "5":
-                workflow_qha_menu()
-            case "6":
-                workflow_analysis_menu()
-            case "7":
-                print("Batch results summary (CSV)")
-                parent_dir = get_valid_dir("Parent dir containing calculations")
-                if parent_dir is None:
+        with cancellable():
+            match choice:
+                case "1":
+                    workflow_convergence_menu()
+                case "2":
+                    workflow_optimisation_menu()
+                case "3":
+                    workflow_phonon_menu()
+                case "4":
+                    workflow_born_menu()
+                case "5":
+                    workflow_phono3py_menu()
+                case "6":
+                    print("Batch tensor stage - not implemented yet (next step).")
                     pause()
-                    continue
-                # the stability check recomputes a phonon mesh per structure, so
-                # it is opt-in
-                check_stability = get_confirm(
-                    "Include a phonon stability check per structure? "
-                    "(slower) (y/n): "
-                )
-                workflow.batch_results_summary(parent_dir, check_stability)
-                pause()
-            case "8":
-                print("Batch cleanup (reclaim disk)")
-                print(
-                    "\n*** WARNING: this permanently deletes VASP scratch files "
-                    "(WAVECAR, CHGCAR, ...) throughout the folder tree. ***"
-                )
-                print(
-                    "vasprun.xml, OUTCAR, CONTCAR/POSCAR.Opt and FORCE_SETS are "
-                    "kept, but the deletion CANNOT be undone. Only run this once a "
-                    "batch is finished and you no longer need to restart any run."
-                )
-                parent_dir = get_valid_dir("Parent dir to clean")
-                if parent_dir is None:
+                case "7":
+                    print("AMSET stage - not implemented yet.")
                     pause()
-                    continue
-                # preview first, then require explicit confirmation
-                paths, _ = housekeeping.preview_cleanup(parent_dir)
-                if paths and get_confirm(
-                    "Delete these scratch files across the whole tree? "
-                    "This cannot be undone. (y/n): "
-                ):
-                    workflow.batch_cleanup(parent_dir, confirmed=True)
-                else:
-                    print("Nothing deleted.")
-                pause()
-            case "9":
-                print("Check calculation progress")
-                parent_dir = get_valid_dir("Parent dir containing calculations")
-                if parent_dir is None:
+                case "8":
+                    workflow_qha_menu()
+                case "9":
+                    workflow_analysis_menu()
+                case "s":
+                    parent_dir = get_valid_dir("Parent dir containing calculations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # the stability check recomputes a phonon mesh per structure, so
+                    # it is opt-in
+                    check_stability = get_confirm(
+                        "Include a phonon stability check per structure? "
+                        "(slower) (y/n): "
+                    )
+                    workflow.batch_results_summary(parent_dir, check_stability)
                     pause()
-                    continue
-                status_report.report_progress(parent_dir)
-                pause()
-            case "q":
-                break
-            case _:
-                print("\nERROR: Invalid choice in workflow menu.")
-                pause()
+                case "c":
+                    print(
+                        "\n*** WARNING: this permanently deletes VASP scratch files "
+                        "(WAVECAR, CHGCAR, ...) throughout the folder tree. ***"
+                    )
+                    print(
+                        "vasprun.xml, OUTCAR, CONTCAR/POSCAR.Opt and FORCE_SETS are "
+                        "kept, but the deletion CANNOT be undone. Only run this once a "
+                        "batch is finished and you no longer need to restart any run."
+                    )
+                    parent_dir = get_valid_dir("Parent dir to clean")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    # preview first, then require explicit confirmation
+                    paths, _ = housekeeping.preview_cleanup(parent_dir)
+                    if paths and get_confirm(
+                        "Delete these scratch files across the whole tree? "
+                        "This cannot be undone. (y/n): "
+                    ):
+                        workflow.batch_cleanup(parent_dir, confirmed=True)
+                    else:
+                        print("Nothing deleted.")
+                    pause()
+                case "p":
+                    parent_dir = get_valid_dir("Parent dir containing calculations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    status_report.report_progress(parent_dir)
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in workflow menu.")
+                    pause()
 
 
-# main menu options mapped to the submenu they launch
+# main menu options mapped to the submenu they launch. The batch workflow is
+# the main route - it takes one structure's folder as readily as a folder of
+# many - so it leads; the per-structure menus are the toolbox for inspecting
+# and fixing a single structure.
 MAIN_MENU_ITEMS = {
+    "w": ("Workflow", workflow_menu),
     "1": ("Convergence", convergence_menu),
     "2": ("Optimisation", optimisation_menu),
     "3": ("Phonopy", phonopy_menu),
     "4": ("Phono3py", phono3py_menu),
     "5": ("Amset", amset_menu),
     "6": ("Analysis", analysis_menu),
-    "7": ("Tools", tools_menu),
-    "8": ("Workflow", workflow_menu),
+    "t": ("Tools", tools_menu),
 }
+# the old numbers for Workflow and Tools, still accepted so existing muscle
+# memory works
+MAIN_MENU_ALIASES = {"8": "w", "7": "t"}
+# column width for the two-column rows
+_MAIN_MENU_COL = 26
+
+
+def _two_columns(left, right):
+    print(f" {left:<{_MAIN_MENU_COL}}{right}")
+
+
+def _print_main_menu_items(struct_mode, mag_state, output_state, pot_state):
+    """The main menu: workflow first, then the single-structure toolbox, then
+    the lettered tools/settings. Numbers launch stage menus; letters are
+    everything else, all lower case."""
+    print(
+        "\n w. Workflow - run stages over one structure or a folder of many "
+        "(recommended)"
+    )
+    print("\n Single structure - inspect, fix, one-off runs")
+    single = [str(n) for n in range(1, 7)]
+    half = len(single) // 2
+    for left, right in zip(single[:half], single[half:]):
+        _two_columns(
+            f"{left}. {MAIN_MENU_ITEMS[left][0]}",
+            f"{right}. {MAIN_MENU_ITEMS[right][0]}",
+        )
+    print()
+    _two_columns(f"t. {MAIN_MENU_ITEMS['t'][0]}", f"m. Operation mode ({struct_mode})")
+    _two_columns(f"s. Magnetism ({mag_state})", f"p. Potentials ({pot_state})")
+    print(f" v. Output ({output_state})")
+    print("\n q. Exit")
+    # register the options so choosing one clears the menu away (q exits)
+    for key, (label, _) in MAIN_MENU_ITEMS.items():
+        register(key, label)
+    register("m", "Operation mode")
+    register("s", "Magnetism")
+    register("p", "Potentials")
+    register("v", "Output")
+
+
+def potential_menu():
+    """Choose which of VASP's recommended potential tables new POTCARs use."""
+    current = accuracy.get_accuracy()
+    print(
+        f"\nPseudopotentials for new POTCARs. Currently "
+        f"{accuracy.ACCURACY_NAMES[current]} ({current})."
+    )
+    pot_set = None
+    pot_dir = None
+    try:
+        config = get_config()
+        pot_dir = config.get("pot_dir", "")
+        potcar_select.load_config_overrides(config)
+        pot_set = potcar_select.pot_set_from_config(config)
+        print(f"Potential set: {pot_set.label}, from pot_dir '{pot_dir}'.")
+        for note in pot_set.notes:
+            print(f"  {note}")
+    except Exception as exc:  # unregistered host, bad pot_set override, ...
+        print(f"Potential set: could not be worked out ({exc}).")
+    # what each choice means depends on the set: potpaw.54 has no reference
+    # table, so its high-accuracy option is its GW table
+    on_54 = pot_set is not None and pot_set.version == "54"
+    descriptions = {
+        "standard": "standard DFT: relaxations, phonons, transport (default)",
+        "gw": "many unoccupied states: optics, GW (VASP's GW table)",
+        "high": (
+            "VASP's GW table (_GW potentials; potpaw.54 has no reference table)"
+            if on_54
+            else "VASP's reference table: hard _h/_GW potentials, much more expensive"
+        ),
+    }
+    keys = {"standard": "s", "gw": "u", "high": "h"}
+    options = (
+        potcar_select.accuracy_options(pot_set)
+        if pot_set is not None
+        else accuracy.VALID_ACCURACY
+    )
+    if current not in options:
+        print(
+            f"  ({accuracy.ACCURACY_NAMES[current]} is not offered for "
+            f"{pot_set.label}; it uses the GW table, as high accuracy does.)"
+        )
+    for option in options:
+        label = accuracy.ACCURACY_SHORT[option]
+        print(f"  [{keys[option]}] {label:<18}- {descriptions[option]}")
+    overrides = accuracy.get_overrides()
+    from_config = accuracy.get_config_overrides()
+    print("\n  [e] Hand-pick the potential for one or more elements")
+    if overrides:
+        print("  [c] Clear all hand-picked potentials")
+        print(
+            "  Hand-picked (used instead of the above): "
+            + ", ".join(
+                f"{el} -> {name}"
+                + (" (config)" if from_config.get(el) == name else "")
+                for el, name in overrides.items()
+            )
+        )
+    print("  [Enter] Cancel")
+    sub = ask("Choose: ").strip().lower()
+    if sub == "e":
+        if pot_set is None:
+            print("Cannot list potentials without a pot_dir for this system.")
+        else:
+            pick_element_potentials(pot_set, pot_dir)
+        return
+    if sub == "c" and overrides:
+        accuracy.clear_override()
+        print("Hand-picked potentials cleared - every element uses the recommendation.")
+        if from_config:
+            print(
+                "This is for this session only: the config's pot_overrides ("
+                + ", ".join(from_config)
+                + ") apply again when gogophono restarts."
+            )
+        return
+    # the letters, plus the names spelled out
+    aliases = {
+        "s": "standard", "standard": "standard",
+        "u": "gw", "gw": "gw", "unoccupied": "gw",
+        "h": "high", "high": "high", "r": "high", "reference": "high",
+    }
+    new_accuracy = aliases.get(sub)
+    if new_accuracy not in options:
+        if sub:
+            print(f"'{sub}' is not one of the options.")
+        return
+    accuracy.set_accuracy(new_accuracy)
+    print(
+        f"Potentials set to {accuracy.ACCURACY_NAMES[new_accuracy]} "
+        f"({new_accuracy}). Applies to POTCARs built from now on. Existing POTCARs "
+        "are kept: to change a structure's, delete its POTCAR and rerun its "
+        "convergence test (ENCUT is converged for the POTCAR it ran with)."
+    )
+    if pot_set is not None:
+        _, notes = potcar_select.choose_potentials([], pot_set, new_accuracy)
+        for note in notes:
+            print(note)
+    if overrides:
+        print(
+            "Hand-picked potentials still apply to "
+            + ", ".join(overrides)
+            + " ([c] in this menu clears them)."
+        )
+
+
+def pick_element_potentials(pot_set, pot_dir):
+    """Hand-pick, element by element, which potential in pot_dir new POTCARs use.
+
+    Lists every potential folder for each element (with its valence electrons
+    and ENMAX from the POTCAR header), marking VASP's recommendation for the
+    current accuracy. A pick holds for the rest of the session, whatever the
+    accuracy, until reverted here or cleared.
+    """
+    elements = potcar_select.parse_elements(
+        ask("Elements (e.g. 'Sn Se', or a formula like SnSe2): ")
+    )
+    if not elements:
+        print("No elements given.")
+        return
+    current_accuracy = accuracy.get_accuracy()
+    for element in elements:
+        options = potcar_select.available_potentials(pot_dir, element)
+        if not options:
+            print(f"\n{element}: no potentials found in '{pot_dir}'.")
+            continue
+        (recommended,), _ = potcar_select.choose_potentials(
+            [element], pot_set, current_accuracy
+        )
+        picked = accuracy.get_overrides().get(element)
+        print(f"\n{element}: potentials in {pot_dir}")
+        for number, (name, valence, enmax) in enumerate(options, start=1):
+            valence_text = f"{valence:g} e-" if valence is not None else "? e-"
+            enmax_text = f"ENMAX {enmax:g} eV" if enmax is not None else "ENMAX ?"
+            marks = []
+            if name == recommended:
+                marks.append(f"recommended, {accuracy.ACCURACY_SHORT[current_accuracy]}")
+            if name == picked:
+                marks.append("hand-picked")
+            mark_text = f"  ({'; '.join(marks)})" if marks else ""
+            print(f"  [{number:>2}] {name:<12} {valence_text:<7} {enmax_text}{mark_text}")
+        if recommended not in {name for name, _, _ in options}:
+            print(f"  (the recommended {recommended} is not in this folder)")
+        print("  [r] Use the recommended potential")
+        print("  [Enter] Keep the current choice")
+        pick = ask(f"Potential for {element}: ").strip().lower()
+        if pick == "r":
+            accuracy.clear_override(element)
+            print(f"{element}: back to the recommendation ({recommended}).")
+            if element in accuracy.get_config_overrides():
+                print(
+                    f"  (for this session - the config's pot_overrides sets {element} "
+                    "again on restart)"
+                )
+        elif pick.isdigit() and 1 <= int(pick) <= len(options):
+            name = options[int(pick) - 1][0]
+            accuracy.set_override(element, name)
+            print(f"{element}: using {name} for POTCARs built from now on.")
+            if element not in accuracy.get_config_overrides():
+                print(
+                    f"  (this session only - add '{element}: {name}' under "
+                    "pot_overrides in your workflow_config.yaml to keep it)"
+                )
+        elif pick:
+            print(f"'{pick}' is not one of the options - {element} unchanged.")
+    print(
+        "\nExisting POTCARs are kept: delete a structure's POTCAR and rerun its "
+        "convergence test to use the new choice."
+    )
 
 
 def main_menu():
@@ -1974,92 +3284,123 @@ def main_menu():
     while True:
         clear_screen()
         print("\n=== Main Menu ===")
-        for key, (label, _) in MAIN_MENU_ITEMS.items():
-            print(f"{key}. {label}")
-        print(
-            f"M. Set Operation Mode. Currently "
-            f"{mode.SETTING_NAMES[struct_mode]} ({struct_mode})."
-        )
+        menu_title("Main Menu", show=False)
         mag_state = magnetism.get_magnetism()
-        print(
-            f"S. Set Magnetism Treatment. Currently "
-            f"{magnetism.MAGNETISM_NAMES[mag_state]} ({mag_state})."
-        )
         output_state = "silent" if output.is_silent() else "verbose"
-        print(f"V. Toggle Verbose Output. Currently {output_state}.")
-        print("q. Exit")
-        choice = input("\nSelect an option: ").strip().lower()
+        pot_state = accuracy.ACCURACY_SHORT[accuracy.get_accuracy()]
+        if accuracy.get_overrides():
+            pot_state += f", {len(accuracy.get_overrides())} hand-picked"
+        _print_main_menu_items(struct_mode, mag_state, output_state, pot_state)
+        # top level: Esc just redraws, Ctrl+C quits (see main)
+        choice = menu_choice("\nSelect an option: ", back=None)
+        choice = MAIN_MENU_ALIASES.get(choice, choice)
 
-        if choice in MAIN_MENU_ITEMS:
-            MAIN_MENU_ITEMS[choice][1]()
-        elif choice in ("M", "m"):
-            print(f"\nCurrent mode: {mode.SETTING_NAMES[struct_mode]} ({struct_mode}).")
-            print(
-                "  [a] auto  - detect mol/mat from each structure at submission "
-                "(default)"
-            )
-            print("  [m] mol   - force molecular-crystal INCAR defaults")
-            print("  [t] mat   - force extended-material INCAR defaults")
-            print("  [d] Detect recommended mode from a structure file (preview)")
-            print("  [Enter] Cancel")
-            sub = input("Choose: ").strip().lower()
-            new_setting = {"a": "auto", "m": "mol", "t": "mat"}.get(sub)
-            if new_setting:
-                struct_mode = new_setting
-                # propagate the choice to the single control point
-                mode.set_mode_setting(struct_mode)
-                if struct_mode == "auto":
-                    print(
-                        "Operation mode set to auto - mol/mat is detected from "
-                        "each structure when a calculation is submitted."
-                    )
-                else:
-                    print(
-                        f"Operation mode pinned to {mode.MODE_NAMES[struct_mode]} "
-                        f"({struct_mode}). Default INCAR values have changed."
-                    )
-            elif sub == "d":
-                struct_path = get_file_path("POSCAR or CIF to analyse")
-                if validate_file(struct_path, silent=False):
-                    check_mode_recommendation(struct_path)
-                else:
-                    print("Structure file does not exist.")
-            pause()
-        elif choice in ("S", "s"):
-            current = magnetism.get_magnetism()
-            print(
-                f"\nMagnetism treatment for generated INCARs. Currently "
-                f"{magnetism.MAGNETISM_NAMES[current]} ({current})."
-            )
-            print("  [a] auto  - detect from composition (default)")
-            print("  [o] off   - force non-magnetic (ISPIN=1, no MAGMOM)")
-            print("  [n] on    - force spin-polarised (ISPIN=2 + MAGMOM)")
-            print("  [Enter] Cancel")
-            sub = input("Choose: ").strip().lower()
-            new_mag = {"a": "auto", "o": "off", "n": "on"}.get(sub)
-            if new_mag:
-                magnetism.set_magnetism(new_mag)
+        with cancellable():
+            if choice in MAIN_MENU_ITEMS:
+                MAIN_MENU_ITEMS[choice][1]()
+            elif choice == "m":
+                print(f"\nCurrent mode: {mode.SETTING_NAMES[struct_mode]} ({struct_mode}).")
                 print(
-                    f"Magnetism treatment set to "
-                    f"{magnetism.MAGNETISM_NAMES[new_mag]} ({new_mag}). "
-                    "Applies to INCARs generated from now on."
+                    "  [a] auto  - detect mol/mat from each structure at submission "
+                    "(default)"
                 )
-            pause()
-        elif choice in ("V", "v"):
-            # flip verbosity via the single control point; this also (un)mutes
-            # the benign ase/pymatgen CIF warnings
-            output.set_silent(not output.is_silent())
-            new_state = "silent" if output.is_silent() else "verbose"
-            print(f"Output is now {new_state}.")
-            pause()
-        elif choice == "q":
-            print("Exiting program.")
-            break
-        else:
-            print("ERROR: Invalid selection in main menu.")
-            pause()
+                print("  [mol]     - force molecular-crystal INCAR defaults")
+                print("  [mat]     - force extended-material INCAR defaults")
+                print("  [d] Detect recommended mode from a structure file (preview)")
+                print("  [Enter] Cancel")
+                sub = ask("Choose: ").strip().lower()
+                # the mode names themselves are the keys; the old single letters
+                # (m = mol, t = mat) are still accepted for muscle memory
+                new_setting = {
+                    "a": "auto", "auto": "auto",
+                    "mol": "mol", "m": "mol",
+                    "mat": "mat", "t": "mat",
+                }.get(sub)
+                if new_setting:
+                    struct_mode = new_setting
+                    # propagate the choice to the single control point
+                    mode.set_mode_setting(struct_mode)
+                    if struct_mode == "auto":
+                        print(
+                            "Operation mode set to auto - mol/mat is detected from "
+                            "each structure when a calculation is submitted."
+                        )
+                    else:
+                        print(
+                            f"Operation mode pinned to {mode.MODE_NAMES[struct_mode]} "
+                            f"({struct_mode}). Default INCAR values have changed."
+                        )
+                elif sub == "d":
+                    struct_path = get_file_path("POSCAR or CIF to analyse")
+                    if validate_file(struct_path, silent=False):
+                        check_mode_recommendation(struct_path)
+                    else:
+                        print("Structure file does not exist.")
+                pause()
+            elif choice == "s":
+                current = magnetism.get_magnetism()
+                print(
+                    f"\nMagnetism treatment for generated INCARs. Currently "
+                    f"{magnetism.MAGNETISM_NAMES[current]} ({current})."
+                )
+                print("  [a] auto  - detect from composition (default)")
+                print("  [off]     - force non-magnetic (ISPIN=1, no MAGMOM)")
+                print("  [on]      - force spin-polarised (ISPIN=2 + MAGMOM)")
+                print("  [Enter] Cancel")
+                sub = ask("Choose: ").strip().lower()
+                # setting names as keys, as in the mode menu; the old letters
+                # (o = off, n = on) are still accepted
+                new_mag = {
+                    "a": "auto", "auto": "auto",
+                    "off": "off", "o": "off",
+                    "on": "on", "n": "on",
+                }.get(sub)
+                if new_mag:
+                    magnetism.set_magnetism(new_mag)
+                    print(
+                        f"Magnetism treatment set to "
+                        f"{magnetism.MAGNETISM_NAMES[new_mag]} ({new_mag}). "
+                        "Applies to INCARs generated from now on."
+                    )
+                pause()
+            elif choice == "p":
+                potential_menu()
+                pause()
+            elif choice == "v":
+                # flip verbosity via the single control point; this also (un)mutes
+                # the benign ase/pymatgen CIF warnings
+                output.set_silent(not output.is_silent())
+                new_state = "silent" if output.is_silent() else "verbose"
+                print(f"Output is now {new_state}.")
+                pause()
+            elif choice == "q":
+                print("Exiting program.")
+                break
+            else:
+                print("ERROR: Invalid selection in main menu.")
+                pause()
 
 
 # Run the full menu system
+def _seed_pot_overrides():
+    """Apply the config's pot_overrides before the first menu is drawn, so the
+    main menu's hand-picked count is right; pause if there is a problem to
+    read before the screen is cleared."""
+    try:
+        config = get_config()
+    except Exception:
+        # unregistered host: reported when a job script is first written
+        return
+    if config and potcar_select.load_config_overrides(config):
+        pause()
+
+
 def main():
-    main_menu()
+    try:
+        _seed_pot_overrides()
+        main_menu()
+    except KeyboardInterrupt:
+        # Ctrl+C: at a question anywhere in the menus (prompts.Quit, after the
+        # current option's changes were reversed), or while an option was
+        # running - either way, leave without a traceback
+        print("\nExiting program.")

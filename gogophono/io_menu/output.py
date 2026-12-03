@@ -14,9 +14,14 @@ from inside the loop (via ``print`` or :func:`say`) is routed through
 """
 
 import contextlib
+import os
 import sys
 import warnings
 from tqdm import tqdm
+
+_GREEN = "\033[32m"
+_RESET = "\033[0m"
+_windows_console_ready = False
 
 # Module-level verbosity flag. False => informational output is shown.
 _silent = False
@@ -76,6 +81,71 @@ def say(*args, silent=None, **kwargs):
         silent = _silent
     if not silent:
         print(*args, **kwargs)
+
+
+def _colour_enabled():
+    """ANSI colour only on a real terminal, and never when NO_COLOR is set, so
+    log files and piped output stay plain text."""
+    global _windows_console_ready
+    if os.environ.get("NO_COLOR"):
+        return False
+    isatty = getattr(sys.stdout, "isatty", None)
+    if not (isatty and isatty()):
+        return False
+    if os.name == "nt" and not _windows_console_ready:
+        # older Windows consoles print the escape codes literally unless VT
+        # processing is switched on; colorama (a tqdm dependency on Windows)
+        # does that
+        try:
+            import colorama
+
+            colorama.just_fix_windows_console()
+        except (ImportError, AttributeError):
+            pass
+        _windows_console_ready = True
+    return True
+
+
+def ok(message):
+    """Print a positive confirmation (a check that passed) in green.
+
+    Some terminals show everything written to stderr in red, and messages
+    printed during a batch go to stderr so they stay above the progress bar
+    (see :func:`progress`). An explicit colour keeps a passed check from
+    reading as a warning there.
+    """
+    if _colour_enabled():
+        message = f"{_GREEN}{message}{_RESET}"
+    print(message)
+
+
+# Long explanation lines are wrapped to the terminal, but no wider than this:
+# beyond ~100 columns a paragraph gets hard to read in a wide window.
+_MAX_WRAP = 100
+
+
+def wrap(text, first="", rest=None):
+    """``text`` wrapped to the terminal width, ready to print.
+
+    ``first`` starts the first line (e.g. ``"  - "`` for a bullet); the others
+    start with ``rest``, by default spaces as wide as ``first``, so a bullet's
+    continuation lines sit under its text instead of back at the margin. Words
+    are never split, so a long path overflows rather than breaking.
+    """
+    import shutil
+    import textwrap
+
+    if rest is None:
+        rest = " " * len(first)
+    width = min(shutil.get_terminal_size((_MAX_WRAP, 24)).columns - 1, _MAX_WRAP)
+    return textwrap.fill(
+        text,
+        width=max(width, len(first) + 30),
+        initial_indent=first,
+        subsequent_indent=rest,
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
 
 
 class _TqdmProxy:

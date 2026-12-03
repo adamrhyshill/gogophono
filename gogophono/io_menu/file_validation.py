@@ -3,16 +3,16 @@ import os
 import re
 import string
 from pathlib import Path
-from prompt_toolkit import prompt
 from prompt_toolkit.completion import PathCompleter
 from gogophono.io_menu.output import say
+from gogophono.io_menu.prompts import ask
 
 
-# completer to find file path
+# completer to find file path (Esc cancels, like every other question)
 def get_file_path(prompt_str):
     print(f"File path for {prompt_str} : \n")
     completer = PathCompleter()
-    path = prompt("Enter file path: ", completer=completer)
+    path = ask("Enter file path: ", completer=completer)
     return Path(path).absolute()
 
 

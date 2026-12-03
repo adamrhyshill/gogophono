@@ -390,6 +390,185 @@ class CifConvertBatchTests(unittest.TestCase):
         # no nested foo/foo folder from reprocessing a stray copied cif
         self.assertFalse((self.tmp / "foo" / "foo").exists())
 
+    def test_failure_line_names_message_less_exception(self):
+        # a bare StopIteration (what ase.io.read raises for a CIF with no atom
+        # sites) has an empty str(); the ERROR line must still say what happened
+        _write(self.tmp / "bad.cif")
+        printed = []
+        with mock.patch.object(
+            common_file_conversion, "conversion", side_effect=StopIteration()
+        ), mock.patch("builtins.print", lambda *a, **k: printed.append(" ".join(map(str, a)))):
+            cif_convert_batch(self.tmp)
+
+        errors = [line for line in printed if line.startswith("ERROR processing")]
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].endswith(": StopIteration"), errors[0])
+
+    def test_already_converted_cif_is_left_alone(self):
+        _write(self.tmp / "foo.cif")
+        _write(self.tmp / "foo" / "POSCAR", "original")
+        cif_convert_batch(self.tmp)
+        self.assertEqual((self.tmp / "foo" / "POSCAR").read_text(), "original")
+
+    def _run_capturing(self):
+        printed = []
+        with mock.patch(
+            "builtins.print",
+            lambda *a, **k: printed.append(" ".join(map(str, a))),
+        ):
+            cif_convert_batch(self.tmp)
+        return printed
+
+    def test_cif_named_after_its_folder_is_converted_in_place(self):
+        cif = _write(self.tmp / "MgO" / "MgO.cif")
+        cif_convert_batch(self.tmp)
+        self.assertTrue((self.tmp / "MgO" / "POSCAR").exists())
+        self.assertFalse((self.tmp / "MgO" / "MgO").exists())
+        # the user's own file is kept
+        self.assertTrue(cif.exists())
+
+    def test_cif_beside_a_poscar_is_warned_about_and_not_converted(self):
+        _write(self.tmp / "MgO" / "POSCAR")
+        _write(self.tmp / "MgO" / "mgo_exp.cif")
+        printed = self._run_capturing()
+        self.assertFalse((self.tmp / "MgO" / "mgo_exp").exists())
+        warnings_ = [line for line in printed if line.startswith("WARNING")]
+        self.assertEqual(len(warnings_), 1)
+        self.assertIn("mgo_exp.cif", warnings_[0])
+
+    def test_cif_in_a_stage_folder_is_ignored(self):
+        _write(self.tmp / "MgO" / "1_structure_optimisation" / "relaxed.cif")
+        cif_convert_batch(self.tmp)
+        self.assertFalse(
+            (self.tmp / "MgO" / "1_structure_optimisation" / "relaxed").exists()
+        )
+
+    def test_broken_cif_gets_no_folder(self):
+        _write(self.tmp / "good.cif")
+        _write(self.tmp / "broken.cif")
+
+        def conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
+            if Path(file_path).stem == "broken":
+                raise ValueError("No structure found in the input file.")
+            _write(Path(file_path).with_name("POSCAR"))
+
+        with mock.patch.object(common_file_conversion, "conversion", conversion):
+            cif_convert_batch(self.tmp)
+
+        self.assertTrue((self.tmp / "good" / "POSCAR").exists())
+        # nothing for later steps to find, and the original is untouched
+        self.assertFalse((self.tmp / "broken").exists())
+        self.assertTrue((self.tmp / "broken.cif").exists())
+
+    def test_conversion_that_skips_without_raising_gets_no_folder(self):
+        # cif_convert prints "Skipping file" and returns without a POSCAR
+        _write(self.tmp / "broken.cif")
+        with mock.patch.object(
+            common_file_conversion, "conversion", lambda **kwargs: None
+        ):
+            cif_convert_batch(self.tmp)
+        self.assertFalse((self.tmp / "broken").exists())
+
+    def test_stale_folder_from_older_run_is_cleared(self):
+        # older versions left the failed copy behind in its own folder
+        _write(self.tmp / "broken.cif")
+        _write(self.tmp / "broken" / "broken.cif")
+        with mock.patch.object(
+            common_file_conversion, "conversion", side_effect=ValueError("bad")
+        ):
+            cif_convert_batch(self.tmp)
+        self.assertFalse((self.tmp / "broken").exists())
+
+    def test_failed_reconversion_keeps_folder_with_other_files(self):
+        _write(self.tmp / "foo.cif")
+        _write(self.tmp / "foo" / "0_convergence_test" / "INCAR")
+        with mock.patch.object(
+            common_file_conversion, "conversion", side_effect=ValueError("bad")
+        ):
+            cif_convert_batch(self.tmp)
+        self.assertTrue((self.tmp / "foo" / "0_convergence_test" / "INCAR").exists())
+        self.assertFalse((self.tmp / "foo" / "foo.cif").exists())
+
+
+class StartingPoscarsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_only_new_structures_are_picked(self):
+        new = _write(self.tmp / "new" / "POSCAR")
+        loose = _write(self.tmp / "POSCAR_extra")
+        # a structure already set up, with POSCARs throughout its stages
+        done = self.tmp / "done"
+        _write(done / "POSCAR")
+        _write(done / "0_convergence_test" / "POSCAR")
+        _write(done / "1_structure_optimisation" / "POSCAR.Opt")
+        _write(done / "1A_structure_optimisation" / "POSCAR")
+        _write(done / "2_phonopy_calcs" / "SPOSCAR")
+        _write(done / "2_phonopy_calcs" / "POSCAR-001")
+        _write(done / "3_phono3py_calcs" / "POSCAR-00001")
+        _write(done / "qha_calcs" / "v_0.98" / "POSCAR")
+        # stage folders are skipped even when the structure folder is not
+        # (yet) set up, e.g. phonons run straight from a POSCAR
+        _write(self.tmp / "direct" / "2_phonopy_calcs" / "POSCAR")
+
+        self.assertEqual(
+            workflow.starting_poscars(self.tmp), sorted([new, loose])
+        )
+
+    def test_folder_with_two_poscars_is_left_out_with_a_warning(self):
+        good = _write(self.tmp / "Si" / "POSCAR")
+        _write(self.tmp / "MgO" / "POSCAR")
+        _write(self.tmp / "MgO" / "POSCAR_2")
+        printed = []
+        with mock.patch(
+            "builtins.print",
+            lambda *a, **k: printed.append(" ".join(map(str, a))),
+        ):
+            found = workflow.starting_poscars(self.tmp, warn=True)
+        self.assertEqual(found, [good])
+        warnings_ = [line for line in printed if line.startswith("WARNING")]
+        self.assertEqual(len(warnings_), 1)
+        self.assertIn("POSCAR, POSCAR_2", warnings_[0])
+
+    def test_user_folder_names_with_numbers_are_kept(self):
+        poscar = _write(self.tmp / "01_oxides" / "MgO" / "POSCAR")
+        self.assertEqual(workflow.starting_poscars(self.tmp), [poscar])
+
+
+class DescribeExcTests(unittest.TestCase):
+    def test_message_less_exception_gives_type_name(self):
+        self.assertEqual(workflow._describe_exc(StopIteration()), "StopIteration")
+
+    def test_message_is_prefixed_with_type(self):
+        self.assertEqual(
+            workflow._describe_exc(KeyError("pot_dir")), "KeyError: 'pot_dir'"
+        )
+
+
+@unittest.skipIf(
+    isinstance(sys.modules.get("ase"), mock.MagicMock),
+    "needs the real ase exception classes",
+)
+class BatchReadErrorTests(unittest.TestCase):
+    def _read_with(self, exc):
+        with mock.patch.object(common_file_conversion.io, "read", side_effect=exc):
+            return common_file_conversion.path_find_and_read(
+                batch=True, file_path="x.cif"
+            )
+
+    def test_empty_structure_file_raises_readable_error(self):
+        with self.assertRaisesRegex(ValueError, "No structure found"):
+            self._read_with(StopIteration())
+
+    def test_unknown_format_is_caught_not_leaked(self):
+        # UnknownFileTypeError is not a ValueError; it used to escape the
+        # 'except A and B' clause, which only ever caught B
+        from ase.io.formats import UnknownFileTypeError
+
+        with self.assertRaisesRegex(ValueError, "Unsupported file format"):
+            self._read_with(UnknownFileTypeError("xyz?"))
+
 
 class HydrogenTidyTests(unittest.TestCase):
     """Orchestration tests for the missing-hydrogen warning / tidy features.

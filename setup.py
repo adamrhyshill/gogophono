@@ -8,6 +8,7 @@ setup(
     package_data={
         "gogophono": [
             "workflow_config.yaml",
+            "data/*.txt",
             "templates/*.sub",
             "templates/job_scripts/*",
             "templates/python_jobs/*.py",
@@ -33,7 +34,9 @@ setup(
         "openbabel-wheel",
         "art",
         "PyYAML",
+        "ruamel.yaml",
         "phonopy",
+        "phono3py",
         "seekpath",
     ],
     author="Adam Hill",

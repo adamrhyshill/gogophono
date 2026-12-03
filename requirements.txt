@@ -1,0 +1,18 @@
+# Runtime dependencies - keep in sync with install_requires in setup.py.
+# The usual install is `pip install -e .`, which reads setup.py directly.
+ase
+tqdm
+pymatgen
+numpy
+pandas>=1.3.0
+matplotlib
+prompt_toolkit
+importlib_resources
+chmpy
+openbabel-wheel
+art
+PyYAML
+ruamel.yaml
+phonopy
+phono3py
+seekpath

@@ -6,5 +6,5 @@ build/
 dist/
 *.egg
 
-# Local 16 GB SrTiO3 reference run (not for the repo)
+# Full manual example run (SrTiO3) - several GB of VASP/phono3py output
 gogophono/examples/full_manual_example/

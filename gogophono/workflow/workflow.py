@@ -4,15 +4,20 @@ from gogophono.tools.file_search import find_files
 from gogophono.convergence import conv_process
 from gogophono.optimisation import opt_process
 from gogophono.phonopy_calcs import phonopy_process
+from gogophono.phono3py_calcs import phono3py_process
 from gogophono.io_menu.file_validation import (
     validate_conv_dir,
     validate_opt_dir,
     find_opt_final,
 )
-from gogophono.io_menu.output import say, progress
+from gogophono.io_menu.output import say, progress, wrap
 from gogophono.tools import housekeeping
+from gogophono.tools import submission
+from gogophono.tools import supersede
 import gogophono.tools.vasp_parse as vp
 import csv
+import json
+import re
 import os
 import shutil
 
@@ -24,6 +29,86 @@ GAS_DIR_NAME = "Gas_mols"
 
 # the phonopy calculation folder that sits alongside each optimisation folder
 PHON_DIR_NAME = "2_phonopy_calcs"
+# the phono3py folder, alongside it
+PHON3PY_DIR_NAME = phonopy_process.PHON3PY_DIR_NAME
+
+CONV_DIR_NAME = "0_convergence_test"
+# folders gogophono creates inside a structure folder. POSCARs below them are
+# a stage's inputs or outputs (POSCAR.Opt, SPOSCAR, POSCAR-001, ...), never a
+# new structure to converge.
+_STAGE_DIR_NAMES = {
+    CONV_DIR_NAME,
+    phonopy_process.OPT_DIR_NAME,
+    PHON_DIR_NAME,
+    PHON3PY_DIR_NAME,
+    phonopy_process.AMSET_DIR_NAME,
+    phonopy_process.QHA_DIR_NAME,
+    phonopy_process.LEGACY_QHA_DIR_NAME,
+    phonopy_process.ANALYSIS_DIR_NAME,
+    GAS_DIR_NAME,
+}
+# reoptimisation folders: 1A_..., 1B_...
+_REOPT_DIR = re.compile(r"^1[A-Z]+_")
+
+
+def _is_stage_dir(name):
+    return name in _STAGE_DIR_NAMES or bool(_REOPT_DIR.match(name))
+
+
+def _search_root(parent_dir):
+    root = Path(parent_dir)
+    return root.parent if root.is_file() else root
+
+
+def _in_stage_folder(path, root):
+    """True if ``path`` sits inside a gogophono stage folder below ``root``."""
+    return any(_is_stage_dir(name) for name in path.relative_to(root).parts[:-1])
+
+
+def _is_solid_poscar(path):
+    # the same rule find_files(..., "poscar") uses: POSCAR, POSCAR_1, ... but
+    # not the gas-phase ".poscar" files
+    return (
+        path.is_file()
+        and "POSCAR" in path.name
+        and path.suffix.lower() != ".poscar"
+    )
+
+
+def starting_poscars(parent_dir, warn=False):
+    """POSCARs under ``parent_dir`` that still need a convergence test.
+
+    Leaves out every POSCAR inside a stage folder, and structures whose folder
+    already has a ``0_convergence_test`` (set up on an earlier pass), so a
+    folder can be re-scanned at any point in the workflow without resubmitting
+    anything.
+
+    A folder holding more than one POSCAR is left out too: the convergence
+    test goes in ``<folder>/0_convergence_test``, so a second structure would
+    overwrite the first. With ``warn`` each such folder is reported.
+    """
+    root = _search_root(parent_dir)
+    by_folder = {}
+    for poscar in find_files(root, "poscar"):
+        if _in_stage_folder(poscar, root):
+            continue
+        if (poscar.parent / CONV_DIR_NAME).exists():
+            continue
+        by_folder.setdefault(poscar.parent, []).append(poscar)
+
+    starting = []
+    for folder, poscars in sorted(by_folder.items()):
+        if len(poscars) == 1:
+            starting.extend(poscars)
+        elif warn:
+            names = ", ".join(sorted(p.name for p in poscars))
+            print(
+                f"WARNING: {folder} holds {len(poscars)} POSCARs ({names}). "
+                "They would share one 0_convergence_test and overwrite each "
+                "other, so none of them is set up. Give each structure its "
+                "own folder."
+            )
+    return sorted(starting)
 
 # find_files is re-exported here so existing ``workflow.find_files`` references
 # keep working; it lives in tools.file_search to avoid a circular import with
@@ -31,50 +116,129 @@ PHON_DIR_NAME = "2_phonopy_calcs"
 __all__ = ["find_files"]
 
 
+def _describe_exc(exc):
+    """``Type: message`` for a batch ERROR line, never blank.
+
+    ``str(exc)`` alone is empty for message-less exceptions (a bare
+    StopIteration from ase.io.read, an AssertionError) and only the key for a
+    KeyError, which left the per-structure ERROR lines unreadable.
+    """
+    message = str(exc)
+    name = type(exc).__name__
+    return f"{name}: {message}" if message else name
+
+
 def cif_convert_batch(CIF_dir):
+    """Convert every new CIF under ``CIF_dir`` into a structure folder + POSCAR.
+
+    Returns what this call created - each new structure folder, or the POSCAR
+    written into an existing one - so the menu can remove them again if the
+    user cancels before anything is submitted.
+    """
     # search for cifs
     say("scanning all CIFs")
-    file_list = find_files(CIF_dir, "cif")
+    root = _search_root(CIF_dir)
+    file_list = find_files(root, "cif")
+    created = []
     if not file_list:
-        return
+        return created
 
-    success, failed = 0, 0
-    for src in progress(file_list):
-        # skip copies made on a previous run: those already live inside a
-        # folder named after the cif, so re-scanning would nest them further
-        if src.parent.name == src.stem:
+    success = already = 0
+    skipped = []
+    for src in progress(sorted(file_list)):
+        # a CIF a stage wrote or the user dropped into a stage folder is not a
+        # new structure; and one removed earlier in this pass (a stale copy
+        # cleared below) is gone
+        if _in_stage_folder(src, root) or not src.exists():
             continue
+        # a CIF already in a folder named after it (MgO/MgO.cif) is converted
+        # in place; any other CIF gets its own folder beside it, so CIFs with
+        # the same name in different subfolders don't collide
+        in_place = src.parent.name == src.stem
+        if in_place and (src.parent.parent / src.name).exists():
+            # a copy an older version left behind beside the original, which
+            # sits one level up and is handled there
+            continue
+        dir_path = src.parent if in_place else src.parent / src.stem
+        # converted on an earlier pass: leave its POSCAR (and any runs built
+        # on it) alone, so the folder can be re-scanned at any stage
+        if (dir_path / "POSCAR").exists():
+            already += 1
+            continue
+        if not in_place:
+            # a CIF beside a POSCAR is ambiguous: converting it would add a
+            # second structure inside the first one's folder
+            beside = sorted(
+                p.name for p in src.parent.iterdir() if _is_solid_poscar(p)
+            )
+            if beside:
+                print(
+                    f"WARNING: {src} sits next to {', '.join(beside)}, so it "
+                    f"would become a second structure in {dir_path}. Not "
+                    "converted - move it to its own folder (or remove it if "
+                    "the POSCAR is the structure you want)."
+                )
+                continue
         say(f"Running path {src}")
+        # path to copy cif into its own folder
+        dest_name = dir_path / src.name
+        new_dir = not dir_path.exists()
         try:
-            # structure folder sits next to the source cif so cifs with the
-            # same name in different subfolders don't collide
-            dir_path = src.parent / src.stem
-            # path to copy cif into its own folder
-            dest_name = dir_path / src.name
-            # make folder
             os.makedirs(dir_path, exist_ok=True)
             # copy the cif that was actually found (not a reconstructed path)
-            shutil.copy(src, dest_name)
+            if not in_place:
+                shutil.copy(src, dest_name)
             common_file_conversion.conversion(
                 batch=True, file_path=dest_name, fmt_in="cif", fmt_out="vasp"
             )
-            # remove the copied cif now the POSCAR has been generated, so a
-            # rerun doesn't find a stray cif in the subfolder and process it a
-            # second time (the original in the parent directory is untouched).
-            # If the conversion above raised, this is skipped and the copy is
-            # left for the rerun guard to skip instead.
-            dest_name.unlink(missing_ok=True)
+            # cif_convert reports an unreadable cif and returns without a
+            # POSCAR rather than raising, so check for the output itself
+            if not (dir_path / "POSCAR").exists():
+                raise ValueError("no POSCAR was produced from the CIF")
             success += 1
+            created.append(dir_path if new_dir else dir_path / "POSCAR")
         except Exception as exc:
-            failed += 1
-            print(f"ERROR processing {src}: {exc}")
-    say(f"CIF conversion complete: {success} succeeded, {failed} failed.")
+            skipped.append(src.name)
+            print(f"ERROR processing {src}: {_describe_exc(exc)}")
+            print(
+                f"  Skipped {src.name}: no POSCAR made, so the later batch "
+                "steps will not pick it up."
+            )
+        finally:
+            # remove the copied cif either way, so a rerun doesn't find a
+            # stray cif in the subfolder (the original is untouched); then
+            # drop the folder if that leaves it empty - a cif that failed to
+            # convert gets no folder, and a stale one from an older run that
+            # kept the failed copy is cleared. A folder that holds anything
+            # else (a POSCAR, earlier calculations) is never removed. A cif
+            # converted in place is the user's own file and is kept.
+            if not in_place:
+                dest_name.unlink(missing_ok=True)
+                if dir_path.is_dir() and not any(dir_path.iterdir()):
+                    dir_path.rmdir()
+    say(
+        f"CIF conversion complete: {success} converted, {already} already "
+        f"converted, {len(skipped)} failed."
+    )
+    if skipped:
+        print(
+            f"Skipped (unreadable, left out of later steps): {', '.join(skipped)}"
+        )
+    return created
 
 
-def POSCAR_convert_batch(POSCAR_dir, resources):
-    # search for POSCARS
+def POSCAR_convert_batch(POSCAR_dir, resources, poscars=None):
+    """Set up and submit a convergence test for each new structure.
+
+    ``poscars`` is a list already found by :func:`starting_poscars` (so a
+    caller that scanned first doesn't scan, and warn, twice); otherwise the
+    folder is scanned here.
+    """
     say("Scanning for POSCARs")
-    file_list = find_files(POSCAR_dir, "poscar")
+    # only structures not yet set up - never POSCARs inside stage folders
+    file_list = (
+        poscars if poscars is not None else starting_poscars(POSCAR_dir, warn=True)
+    )
     if not file_list:
         return
     say("Setting up convergence folders")
@@ -86,7 +250,7 @@ def POSCAR_convert_batch(POSCAR_dir, resources):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {poscar_path}: {exc}")
+            print(f"ERROR processing {poscar_path}: {_describe_exc(exc)}")
     print(f"Convergence setup complete: {success} succeeded, {failed} failed.")
 
 
@@ -111,17 +275,20 @@ def batch_convergence_param_calc(parent_dir, safe_mode, threshold_cut, threshold
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {conv_file_path}: {exc}")
+            print(f"ERROR processing {conv_file_path}: {_describe_exc(exc)}")
     print(f"Convergence processing complete: {success} succeeded, {failed} failed.")
 
 
 def batch_optimise_calc(parent_dir, override, conv_values, resources):
     say("Running batch optimisation calculation")
-    conv_file_list = find_files(parent_dir, "converge_full")
+    # processed convergence tests, and structures that inherited their parent's
+    # converged settings (soft-mode distortions)
+    conv_file_list = find_files(parent_dir, "converge_ready")
     if not conv_file_list:
         return
     say("Setting up optimisation simulations")
     success, failed, skipped = 0, 0, 0
+    done, queued = [], []
     for conv_file_path in progress(conv_file_list):
         conv_file_path = Path(conv_file_path)
         say(f"Running path {conv_file_path}")
@@ -131,6 +298,14 @@ def batch_optimise_calc(parent_dir, override, conv_values, resources):
         if not validate_conv_dir(conv_parent):
             skipped += 1
             print(f"NO CONVERGENCE DATA FOR {conv_file_path}! SKIPPING FILE")
+            continue
+        # a re-run of this step (e.g. after new structures were added) must not
+        # queue the existing ones again
+        if _skip_existing_optimisation(
+            conv_parent.parent / "1_structure_optimisation",
+            conv_parent.parent.name, done, queued,
+        ):
+            skipped += 1
             continue
 
         try:
@@ -149,11 +324,137 @@ def batch_optimise_calc(parent_dir, override, conv_values, resources):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {conv_file_path}: {exc}")
+            print(f"ERROR processing {conv_file_path}: {_describe_exc(exc)}")
     print(
         f"Optimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing_optimisations(done, queued)
+
+
+def _skip_existing_optimisation(opt_folder, name, done, queued):
+    """True (and noted in ``done`` / ``queued``) when ``opt_folder``'s
+    optimisation is finished or already in the queue; see
+    :func:`opt_process.optimisation_state`. A folder that was set up but never
+    submitted is redone."""
+    return _skip_existing(
+        opt_process.optimisation_state(opt_folder), name, "optimisation",
+        opt_folder, done, queued,
+    )
+
+
+def _skip_existing(state, name, what, folder, done, queued):
+    """Whether a batch step should leave a structure alone, given its stage
+    ``state`` (see :func:`gogophono.tools.submission.job_state`).
+
+    Finished and submitted ones are skipped (noted in ``done`` / ``queued``, for
+    :func:`_report_existing`); a stage that was only prepared - a dry run or a
+    refused submission - is redone. Job scripts with no submission record and no
+    output (queued before submissions were recorded) are skipped with a note,
+    rather than risk queueing the same work twice.
+    """
+    if state == "complete":
+        done.append(name)
+        return True
+    if state == "submitted":
+        queued.append(name)
+        return True
+    if state == "unknown":
+        print(
+            f"{name}: a {what} job script exists but there is no record of its "
+            "submission and no output yet - it may still be queued. SKIPPING. If "
+            f"it was never submitted, delete {folder} and re-run this step."
+        )
+        queued.append(name)
+        return True
+    if state == "prepared":
+        say(f"{name}: {what} set up but never submitted - redoing")
+    return False
+
+
+def _report_existing(done, queued, done_text="Already finished"):
+    """Name the structures a batch step left alone, and why."""
+    if done:
+        print(f"  {done_text} (left alone): {', '.join(sorted(done))}")
+    if queued:
+        print(
+            f"  Already submitted - queued, running or stopped (left alone): "
+            f"{', '.join(sorted(queued))}. To redo one, delete its folder for this "
+            "stage and re-run."
+        )
+
+
+def _report_existing_optimisations(done, queued):
+    """Name the structures a batch optimisation left alone, and why."""
+    if done:
+        print(f"  Already optimised (left alone): {', '.join(sorted(done))}")
+    if queued:
+        print(
+            f"  Already submitted - queued, running or stopped (left alone): "
+            f"{', '.join(sorted(queued))}. A stopped one is restarted with Batch "
+            "optimisation -> 5. Restart stalled optimisations, not here."
+        )
+
+
+def _phonopy_forces_state(struct_dir):
+    """Stage state of a structure's harmonic force calculations."""
+    phon = Path(struct_dir) / PHON_DIR_NAME
+    return submission.job_state(
+        phon,
+        "phonopy_forces_VASP*.sub",
+        done=(phon / "FORCE_SETS").is_file(),
+        has_output=phon.is_dir() and any(d.is_dir() for d in phon.glob("disp-*")),
+    )
+
+
+def _born_state(struct_dir):
+    """Stage state of a structure's dielectric / Born-charge calculation."""
+    phon = Path(struct_dir) / PHON_DIR_NAME
+    born = phon / "born_calc"
+    return submission.job_state(
+        born,
+        "phonopy_born_VASP.sub",
+        done=(phon / "BORN").is_file(),
+        has_output=(born / "vasprun.xml").is_file() or (born / "OUTCAR").is_file(),
+    )
+
+
+def _qha_volumes_state(qha_folder):
+    """Stage state of a structure's QHA volume calculations."""
+    vols = [d for d in Path(qha_folder).glob("vol_*") if d.is_dir()]
+    started = any(
+        (v / "OUTCAR").is_file() or (v / "vasprun.xml").is_file()
+        or any(v.glob("Opt-*"))
+        for v in vols
+    )
+    return submission.job_state(qha_folder, "vol_*/qha_vol_VASP.sub", has_output=started)
+
+
+def _qha_phonons_state(qha_folder):
+    """Stage state of a structure's QHA phonon force calculations."""
+    started = any(d.is_dir() for d in Path(qha_folder).glob("vol_*/phonon/disp-*"))
+    return submission.job_state(
+        qha_folder, "vol_*/phonon/qha_forces_VASP*.sub", has_output=started
+    )
+
+
+def _force_constants_current(struct_dir):
+    """True when FORCE_SETS and the force constants are already built from the
+    current displacements and forces (nothing newer to read)."""
+    phon = Path(struct_dir) / PHON_DIR_NAME
+    force_sets = phon / "FORCE_SETS"
+    if not (force_sets.is_file() and (phon / "force_constants.hdf5").is_file()):
+        return False
+    inputs = [phon / "phonopy_disp.yaml", *phon.glob("disp-*/vasprun.xml")]
+    newest = max((p.stat().st_mtime for p in inputs if p.is_file()), default=0.0)
+    return force_sets.stat().st_mtime >= newest
+
+
+def _born_current(struct_dir):
+    """True when the BORN file is already built from the current dielectric run."""
+    phon = Path(struct_dir) / PHON_DIR_NAME
+    born, run = phon / "BORN", phon / "born_calc" / "vasprun.xml"
+    return born.is_file() and born.stat().st_mtime >= run.stat().st_mtime
 
 
 def batch_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resources):
@@ -173,16 +474,19 @@ def batch_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resources
             print(f"NO OPTIMISATION DATA FOR {opt_path}! SKIPPING FILE")
             continue
         try:
-            opt_process.reopt_setup(
+            # False: its latest stage has not finished (reopt_setup says so)
+            if opt_process.reopt_setup(
                 opt_path,
                 incar_tag_change,
                 incar_value_change,
                 resources,
-            )
+            ) is False:
+                skipped += 1
+                continue
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {opt_path}: {exc}")
+            print(f"ERROR processing {opt_path}: {_describe_exc(exc)}")
     print(
         f"Reoptimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -220,16 +524,19 @@ def batch_gas_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resou
             print(f"NO OPTIMISATION DATA FOR {opt_path}! SKIPPING")
             continue
         try:
-            opt_process.reopt_setup(
+            # False: its latest stage has not finished (reopt_setup says so)
+            if opt_process.reopt_setup(
                 opt_path,
                 incar_tag_change,
                 incar_value_change,
                 resources,
-            )
+            ) is False:
+                skipped += 1
+                continue
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {opt_path}: {exc}")
+            print(f"ERROR processing {opt_path}: {_describe_exc(exc)}")
     print(
         f"Gas reoptimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -243,6 +550,7 @@ def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
         return
     say("Setting up gas optimisation simulations")
     success, failed, skipped = 0, 0, 0
+    done, queued = [], []
     for gas_file_path in progress(gas_file_list):
         gas_file_path = Path(gas_file_path)
         say(f"Running path {gas_file_path}")
@@ -278,6 +586,15 @@ def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
                 )
                 continue
 
+        # the folder opt_gas_setup writes; leave finished / queued ones alone
+        gas_opt = (
+            Path(conv_parent).parent / GAS_DIR_NAME
+            / f"1_{gas_file_path.stem}_optimisation"
+        )
+        if _skip_existing_optimisation(gas_opt, gas_file_path.stem, done, queued):
+            skipped += 1
+            continue
+
         try:
             opt_process.opt_gas_setup(
                 gas_file_path,
@@ -288,14 +605,422 @@ def batch_gas_optimise_calc(parent_dir, override, conv_values, resources):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {gas_file_path}: {exc}")
+            print(f"ERROR processing {gas_file_path}: {_describe_exc(exc)}")
     print(
         f"Gas optimisation setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing_optimisations(done, queued)
 
 
-def _optimised_structure_dirs(parent_dir):
+# ---------------------------------------------------------------------------
+# Batch recovery and diagnostics of optimisations
+# ---------------------------------------------------------------------------
+
+# "<label>_<stem>_optimisation": stem "structure" for a crystal, the molecule
+# name for a gas-phase conformer (Gas_mols/1_<mol>_optimisation)
+_OPT_FOLDER = re.compile(r"^(\d+[A-Za-z]?)_(.+)_optimisation$")
+
+
+def latest_optimisations(parent_dir):
+    """The newest optimisation folder of every structure and gas molecule.
+
+    Optimisation folders are grouped by the folder holding them and their stem,
+    and the highest label of each group is kept - the stage a reoptimisation or
+    a restart would build on next. Folders inside other stage folders (phonopy,
+    QHA, ...) are not structures' optimisations and are left out.
+    """
+    root = _search_root(parent_dir)
+    groups = {}
+    for opt_dir in root.rglob("*_optimisation"):
+        match = _OPT_FOLDER.match(opt_dir.name)
+        if not match or not opt_dir.is_dir():
+            continue
+        above = opt_dir.relative_to(root).parts[:-1]
+        if any(_is_stage_dir(p) and p != GAS_DIR_NAME for p in above):
+            continue
+        groups.setdefault((opt_dir.parent, match.group(2)), []).append(
+            (match.group(1), opt_dir)
+        )
+    from gogophono.io_menu.file_validation import max_label
+
+    latest = []
+    for members in groups.values():
+        top = max_label([label for label, _ in members])
+        latest.extend(d for label, d in members if label == top)
+    return sorted(latest)
+
+
+def opt_display_name(opt_dir):
+    """A short name for an optimisation folder: the structure, or "<parent> gas: <mol>"."""
+    opt_dir = Path(opt_dir)
+    if opt_dir.parent.name == GAS_DIR_NAME:
+        match = _OPT_FOLDER.match(opt_dir.name)
+        mol = match.group(2) if match else opt_dir.name
+        return f"{opt_dir.parent.parent.name} gas: {mol}"
+    return opt_dir.parent.name
+
+
+def _ago(seconds):
+    """'40 min', '5 h', '3 d' - how long ago, roughly."""
+    minutes = seconds / 60
+    if minutes < 90:
+        return f"{max(minutes, 0):.0f} min"
+    if minutes < 48 * 60:
+        return f"{minutes / 60:.0f} h"
+    return f"{minutes / 1440:.0f} d"
+
+
+def _last_output_age(opt_dir):
+    """Seconds since anything in the optimisation's newest cycle last changed."""
+    import time
+
+    cycles = sorted(Path(opt_dir).glob("Opt-*"))
+    folder = cycles[-1] if cycles else Path(opt_dir)
+    stamps = [p.stat().st_mtime for p in folder.iterdir() if p.is_file()]
+    if not stamps:
+        return None
+    return time.time() - max(stamps)
+
+
+def unfinished_optimisations(parent_dir):
+    """The optimisations a restart could continue, newest stage per structure.
+
+    Each is the newest optimisation of a structure or gas molecule (see
+    :func:`latest_optimisations`) that has no POSCAR.Opt but has written a
+    geometry (a CONTCAR) to continue from. Whether its job has stopped or is
+    still queued or running cannot be told from the files, so each row also
+    carries the status the progress report gives it and how long ago its output
+    last changed - a long-silent one has almost certainly stopped.
+
+    Returns a list of dicts: ``name``, ``opt_dir``, ``status``, ``idle`` (text,
+    e.g. "3 d", or "" when unknown).
+    """
+    from gogophono.workflow import status_report as sr
+
+    rows = []
+    for opt_dir in latest_optimisations(parent_dir):
+        if validate_opt_dir(opt_dir) or opt_process.latest_contcar(opt_dir) is None:
+            continue
+        age = _last_output_age(opt_dir)
+        status = sr.opt_dir_status(opt_dir)
+        # the report says "running" for any unfinished cycle; here that is the
+        # open question, so do not prejudge it
+        if status.startswith("running"):
+            status = "unfinished" + status[len("running"):]
+        rows.append({
+            "name": opt_display_name(opt_dir),
+            "opt_dir": opt_dir,
+            "status": status,
+            "idle": "" if age is None else _ago(age),
+        })
+    return rows
+
+
+def print_unfinished_optimisations(rows):
+    """Print the rows of :func:`unfinished_optimisations` as a numbered table."""
+    width = max(len("structure"), *(len(r["name"]) for r in rows))
+    folder_w = max(len("folder"), *(len(r["opt_dir"].name) for r in rows))
+    print(
+        f"  {'#':>3}  {'structure':<{width}}  {'folder':<{folder_w}}  "
+        f"{'last output':>11}  status"
+    )
+    for i, r in enumerate(rows, 1):
+        idle = f"{r['idle']} ago" if r["idle"] else "?"
+        print(
+            f"  {i:>3}  {r['name']:<{width}}  {r['opt_dir'].name:<{folder_w}}  "
+            f"{idle:>11}  {r['status']}"
+        )
+
+
+def batch_restart_optimisations(opt_dirs, resources):
+    """Continue each optimisation in ``opt_dirs`` from its latest CONTCAR.
+
+    One :func:`opt_process.restart_optimisation` per folder: a new, higher
+    labelled folder seeded with the latest geometry, submitted with
+    ``resources``. Returns the new folders.
+    """
+    made = []
+    failed = 0
+    for opt_dir in progress(opt_dirs):
+        say(f"Restarting {opt_dir}")
+        try:
+            new_dir = opt_process.restart_optimisation(opt_dir, resources)
+        except Exception as exc:
+            print(f"ERROR processing {opt_dir}: {_describe_exc(exc)}")
+            new_dir = None
+        if new_dir is None:
+            failed += 1
+        else:
+            made.append(new_dir)
+    print(
+        f"\nRestart complete: {len(made)} restarted, {failed} could not be "
+        "restarted (reasons above)."
+    )
+    return made
+
+
+RELAXATION_CSV_NAME = "batch_relaxation_check.csv"
+
+
+def _fmt(value, spec):
+    return "" if value is None else format(value, spec)
+
+
+def batch_relaxation_check(parent_dir):
+    """The relaxation sanity check of every optimised structure, as one table.
+
+    For each structure's optimisation (the one later stages use - see
+    :func:`find_opt_final`), the numbers of
+    :func:`opt_process.relaxation_metrics`: residual force against the EDIFFG
+    criterion, net drift, and the volume change POSCAR -> POSCAR.Opt. Problems
+    are flagged in the last column. Runs locally; written to
+    ``batch_relaxation_check.csv``. Returns the rows, or None when no optimised
+    structures were found.
+    """
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        print(f"No completed optimisations found under {parent_dir}.")
+        return None
+
+    rows, any_symmetrised = [], False
+    for struct_dir in progress(struct_dirs):
+        opt_dir = find_opt_final(struct_dir)
+        row = {
+            "structure": struct_dir.name, "folder": opt_dir.name,
+            "max_force": "", "ediffg": "", "forces": "", "drift": "",
+            "drift_type": "", "volume_change_pct": "", "flags": "",
+        }
+        try:
+            m = opt_process.relaxation_metrics(opt_dir)
+        except Exception as exc:
+            print(f"ERROR processing {opt_dir}: {_describe_exc(exc)}")
+            row["flags"] = "could not read"
+            rows.append(row)
+            continue
+        if m is None:
+            row["flags"] = "no OUTCAR"
+            rows.append(row)
+            continue
+        flags = []
+        if m["n_steps"] == -1:
+            flags.append("final cycle unfinished")
+        if m["force_converged"] is False:
+            flags.append("forces NOT CONVERGED")
+        cell = m["cell"]
+        if cell is not None and abs(cell["dv"]) > opt_process.LARGE_VOLUME_CHANGE:
+            flags.append("large volume change")
+        any_symmetrised |= m["drift"] is not None and m["symmetrised"]
+        row.update({
+            "max_force": _fmt(m["max_force"], ".4f"),
+            "ediffg": _fmt(m["ediffg"], ".4f"),
+            "forces": (
+                "" if m["force_converged"] is None
+                else "OK" if m["force_converged"] else "NOT CONV."
+            ),
+            "drift": _fmt(m["drift"], ".4f"),
+            "drift_type": "" if m["drift"] is None else (
+                "sym" if m["symmetrised"] else "raw"
+            ),
+            "volume_change_pct": "" if cell is None else f"{cell['dv']:+.1f}",
+            "flags": ", ".join(flags),
+        })
+        rows.append(row)
+
+    csv_path = Path(parent_dir) / RELAXATION_CSV_NAME
+    with open(csv_path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    columns = [
+        ("structure", "structure", "<"), ("folder", "folder", "<"),
+        ("max_force", "max force", ">"), ("ediffg", "|EDIFFG|", ">"),
+        ("forces", "forces", "<"), ("drift", "drift", ">"),
+        ("drift_type", "", "<"), ("volume_change_pct", "dV %", ">"),
+        ("flags", "flags", "<"),
+    ]
+    _print_table(rows, columns)
+    print("\n(forces in eV/A at the final ionic step; dV: POSCAR -> POSCAR.Opt)")
+    flagged = [r for r in rows if r["flags"]]
+    print(
+        f"\n{len(rows) - len(flagged)} of {len(rows)} look healthy"
+        + (f"; {len(flagged)} flagged." if flagged else ".")
+    )
+    if any(r["forces"] == "NOT CONV." for r in rows):
+        print()
+        print(wrap(
+            "forces NOT CONVERGED: the residual force is above the INCAR's "
+            "EDIFFG criterion, so the geometry is not actually relaxed - "
+            "reoptimise it (option 2) before the phonon stages.",
+        ))
+    if any("large volume change" in r["flags"] for r in rows):
+        print()
+        print(wrap(
+            f"large volume change (>{opt_process.LARGE_VOLUME_CHANGE:g}%): for a "
+            "molecular crystal check the dispersion correction (IVDW) and that the "
+            "cell has not collapsed or expanded unphysically.",
+        ))
+    if any_symmetrised:
+        print()
+        print(wrap(
+            "sym: VASP symmetrised these forces (ISYM unset or > 0), which can "
+            "make the drift look artificially small. Option 7 (unsymmetrised "
+            "drift check) gives the raw drift.",
+        ))
+    print(f"\nFull detail for one structure: Optimisation -> Diagnostics. "
+          f"Written to {csv_path}.")
+    return rows
+
+
+def _print_table(rows, columns):
+    """Print ``rows`` (dicts) as an aligned table; ``columns`` are
+    ``(key, heading, "<" or ">")``."""
+    widths = [
+        max(len(heading), *(len(str(r[key])) for r in rows))
+        for key, heading, _ in columns
+    ]
+
+    def line(values):
+        return "  " + "  ".join(
+            f"{str(v):{align}{w}}"
+            for v, (_, _, align), w in zip(values, columns, widths)
+        ).rstrip()
+
+    print("\n" + line([heading for _, heading, _ in columns]))
+    for r in rows:
+        print(line([r[key] for key, _, _ in columns]))
+
+
+def unsym_overview(parent_dir):
+    """Where the ISYM=0 drift check stands for every optimised structure.
+
+    Returns ``{state: [optimisation folder, ...]}`` with the states of
+    :func:`opt_process.unsym_check_state` ("done", "running", "ready",
+    "unavailable"), for the optimisation each structure carries forward; None
+    when no optimised structures were found. Reads files only.
+    """
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        print(f"No completed optimisations found under {parent_dir}.")
+        return None
+    overview = {"done": [], "running": [], "ready": [], "unavailable": []}
+    for struct_dir in struct_dirs:
+        opt_dir = find_opt_final(struct_dir)
+        overview[opt_process.unsym_check_state(opt_dir)].append(opt_dir)
+    return overview
+
+
+UNSYM_CSV_NAME = "batch_unsym_drift.csv"
+
+
+def batch_unsym_check(parent_dir, overview, resources=None):
+    """Submit the missing ISYM=0 drift checks and tabulate the finished ones.
+
+    ``overview`` comes from :func:`unsym_overview`. With ``resources``, the
+    "ready" structures' checks are set up and submitted
+    (:func:`opt_process.submit_unsym_check`); without, they are left alone. The
+    finished checks are printed as a table of raw against symmetrised drift and
+    written to ``batch_unsym_drift.csv``. Returns the table rows.
+    """
+    if resources is not None and overview["ready"]:
+        submitted = 0
+        for opt_dir in progress(overview["ready"]):
+            say(f"Setting up the unsymmetrised check of {opt_dir}")
+            try:
+                submitted += opt_process.submit_unsym_check(opt_dir, resources)
+            except Exception as exc:
+                print(f"ERROR processing {opt_dir}: {_describe_exc(exc)}")
+        print(
+            f"\nSubmitted {submitted} of {len(overview['ready'])} unsymmetrised "
+            "checks. Run this option again once they finish to read them."
+        )
+
+    rows = []
+    for opt_dir in overview["done"]:
+        res = opt_process.unsym_results(opt_dir) or {}
+        raw, sym = res.get("drift"), res.get("sym_drift")
+        rows.append({
+            "structure": opt_dir.parent.name,
+            "max_force_raw": _fmt(res.get("max_force"), ".4f"),
+            "drift_raw": _fmt(raw, ".4f"),
+            "drift_sym": _fmt(sym, ".4f"),
+            "raw_over_sym": (
+                f"{raw / sym:.1f}" if raw is not None and sym else ""
+            ),
+        })
+    if rows:
+        _print_table(rows, [
+            ("structure", "structure", "<"),
+            ("max_force_raw", "max force (raw)", ">"),
+            ("drift_raw", "drift (raw)", ">"),
+            ("drift_sym", "drift (sym)", ">"),
+            ("raw_over_sym", "raw/sym", ">"),
+        ])
+        print("\n(eV/A; raw: the ISYM=0 static check, sym: the optimisation itself)")
+        print()
+        print(wrap(
+            "A raw drift much larger than the symmetrised one indicates FFT-grid "
+            "/ precision noise - raise PREC/ENCUT or set ADDGRID = .TRUE.",
+        ))
+        csv_path = Path(parent_dir) / UNSYM_CSV_NAME
+        with open(csv_path, "w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"\nWritten to {csv_path}.")
+    elif not overview["running"]:
+        print("\nNo finished unsymmetrised checks to read yet.")
+    if overview["running"]:
+        print(
+            f"\nStill queued or running: "
+            f"{', '.join(d.parent.name for d in overview['running'])}."
+        )
+    if overview["unavailable"]:
+        print(
+            "\nCannot be checked (inputs missing - see Optimisation -> "
+            f"Diagnostics): {', '.join(d.parent.name for d in overview['unavailable'])}."
+        )
+    return rows
+
+
+def batch_plot_trajectories(parent_dir):
+    """Plot the ionic energy trajectory of every structure's newest optimisation.
+
+    Covers crystals and gas molecules, finished or not (an unfinished one is
+    where a trajectory helps most: stalled, or oscillating). Each plot and its
+    CSV go into the optimisation folder (:func:`opt_process.plot_ionic_trajectory`).
+    Returns ``[(optimisation folder, pdf path or None)]``.
+    """
+    import contextlib
+    import io
+
+    opt_dirs = latest_optimisations(parent_dir)
+    if not opt_dirs:
+        print(f"No optimisation folders found under {parent_dir}.")
+        return []
+    results = []
+    for opt_dir in progress(opt_dirs):
+        say(f"Plotting {opt_dir}")
+        # the per-folder report is replaced by the summary below
+        quiet = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(quiet):
+                pdf = opt_process.plot_ionic_trajectory(opt_dir)
+        except Exception as exc:
+            print(f"ERROR processing {opt_dir}: {_describe_exc(exc)}")
+            pdf = None
+        results.append((opt_dir, pdf))
+
+    plotted = [(d, pdf) for d, pdf in results if pdf is not None]
+    print(f"\nPlotted {len(plotted)} of {len(results)} optimisations:")
+    for opt_dir, pdf in results:
+        where = pdf if pdf is not None else "no ionic steps to plot yet"
+        print(f"  {opt_display_name(opt_dir)}: {where}")
+    return results
+
+
+def _optimised_structure_dirs(parent_dir, include_superseded=False):
     """Structure folders under ``parent_dir`` that hold a completed optimisation.
 
     ``POSCAR.Opt`` lives at ``<struct>/<label>_structure_optimisation/POSCAR.Opt``,
@@ -304,10 +1029,90 @@ def _optimised_structure_dirs(parent_dir):
     and sorted for a stable batch order. Gas-phase reference molecules
     (``Gas_mols``) are excluded - phonons of an isolated molecule are not the
     high-throughput target and they are reported separately elsewhere.
+
+    Superseded structures (replaced by their soft-mode distortion - see
+    :mod:`gogophono.tools.supersede`) are left out too, with a note naming them,
+    unless ``include_superseded``. Every batch stage after optimisation finds its
+    structures here, so this is the one place that excludes them.
     """
     opt_file_list = find_files(parent_dir, "opt")
-    struct_dirs = {Path(f).parent.parent for f in opt_file_list}
-    return sorted(d for d in struct_dirs if d.name != GAS_DIR_NAME)
+    struct_dirs = sorted(
+        d
+        for d in {Path(f).parent.parent for f in opt_file_list}
+        if d.name != GAS_DIR_NAME
+    )
+    if include_superseded:
+        return struct_dirs
+    kept, skipped = [], []
+    for d in struct_dirs:
+        record = supersede.superseded_by(d)
+        if record is None:
+            kept.append(d)
+        else:
+            skipped.append((d, record.get("superseded_by", "?")))
+    if skipped:
+        print(
+            f"Skipping {len(skipped)} superseded structure(s), replaced by their "
+            "soft-mode distortion: "
+            + ", ".join(f"{d.name} -> {new}" for d, new in skipped)
+            + ". (Batch phonons -> Superseded structures to restore.)"
+        )
+    if skipped and not kept:
+        _print_all_superseded_note(parent_dir, skipped)
+    return kept
+
+
+def _print_all_superseded_note(parent_dir, skipped):
+    """Explain an empty batch where every structure has been superseded.
+
+    Without this the step's own "no completed optimisations" line reads as if
+    nothing had ever been optimised. Says where each replacement stands - not
+    optimised yet, or outside the folder the step was pointed at (the usual case
+    when a single structure's own folder was given, as its replacement is written
+    beside it) - and what to do about it.
+    """
+    root = _search_root(parent_dir).resolve()
+    not_optimised, outside = [], []
+    lines = []
+    for struct_dir, new_name in skipped:
+        new_dir = struct_dir.parent / new_name
+        if not new_dir.is_dir():
+            state = "folder not found"
+        else:
+            is_outside = root != new_dir.resolve() and root not in new_dir.resolve().parents
+            optimised = any(new_dir.rglob("POSCAR.Opt"))
+            states = []
+            if is_outside:
+                outside.append(new_dir)
+                states.append(f"outside {root}")
+            if not optimised:
+                not_optimised.append(new_dir)
+                states.append("not optimised yet")
+            state = ", ".join(states) if states else "optimised"
+        lines.append(f"  {struct_dir.name} -> {new_name} ({state})")
+
+    print(
+        "NOTE: every optimised structure here has been superseded by its "
+        "soft-mode distortion, so this step has nothing of its own to run on."
+    )
+    for line in lines:
+        print(line)
+    if outside:
+        parents = sorted({str(d.parent) for d in outside})
+        print(
+            "  The replacements sit beside the originals, outside the folder given. "
+            f"Point the batch steps at {' or '.join(parents)} to include them."
+        )
+    if not_optimised:
+        print(
+            "  Replacements that are not optimised yet need Workflow -> 2. Batch "
+            "optimisation before the phonon stages (and 1. Batch convergence "
+            "first, unless they inherited their original's convergence)."
+        )
+    print(
+        "  To work on the originals instead, restore them with Batch phonons -> "
+        "5. Superseded structures (or delete their SUPERSEDED.json)."
+    )
 
 
 def _load_triplet_overrides(csv_path):
@@ -392,6 +1197,7 @@ def batch_phonopy_setup(
         return
 
     success, failed, skipped = 0, 0, 0
+    done, queued, outdated = [], [], []
     for struct_dir in progress(struct_dirs):
         say(f"Running path {struct_dir}")
         # pick the latest optimisation folder exactly as the phonopy menu does,
@@ -400,6 +1206,16 @@ def batch_phonopy_setup(
         if not validate_opt_dir(opt_path):
             skipped += 1
             print(f"NO OPTIMISATION DATA FOR {struct_dir}! SKIPPING")
+            continue
+        # a re-run (e.g. after new structures were added) leaves finished and
+        # queued force calculations alone
+        if _skip_existing(
+            _phonopy_forces_state(struct_dir), struct_dir.name, "phonopy force",
+            struct_dir / PHON_DIR_NAME, done, queued,
+        ):
+            skipped += 1
+            if _phonons_from_older_optimisation(struct_dir, opt_path):
+                outdated.append((struct_dir.name, opt_path.name))
             continue
 
         # choose this structure's supercell: an explicit override wins, else
@@ -433,11 +1249,40 @@ def batch_phonopy_setup(
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Phonopy setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing(done, queued, "Phonons already computed")
+    if outdated:
+        print(
+            "\nNOTE: these structures' phonons were set up from an earlier "
+            "optimisation than their latest one (a reoptimisation finished since), "
+            "so they describe the old geometry:"
+        )
+        for name, latest in outdated:
+            print(f"  {name}  (latest: {latest})")
+        print(
+            f"  To redo them on the new geometry, move or delete their "
+            f"{PHON_DIR_NAME} folder and re-run this step. Left alone here so "
+            "finished results are never overwritten without asking."
+        )
+
+
+def _phonons_from_older_optimisation(struct_dir, opt_path):
+    """True when the phonon unit cell differs from the latest optimised cell.
+
+    phonopy_setup copies POSCAR.Opt to 2_phonopy_calcs/POSCAR, so a difference
+    means a reoptimisation (e.g. a changed IVDW) finished after the phonons
+    were set up.
+    """
+    phon_poscar = Path(struct_dir) / PHON_DIR_NAME / "POSCAR"
+    latest = Path(opt_path) / "POSCAR.Opt"
+    try:
+        return phon_poscar.read_bytes() != latest.read_bytes()
+    except OSError:
+        return False
 
 
 # Analysis tasks the batch plotting stage can run per structure. Each maps a
@@ -544,7 +1389,7 @@ def batch_phonopy_analysis(
                 failed += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Batch analysis complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
@@ -569,6 +1414,7 @@ def batch_force_constants(parent_dir):
         return
 
     success, failed, skipped = 0, 0, 0
+    current = []
     for struct_dir in progress(struct_dirs):
         say(f"Running path {struct_dir}")
         if not (struct_dir / PHON_DIR_NAME).is_dir():
@@ -577,6 +1423,12 @@ def batch_force_constants(parent_dir):
                 f"NO PHONOPY FOLDER FOR {struct_dir}! Run 'Batch phonopy setup "
                 "+ force calcs' first. SKIPPING"
             )
+            continue
+        # already built from these forces: rebuilding would only change
+        # FORCE_SETS's timestamp (and mark its stability check out of date)
+        if _force_constants_current(struct_dir):
+            skipped += 1
+            current.append(struct_dir.name)
             continue
         opt_path = find_opt_final(struct_dir)
         try:
@@ -591,23 +1443,439 @@ def batch_force_constants(parent_dir):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Force constants complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing(current, [], "Already up to date")
 
 
-def batch_born_submit(parent_dir, resources, dry_run=False, method="lepsilon"):
+STABILITY_CSV_NAME = "batch_phonon_stability.csv"
+
+# report order: the structures that need attention first
+_STABILITY_ORDER = {"unstable": 0, "failed": 1, "stable": 2, "not ready": 3}
+
+
+def batch_stability_check(parent_dir, mesh=None):
+    """Find the dynamically unstable structures across a batch.
+
+    For every optimised structure under ``parent_dir`` with harmonic forces
+    (FORCE_SETS), samples the phonons on ``mesh`` and counts the imaginary
+    modes (:func:`phonopy_process.harmonic_stability`) - run locally, nothing
+    is submitted. ``mesh`` None picks each structure's own mesh from its cell and
+    supercell. Prints a table with the unstable structures first, softest first,
+    each with an assessment of what its imaginary modes most likely mean
+    (:func:`phonopy_process.assess_stability`), and writes it to
+    ``batch_phonon_stability.csv`` in ``parent_dir``. Returns the rows (one dict
+    per structure), or None when no optimised structures were found.
+    """
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        print(f"No completed optimisations found under {parent_dir}.")
+        return None
+
+    rows = []
+    for struct_dir in progress(struct_dirs):
+        phon = struct_dir / PHON_DIR_NAME
+        row = {
+            "structure": struct_dir.name,
+            "status": "not ready",
+            "min_freq_THz": "",
+            "imaginary_bands": "",
+            "zone_imaginary": "",
+            "min_qpoint": "",
+            "BORN": "yes" if (phon / "BORN").is_file() else "no",
+            "assessment": "",
+            "mesh": "",
+        }
+        if (phon / "FORCE_SETS").is_file():
+            say(f"Checking {struct_dir}")
+            try:
+                result = phonopy_process.harmonic_stability(
+                    find_opt_final(struct_dir), mesh
+                )
+            except Exception as exc:
+                print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+                result = None
+            if result is None:
+                row["status"] = "failed"
+            else:
+                row.update(
+                    {
+                        "status": "unstable" if result["n_imaginary"] else "stable",
+                        # + 0.0 turns a numerical -0.0 into 0.0
+                        "min_freq_THz": round(result["min_freq"], 4) + 0.0,
+                        **_imaginary_columns(result),
+                        "min_qpoint": " ".join(f"{x:g}" for x in result["min_qpoint"]),
+                        "assessment": phonopy_process.assess_stability(result)[0],
+                        "mesh": _stability_mesh_label(result),
+                    }
+                )
+        rows.append(row)
+
+    rows.sort(
+        key=lambda r: (
+            _STABILITY_ORDER[r["status"]],
+            r["min_freq_THz"] if r["min_freq_THz"] != "" else 0.0,
+            r["structure"],
+        )
+    )
+
+    csv_path = Path(parent_dir) / STABILITY_CSV_NAME
+    with open(csv_path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    _print_stability_table(rows, mesh)
+    print(f"\nWritten to {csv_path}.")
+    return rows
+
+
+def _imaginary_columns(result):
+    """Batch-table columns for how widespread the imaginary modes are: the most
+    bands imaginary at one q-point ("2/15") and the share of the zone ("12%")."""
+    bands = result.get("imaginary_bands")
+    fraction = result.get("imaginary_zone_fraction")
+    if bands is None or fraction is None:
+        # a result without the counts (should not happen for a fresh check)
+        return {"imaginary_bands": "?" if result["n_imaginary"] else 0,
+                "zone_imaginary": ""}
+    n_bands = result.get("n_bands")
+    return {
+        "imaginary_bands": f"{bands}/{n_bands}" if n_bands else bands,
+        "zone_imaginary": phonopy_process.zone_percent(fraction),
+    }
+
+
+def _stability_mesh_label(result):
+    """The mesh a result came from; "coarse->fine" when it was re-sampled."""
+    fine = "x".join(str(n) for n in result["mesh"])
+    refined = result.get("refined_from")
+    if not refined:
+        return fine
+    return "x".join(str(n) for n in refined["mesh"]) + "->" + fine
+
+
+def _print_stability_table(rows, mesh):
+    """Print the batch stability rows as an aligned table, plus a key."""
+    width = max(len("structure"), *(len(r["structure"]) for r in rows))
+    q_width = max(len("q of min"), *(len(r["min_qpoint"]) for r in rows))
+    m_width = max(len("mesh"), *(len(r["mesh"]) for r in rows))
+    if mesh is None:
+        print(
+            "\nPhonon stability (automatic Gamma-centred mesh per structure, a "
+            "multiple of its supercell so the exactly computed q-points are "
+            "included):"
+        )
+    else:
+        print(f"\nPhonon stability on a Gamma-centred {'x'.join(map(str, mesh))} mesh:")
+    print(f"  {'structure':<{width}}  {'status':<9}  {'min (THz)':>9}  "
+          f"{'bands':>6}  {'zone':>4}  {'q of min':<{q_width}}  "
+          f"{'mesh':<{m_width}}  assessment")
+    for r in rows:
+        print(
+            f"  {r['structure']:<{width}}  {r['status']:<9}  "
+            f"{str(r['min_freq_THz']):>9}  {str(r['imaginary_bands']):>6}  "
+            f"{str(r['zone_imaginary']):>4}  "
+            f"{r['min_qpoint']:<{q_width}}  {r['mesh']:<{m_width}}  {r['assessment']}"
+        )
+    if any("->" in r["mesh"] for r in rows):
+        print(
+            "  (a->b: borderline on mesh a, so re-sampled at double density on b; "
+            "the row reports b.)"
+        )
+
+    counts = {s: sum(r["status"] == s for r in rows) for s in _STABILITY_ORDER}
+    print(
+        f"\n{counts['unstable']} unstable, {counts['stable']} stable, "
+        f"{counts['not ready']} not ready (no FORCE_SETS), "
+        f"{counts['failed']} failed."
+    )
+    if counts["unstable"]:
+        print(
+            f"\nImaginary = below -{phonopy_process.IMAGINARY_TOL_THZ} THz. bands: "
+            "the most bands imaginary at any one q-point, of the total; zone: the "
+            "share of the Brillouin zone with an imaginary band. q is in reduced "
+            "coordinates of the primitive reciprocal lattice. What each assessment "
+            "means:"
+        )
+        seen = []
+        for r in rows:
+            if r["status"] == "unstable" and r["assessment"] not in seen:
+                seen.append(r["assessment"])
+        for label in seen:
+            note = phonopy_process.STABILITY_NOTES.get(label, "")
+            print()
+            print(wrap(f"{label}: {note}", "  - ", "    "))
+        print(
+            "\nRun Phonopy -> Checks -> stability check on a structure for its full "
+            "explanation."
+        )
+        print(f"\n{phonopy_process.CONFIRM_ADVICE}")
+        followable = [
+            r["structure"] for r in rows
+            if r["assessment"] in phonopy_process.FOLLOWABLE_ASSESSMENTS
+        ]
+        if followable:
+            print(
+                f"\n{', '.join(followable)}: real soft mode(s). Batch phonons -> "
+                "4. Follow soft modes writes the distorted structure for each, "
+                "ready for the next batch convergence pass."
+            )
+
+
+def batch_follow_soft_modes(
+    parent_dir,
+    amplitude=phonopy_process.SOFT_MODE_AMPLITUDE,
+    exclude_original=True,
+    inherit_convergence=True,
+):
+    """Write a distorted structure for every unstable structure in a batch.
+
+    For each optimised structure under ``parent_dir`` with harmonic forces, runs
+    the stability check and, where the softest mode is worth following (a real
+    soft mode - see :data:`phonopy_process.FOLLOWABLE_ASSESSMENTS`), writes the
+    structure displaced along it as a new structure folder beside the original
+    (:func:`phonopy_process.follow_soft_mode`). Those folders hold a single
+    POSCAR, so the next batch convergence pass picks them up as new structures.
+    Structures whose imaginary modes look numerical are listed with what to fix
+    instead. Runs locally; nothing is submitted.
+
+    With ``exclude_original`` each followed structure is marked as superseded by
+    its distortion, so the later batch stages (BORN, phono3py, QHA, analysis,
+    ...) skip it - an already superseded one is not followed again.
+
+    With ``inherit_convergence`` each distorted structure reuses its original's
+    converged ENCUT and k-point spacing (see :mod:`gogophono.convergence.inherit`),
+    so it goes straight to batch optimisation.
+
+    Returns the rows (structure, assessment, outcome), or None when no optimised
+    structures were found.
+    """
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        print(f"No completed optimisations found under {parent_dir}.")
+        return None
+
+    rows, n_stable, n_pending = [], 0, 0
+    for struct_dir in progress(struct_dirs):
+        if not (struct_dir / PHON_DIR_NAME / "FORCE_SETS").is_file():
+            n_pending += 1
+            continue
+        opt_path = find_opt_final(struct_dir)
+        try:
+            result = phonopy_process.harmonic_stability(opt_path)
+        except Exception as exc:
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+            result = None
+        if result is None:
+            rows.append({"structure": struct_dir.name, "assessment": "failed",
+                         "outcome": "stability check failed"})
+            continue
+        label, _ = phonopy_process.assess_stability(result)
+        if label == "stable":
+            n_stable += 1
+            continue
+        if label not in phonopy_process.FOLLOWABLE_ASSESSMENTS:
+            rows.append({
+                "structure": struct_dir.name,
+                "assessment": label,
+                "outcome": "not followed: "
+                + phonopy_process.NOT_FOLLOWABLE_ADVICE[label],
+            })
+            continue
+        say(f"Following the soft mode of {struct_dir.name}")
+        try:
+            new_poscar = phonopy_process.follow_soft_mode(
+                opt_path, stability=result, amplitude=amplitude,
+                supersede=exclude_original,
+                inherit_convergence=inherit_convergence,
+            )
+        except Exception as exc:
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+            new_poscar = None
+        rows.append({
+            "structure": struct_dir.name,
+            "assessment": label,
+            "outcome": (
+                f"-> {new_poscar.parent}" if new_poscar else "failed to build"
+            ),
+        })
+
+    print(
+        f"\n{len(rows)} unstable or failed, {n_stable} stable, {n_pending} not ready "
+        "(no FORCE_SETS)."
+    )
+    for r in rows:
+        print(f"  {r['structure']}: [{r['assessment']}] {r['outcome']}")
+
+    made = [r for r in rows if r["outcome"].startswith("->")]
+    if made:
+        root = _search_root(parent_dir).resolve()
+        outside = [
+            r for r in made
+            if root not in Path(r["outcome"][3:]).resolve().parents
+        ]
+        inherited = [
+            r for r in made
+            if (Path(r["outcome"][3:]) / CONV_DIR_NAME / "convergence_inherited.json").is_file()
+        ]
+        if inherited and len(inherited) == len(made):
+            series = (
+                "They inherited their original's ENCUT and k-point spacing, so "
+                "skip the convergence test: Workflow -> 2. Batch optimisation "
+                "(ISIF=3 lets the cell relax with the distortion), then 3. Batch "
+                "phonons"
+            )
+        else:
+            series = (
+                "Run them through the usual series - Workflow -> 1. Batch "
+                "convergence, 2. Batch optimisation (ISIF=3 lets the cell relax "
+                "with the distortion), 3. Batch phonons"
+            )
+            if inherited:
+                series += (
+                    f" ({len(inherited)} of them inherited their original's "
+                    "convergence and can go straight to optimisation)"
+                )
+        print(
+            "\nNext: the distorted structures are new structure folders (one "
+            f"POSCAR each, plus soft_mode_origin.json). {series} - then this "
+            "stability check again. If a new soft mode appears, follow it the same "
+            "way; when the spectrum is stable, compare its energy per atom with "
+            "the parent's (Analysis -> polymorph comparison) to confirm it went "
+            "downhill."
+        )
+        if exclude_original:
+            print(
+                "\nThe originals are marked as superseded, so the later batch stages "
+                "(BORN, phono3py, QHA, analysis) skip them and run on the distorted "
+                "structures instead. Batch phonons -> Superseded structures lists "
+                "them and can bring them back."
+            )
+        if outside:
+            print(
+                f"\nNOTE: {len(outside)} of them sit outside {root} (it was a single "
+                "structure's folder), so point the batch steps at its parent folder."
+            )
+    return rows
+
+
+def soft_mode_replacements(parent_dir):
+    """Structures that have a soft-mode distortion but are not superseded by it.
+
+    Typically originals restored earlier. Returns ``[(original, replacement)]``
+    sorted by name, the replacement being the most recently written distortion
+    of that original. Distortions are found under ``parent_dir`` and beside it
+    (a single structure's folder has its distortions next to it).
+    """
+    root = _search_root(parent_dir)
+    inside = set(root.rglob(phonopy_process.SOFT_MODE_RECORD))
+    beside = set(root.parent.glob(f"*/{phonopy_process.SOFT_MODE_RECORD}")) - inside
+    latest = {}
+    for record_path in inside | beside:
+        child = record_path.parent
+        try:
+            parent = json.loads(record_path.read_text(encoding="utf-8"))[
+                "parent_structure"
+            ]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        original = Path(parent)
+        if not original.is_dir():
+            # recorded relative to another working directory: it sits beside
+            original = child.parent / original.name
+        if not original.is_dir() or supersede.superseded_by(original) is not None:
+            continue
+        key = original.resolve()
+        if record_path in beside and key != root.resolve():
+            continue  # a neighbouring folder's distortion, not this one's
+        stamp = record_path.stat().st_mtime
+        if key not in latest or stamp > latest[key][2]:
+            latest[key] = (original, child, stamp)
+    return sorted(
+        ((orig, child) for orig, child, _ in latest.values()),
+        key=lambda pair: pair[0].name,
+    )
+
+
+def batch_superseded(parent_dir, restore=None, exclude=None):
+    """List the superseded structures under ``parent_dir``; restore or re-exclude.
+
+    ``restore`` is None (just list), ``"all"``, or a collection of structure
+    folder names to bring back into the batch stages. ``exclude`` does the
+    reverse for structures that have a soft-mode distortion but are currently
+    included (see :func:`soft_mode_replacements`, e.g. restored earlier): it marks
+    them as superseded by that distortion again. Each superseded line shows the
+    chain of replacements, e.g.
+    ``STO -> STO_soft_Gamma -> STO_soft_Gamma_soft_q0.5_0.5_0``, so a structure
+    followed more than once is easy to trace. Returns the superseded folders
+    still marked after any change.
+    """
+    if restore is not None:
+        names = None if restore == "all" else set(restore)
+        for struct_dir in supersede.find_superseded(parent_dir):
+            if names is None or struct_dir.name in names:
+                supersede.restore(struct_dir)
+                print(f"Restored {struct_dir.name}: the batch stages include it again.")
+    if exclude is not None:
+        names = None if exclude == "all" else set(exclude)
+        for original, replacement in soft_mode_replacements(parent_dir):
+            if names is None or original.name in names:
+                supersede.mark_superseded(
+                    original, replacement, "excluded in favour of its soft-mode distortion"
+                )
+                print(
+                    f"Excluded {original.name}: the batch stages skip it in favour "
+                    f"of {replacement.name}."
+                )
+
+    marked = supersede.find_superseded(parent_dir)
+    included = soft_mode_replacements(parent_dir)
+    if not marked and not included:
+        print(f"No superseded structures under {parent_dir}.")
+        return []
+    if included:
+        print(
+            "\nIncluded in the batch stages, though a soft-mode distortion of them "
+            "exists (can be excluded again):"
+        )
+        for original, replacement in included:
+            print(f"  {original.name}   (distortion: {replacement.name})")
+    if not marked:
+        return []
+
+    print(f"\nSuperseded structures under {parent_dir} (skipped by batch stages):")
+    for struct_dir in marked:
+        chain, current, seen = [struct_dir.name], struct_dir, {struct_dir}
+        while True:
+            record = supersede.superseded_by(current)
+            if record is None:
+                break
+            nxt = current.parent / record.get("superseded_by", "?")
+            chain.append(nxt.name)
+            if nxt in seen or not nxt.is_dir():
+                break
+            seen.add(nxt)
+            current = nxt
+        reason = supersede.superseded_by(struct_dir).get("reason", "")
+        print(f"  {' -> '.join(chain)}" + (f"   ({reason})" if reason else ""))
+    return marked
+
+
+def batch_born_submit(parent_dir, resources, dry_run=False, method="auto"):
     """Batch BORN/dielectric submission for every optimised structure.
 
     Submits the static dielectric/Born-effective-charge calculation (the input
     the BORN file and POP frequency are built from) for each optimised structure
     under ``parent_dir`` that has a phonopy folder. Only meaningful for
     polar/insulating systems; a structure's band gap is reported first so metals
-    are easy to spot and skip afterwards. The BORN file itself is generated, and
-    POP frequencies computed, by the batch analysis stage once these jobs finish.
-    In dry-run mode the inputs are prepared but nothing is submitted.
+    are easy to spot and skip afterwards. Once these jobs finish, the BORN files
+    are built by :func:`batch_born_generate`, and POP frequencies computed by the
+    batch analysis stage. In dry-run mode the inputs are prepared but nothing is
+    submitted.
     """
     say("Running batch BORN/dielectric submission")
     struct_dirs = _optimised_structure_dirs(parent_dir)
@@ -615,6 +1883,7 @@ def batch_born_submit(parent_dir, resources, dry_run=False, method="lepsilon"):
         return
 
     success, failed, skipped = 0, 0, 0
+    done, queued = [], []
     for struct_dir in progress(struct_dirs):
         say(f"Running path {struct_dir}")
         opt_path = find_opt_final(struct_dir)
@@ -629,6 +1898,12 @@ def batch_born_submit(parent_dir, resources, dry_run=False, method="lepsilon"):
                 "+ force calcs' first. SKIPPING"
             )
             continue
+        if _skip_existing(
+            _born_state(struct_dir), struct_dir.name, "dielectric",
+            struct_dir / PHON_DIR_NAME / "born_calc", done, queued,
+        ):
+            skipped += 1
+            continue
         try:
             # report the gap so metals (no Born charges) are visible in the log
             phonopy_process.report_band_gap(opt_path)
@@ -636,11 +1911,514 @@ def batch_born_submit(parent_dir, resources, dry_run=False, method="lepsilon"):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Batch BORN submission complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing(done, queued, "BORN file already built")
+
+
+def batch_born_generate(parent_dir):
+    """Batch BORN generation from the completed dielectric calculations.
+
+    For every structure whose ``2_phonopy_calcs/born_calc`` run has finished,
+    builds the BORN file with phonopy-vasp-born (see
+    :func:`phonopy_process.phonopy_born_generate`). That one file is the single
+    source of the Born charges: the phonopy NAC, the phono3py NAC (its folder is
+    refreshed with a copy) and the POP frequency all read it.
+
+    Structures with no born_calc folder are skipped - for a metal that is
+    correct, since Born charges are not defined - and a gapped structure without
+    one is named in the log, because its phono3py conductivity runs will refuse
+    to start until it has a BORN file.
+    """
+    say("Running batch BORN generation")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed, skipped = 0, 0, 0
+    still_needed, current = [], []
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        opt_path = find_opt_final(struct_dir)
+        born_calc = struct_dir / PHON_DIR_NAME / "born_calc"
+        if not (born_calc / "vasprun.xml").exists():
+            skipped += 1
+            status, gap = phonopy_process.born_status(opt_path)
+            if status == "missing":
+                still_needed.append((struct_dir.name, gap))
+            continue
+        if _born_current(struct_dir):
+            skipped += 1
+            current.append(struct_dir.name)
+            continue
+        try:
+            if phonopy_process.phonopy_born_generate(opt_path) is None:
+                failed += 1
+            else:
+                success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+    print(
+        f"Batch BORN generation complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+    _report_existing(current, [], "Already up to date")
+    if still_needed:
+        print(
+            "\nGapped structures with no finished dielectric calculation (their "
+            "conductivity runs will refuse to start without a BORN file):"
+        )
+        for name, gap in still_needed:
+            print(f"  {name}  (gap {gap:.3f} eV)")
+
+
+# ---------------------------------------------------------------------------
+# Batch phono3py (lattice thermal conductivity)
+#
+# The workflow runs in series up to the harmonic phonons - convergence ->
+# optimisation -> phonopy displacements/FORCE_SETS (+ the dielectric/BORN run) -
+# and then branches: this phono3py stage and the tensor stage need nothing from
+# each other and run in parallel. AMSET then takes kappa_lattice from here and
+# the tensors from the other branch. Each step below picks up only the
+# structures that are ready for it and reports the rest, so a batch can be
+# re-run as its jobs finish.
+# ---------------------------------------------------------------------------
+
+
+def batch_phono3py_setup(
+    parent_dir,
+    resources,
+    dry_run=False,
+    override_map=None,
+    cutoff_pair_distance=None,
+    allow_unstable=False,
+    skip_existing=True,
+):
+    """Batch phono3py stage 1: pair displacements + force-calc submission.
+
+    For every structure whose harmonic stage has reached FORCE_SETS, checks the
+    harmonic spectrum for imaginary modes, creates the pair-displaced supercells
+    and submits their single points as a job array.
+
+    - The fc3 supercell is inherited from the harmonic run unless the structure's
+      folder name is in ``override_map`` (``{name: [na, nb, nc]}``, loaded with
+      :func:`load_supercell_overrides`).
+    - FORCE_SETS is required (not just the displacements): without it the
+      imaginary-mode check cannot run, and the check is the point of gating here.
+    - Unstable structures are skipped and listed unless ``allow_unstable``.
+    - With ``skip_existing`` a structure whose force calculations were already
+      queued (or have produced output) is left alone, so re-running the batch
+      never resubmits hundreds of single points. One that was only prepared - a
+      dry run, a refused submission, a crash between setup and submission - is
+      set up and submitted again (see
+      :func:`phono3py_process.forces_submission_state`).
+    """
+    override_map = override_map or {}
+    say("Running batch phono3py setup + pair-displacement force submission")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed, skipped = 0, 0, 0
+    unstable = []
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        opt_path = find_opt_final(struct_dir)
+        phon = struct_dir / PHON_DIR_NAME
+        phon3 = struct_dir / PHON3PY_DIR_NAME
+        if not (phon / "FORCE_SETS").exists():
+            skipped += 1
+            print(
+                f"NO HARMONIC FORCE_SETS FOR {struct_dir}! Run 'Batch force "
+                "constants' after the phonopy force calcs finish. SKIPPING"
+            )
+            continue
+        state = phono3py_process.forces_submission_state(phon3)
+        if skip_existing and state == "submitted":
+            skipped += 1
+            print(f"{struct_dir.name}: phono3py force calcs already submitted - SKIPPING")
+            continue
+        if skip_existing and state == "unknown":
+            # job scripts from before submissions were recorded, and no output
+            # yet: they may still be sitting in the queue, so do not double up
+            skipped += 1
+            print(
+                f"{struct_dir.name}: phono3py job scripts exist but there is no "
+                "record of their submission and no output yet - they may still "
+                "be queued. SKIPPING. If they were never submitted, delete "
+                f"{phon3 / 'phono3py_disp.yaml'} and re-run this step."
+            )
+            continue
+        if state == "prepared":
+            say(f"{struct_dir.name}: set up but never submitted - redoing")
+        try:
+            go_ahead, stability = phono3py_process.check_harmonic_stability(
+                opt_path, allow_unstable
+            )
+            if not go_ahead:
+                skipped += 1
+                unstable.append((struct_dir.name, stability))
+                continue
+            disp = override_map.get(struct_dir.name)
+            if disp is not None:
+                say(f"{struct_dir.name}: fc3 supercell {disp} (override)")
+            ok = phono3py_process.phono3py_setup(
+                disp,
+                opt_path,
+                cutoff_pair_distance=cutoff_pair_distance,
+                allow_unstable=True,
+                stability_result=stability,
+            )
+            if ok and phono3py_process.phono3py_forces_submit(
+                opt_path, resources, dry_run
+            ):
+                success += 1
+            else:
+                failed += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+    print(
+        f"Phono3py setup complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+    if unstable:
+        print(
+            "\nSkipped as dynamically unstable (imaginary harmonic modes - phono3py "
+            "would drop them from kappa). Re-run with allow_unstable to include:"
+        )
+        for name, stability in unstable:
+            print(
+                f"  {name}  ({phonopy_process.describe_imaginary_extent(stability)}, "
+                f"min {stability['min_freq']:.3f} THz)"
+            )
+
+
+def batch_phono3py_force_constants(parent_dir):
+    """Batch phono3py stage 2: FORCES_FC3 -> fc2.hdf5 (inherited) -> fc3.hdf5.
+
+    Local post-processing once the pair-displacement jobs have finished.
+    Structures whose single points are not all complete are skipped as "not
+    ready" (phono3py reports which), and ones that already have fc3.hdf5 are
+    skipped as done, so this can be re-run as jobs come in.
+    """
+    say("Running batch phono3py force constants")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed, skipped = 0, 0, 0
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        phon3 = struct_dir / PHON3PY_DIR_NAME
+        if not (phon3 / "phono3py_disp.yaml").exists():
+            skipped += 1
+            print(f"NO PHONO3PY SETUP FOR {struct_dir}! SKIPPING")
+            continue
+        if (phon3 / "fc3.hdf5").exists():
+            skipped += 1
+            print(f"{struct_dir.name}: fc3.hdf5 already built - SKIPPING")
+            continue
+        opt_path = find_opt_final(struct_dir)
+        try:
+            if phono3py_process.phono3py_force_sets(opt_path) is None:
+                skipped += 1
+                continue
+            if phono3py_process.phono3py_inherit_fc2(opt_path) is None:
+                failed += 1
+                continue
+            if phono3py_process.phono3py_force_constants(opt_path) is None:
+                failed += 1
+                continue
+            success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+    print(
+        f"Phono3py force constants complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+
+
+def batch_kappa_submit(
+    parent_dir,
+    resources,
+    sizes=None,
+    dry_run=False,
+    mode="rta",
+    allow_no_nac=False,
+    temperature_range=None,
+    mesh_overrides=None,
+):
+    """Batch phono3py stage 3: submit conductivity runs for every ready structure.
+
+    Two uses, chosen by ``sizes``:
+
+    - a list of sizes (e.g. ``range(8, 29, 4)``) submits the q-point
+      convergence SWEEP; each structure's meshes are scaled to its own
+      reciprocal lattice (see :func:`phono3py_process.kappa_sweep_meshes`).
+    - ``None`` submits one PRODUCTION run per structure at the mesh its RTA
+      sweep selected (:func:`batch_kappa_collect`) - the route for LBTE/Wigner,
+      which are too expensive to sweep.
+
+    ``mesh_overrides`` (``{name: [qa, qb, qc]}``) pins a single mesh for a
+    structure in either case. Gapped structures with no BORN file are skipped
+    and listed unless ``allow_no_nac``.
+    """
+    mesh_overrides = mesh_overrides or {}
+    say(f"Running batch {phono3py_process.TRANSPORT_NAMES.get(mode, mode)} submission")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    success, failed, skipped = 0, 0, 0
+    no_born, no_selection = [], []
+    done, queued = [], []
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        phon3 = struct_dir / PHON3PY_DIR_NAME
+        if not (phon3 / "fc3.hdf5").exists():
+            skipped += 1
+            print(f"NO fc3.hdf5 FOR {struct_dir}! SKIPPING")
+            continue
+        opt_path = find_opt_final(struct_dir)
+
+        status, gap = phonopy_process.born_status(opt_path)
+        if status == "missing" and not allow_no_nac:
+            skipped += 1
+            no_born.append((struct_dir.name, gap))
+            continue
+
+        if struct_dir.name in mesh_overrides:
+            meshes = [mesh_overrides[struct_dir.name]]
+        elif sizes is not None:
+            meshes = phono3py_process.kappa_sweep_meshes(opt_path, sizes)
+        else:
+            selection = phono3py_process.read_kappa_selection(opt_path, "rta")
+            if not selection or not selection.get("mesh"):
+                skipped += 1
+                no_selection.append(struct_dir.name)
+                continue
+            meshes = [selection["mesh"]]
+
+        # a re-run submits only the meshes with no result and none in the queue
+        meshes, done_m, queued_m = phono3py_process.kappa_meshes_to_run(
+            opt_path, meshes, mode
+        )
+        if not meshes:
+            skipped += 1
+            (done if not queued_m else queued).append(struct_dir.name)
+            continue
+        if done_m or queued_m:
+            print(
+                f"{struct_dir.name}: {len(done_m)} mesh(es) already done and "
+                f"{len(queued_m)} already submitted - submitting the other "
+                f"{len(meshes)}."
+            )
+
+        try:
+            if phono3py_process.phono3py_kappa_submit(
+                opt_path,
+                meshes,
+                resources,
+                dry_run,
+                mode=mode,
+                allow_no_nac=allow_no_nac,
+                temperature_range=temperature_range,
+            ):
+                success += 1
+            else:
+                failed += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+    print(
+        f"Conductivity submission complete: {success} succeeded, "
+        f"{skipped} skipped, {failed} failed."
+    )
+    _report_existing(done, queued, "Every mesh already computed")
+    if no_born:
+        print(
+            "\nSkipped - gapped but no BORN file (generate it: Workflow -> BORN "
+            "-> option 2, or pass allow_no_nac):"
+        )
+        for name, gap in no_born:
+            print(f"  {name}  (gap {gap:.3f} eV)")
+    if no_selection:
+        print(
+            "\nSkipped - no converged RTA mesh selected yet (collect the RTA sweep "
+            "first):"
+        )
+        for name in no_selection:
+            print(f"  {name}")
+
+
+def batch_kappa_collect(
+    parent_dir,
+    temperature=300.0,
+    mode="rta",
+    tolerance_pct=phono3py_process.DEFAULT_KAPPA_TOLERANCE_PCT,
+    check_temperatures=None,
+    export=True,
+):
+    """Batch phono3py stage 4: convergence table, mesh choice and kappa(T) export.
+
+    For every structure with kappa files of this treatment: collects the
+    convergence table and selects the mesh (see
+    :func:`phono3py_process.phono3py_kappa_collect`), then - with ``export`` -
+    writes kappa_lattice against temperature at that mesh, which is what the
+    AMSET/zT stage takes. One summary row per structure goes into
+    ``kappa_summary.csv`` (``kappa_summary_<mode>.csv`` for LBTE/Wigner) under
+    ``parent_dir``, so unconverged or unstable structures stand out.
+    """
+    say(f"Running batch kappa collection ({mode})")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    rows = []
+    success, failed, skipped = 0, 0, 0
+    for struct_dir in progress(struct_dirs):
+        phon3 = struct_dir / PHON3PY_DIR_NAME
+        if not phono3py_process._kappa_files(phon3, mode):
+            skipped += 1
+            continue
+        say(f"Running path {struct_dir}")
+        opt_path = find_opt_final(struct_dir)
+        try:
+            if (
+                phono3py_process.phono3py_kappa_collect(
+                    opt_path,
+                    temperature,
+                    mode=mode,
+                    tolerance_pct=tolerance_pct,
+                    check_temperatures=check_temperatures,
+                )
+                is None
+            ):
+                failed += 1
+                continue
+            selection = phono3py_process.read_kappa_selection(opt_path, mode) or {}
+            kappa_at_t = None
+            if export:
+                csv_path = phono3py_process.phono3py_kappa_export(opt_path, mode=mode)
+                kappa_at_t = _kappa_at(csv_path, temperature)
+            n_imaginary = None
+            record = phon3 / phono3py_process.STABILITY_RECORD
+            if record.exists():
+                with open(record) as handle:
+                    n_imaginary = json.load(handle).get("n_imaginary")
+            rows.append(
+                {
+                    "structure": struct_dir.name,
+                    "mesh": "x".join(str(n) for n in selection.get("mesh") or []),
+                    "converged": selection.get("converged"),
+                    f"kappa_iso_{temperature:g}K": kappa_at_t,
+                    "n_imaginary_harmonic": n_imaginary,
+                    "born": phonopy_process.born_status(opt_path)[0],
+                }
+            )
+            success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+
+    if rows:
+        label = phono3py_process._kappa_label(mode)
+        summary = Path(parent_dir) / f"kappa_summary{label}.csv"
+        with open(summary, "w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"\nSummary written to {summary}.")
+        unconverged = [r["structure"] for r in rows if not r["converged"]]
+        if unconverged:
+            print(
+                "NOT converged (extend the sweep before using their kappa): "
+                + ", ".join(unconverged)
+            )
+    print(
+        f"Kappa collection complete: {success} succeeded, "
+        f"{skipped} skipped (no kappa files), {failed} failed."
+    )
+
+
+def batch_kappa_export(parent_dir, mode, temperature=300.0):
+    """Batch export of a production treatment's kappa_lattice(T) (LBTE / Wigner).
+
+    The RTA route goes through :func:`batch_kappa_collect`, which sweeps and
+    selects. LBTE and Wigner are single production runs at the RTA-selected
+    mesh, so there is nothing to collect: each structure with a run of this
+    treatment gets kappa_lattice_vs_T_<mode>.csv written (see
+    :func:`phono3py_process.phono3py_kappa_export`), and one summary row per
+    structure goes into ``kappa_summary_<mode>.csv`` under ``parent_dir``.
+    """
+    name = phono3py_process.TRANSPORT_NAMES.get(mode, mode)
+    say(f"Running batch kappa export ({name})")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    rows = []
+    success, failed, skipped = 0, 0, 0
+    for struct_dir in progress(struct_dirs):
+        phon3 = struct_dir / PHON3PY_DIR_NAME
+        if not phono3py_process._kappa_files(phon3, mode):
+            skipped += 1
+            continue
+        say(f"Running path {struct_dir}")
+        opt_path = find_opt_final(struct_dir)
+        try:
+            csv_path = phono3py_process.phono3py_kappa_export(opt_path, mode=mode)
+            if csv_path is None:
+                failed += 1
+                continue
+            selection = phono3py_process.read_kappa_selection(opt_path, "rta") or {}
+            rows.append(
+                {
+                    "structure": struct_dir.name,
+                    "rta_selected_mesh": "x".join(
+                        str(n) for n in selection.get("mesh") or []
+                    ),
+                    "rta_converged": selection.get("converged"),
+                    f"kappa_iso_{temperature:g}K": _kappa_at(csv_path, temperature),
+                    "born": phonopy_process.born_status(opt_path)[0],
+                }
+            )
+            success += 1
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+
+    if rows:
+        label = phono3py_process._kappa_label(mode)
+        summary = Path(parent_dir) / f"kappa_summary{label}.csv"
+        with open(summary, "w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"\nSummary written to {summary}.")
+    print(
+        f"Kappa export complete: {success} succeeded, "
+        f"{skipped} skipped (no {name} runs), {failed} failed."
+    )
+
+
+def _kappa_at(csv_path, temperature):
+    """k_iso at the temperature nearest ``temperature`` in an export CSV, or None."""
+    if csv_path is None:
+        return None
+    try:
+        with open(csv_path, newline="") as handle:
+            reader = csv.DictReader(handle)
+            best = min(reader, key=lambda r: abs(float(r["T [K]"]) - temperature))
+        return float(best["k_iso [W/m.K]"])
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 def batch_qha_setup(parent_dir, strains, relax, resources, dry_run=False):
@@ -655,12 +2433,20 @@ def batch_qha_setup(parent_dir, strains, relax, resources, dry_run=False):
         return
 
     success, failed, skipped = 0, 0, 0
+    done, queued = [], []
     for struct_dir in progress(struct_dirs):
         say(f"Running path {struct_dir}")
         opt_path = find_opt_final(struct_dir)
         if not validate_opt_dir(opt_path):
             skipped += 1
             print(f"NO OPTIMISATION DATA FOR {struct_dir}! SKIPPING")
+            continue
+        qha_folder = phonopy_process._qha_folder(opt_path)
+        if _skip_existing(
+            _qha_volumes_state(qha_folder), struct_dir.name, "QHA volume",
+            qha_folder, done, queued,
+        ):
+            skipped += 1
             continue
         try:
             phonopy_process.phonopy_qha_setup(
@@ -669,11 +2455,17 @@ def batch_qha_setup(parent_dir, strains, relax, resources, dry_run=False):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Batch QHA setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing(done, queued)
+    if done or queued:
+        print(
+            "  (A different strain grid for one of them needs its qha_calcs "
+            "folder moved or deleted first.)"
+        )
 
 
 def batch_qha_phonons(parent_dir, target_length, resources, dry_run=False):
@@ -689,12 +2481,20 @@ def batch_qha_phonons(parent_dir, target_length, resources, dry_run=False):
         return
 
     success, failed, skipped = 0, 0, 0
+    done, queued = [], []
     for struct_dir in progress(struct_dirs):
         say(f"Running path {struct_dir}")
         opt_path = find_opt_final(struct_dir)
         if not validate_opt_dir(opt_path):
             skipped += 1
             print(f"NO OPTIMISATION DATA FOR {struct_dir}! SKIPPING")
+            continue
+        qha_folder = phonopy_process._qha_folder(opt_path)
+        if _skip_existing(
+            _qha_phonons_state(qha_folder), struct_dir.name, "QHA phonon",
+            qha_folder, done, queued,
+        ):
+            skipped += 1
             continue
         disp_values = phonopy_process.supercell_for_target_length(
             opt_path / "POSCAR.Opt", target_length
@@ -710,11 +2510,12 @@ def batch_qha_phonons(parent_dir, target_length, resources, dry_run=False):
             success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(
         f"Batch QHA phonons complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
+    _report_existing(done, queued)
 
 
 def batch_qha_process(parent_dir, mesh=(20, 20, 20)):
@@ -735,7 +2536,7 @@ def batch_qha_process(parent_dir, mesh=(20, 20, 20)):
                 success += 1
         except Exception as exc:
             failed += 1
-            print(f"ERROR processing {struct_dir}: {exc}")
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(f"Batch QHA processing complete: {success} succeeded, {failed} failed.")
 
 
@@ -810,6 +2611,10 @@ def batch_results_summary(parent_dir, check_stability=False):
             )
         except Exception:
             row["E_lattice_kJ_per_mol"] = ""
+
+        # replaced by its soft-mode distortion (the batch stages skip it)
+        record = supersede.superseded_by(struct_dir)
+        row["superseded_by"] = record.get("superseded_by", "?") if record else ""
 
         rows.append(row)
 

@@ -160,10 +160,36 @@ def get_system_name():
     return _system_name
 
 
+def apply_profile(system_config, system_name="system"):
+    """Overlay the system's selected profile, if any, onto its settings.
+
+    A system may hold named variants under ``profiles:`` - e.g. a locally built
+    VASP alongside the cluster's module - and pick one with ``profile: <name>``.
+    The chosen profile is laid over the system's own settings (its values win,
+    lists replace lists), so a profile only needs the keys it changes. An empty
+    or missing ``profile`` leaves the system as it is. A name with no matching
+    profile is an error rather than a silent fallback, which would run a
+    different VASP than the one asked for.
+    """
+    if not isinstance(system_config, dict):
+        return system_config
+    name = system_config.get("profile")
+    if not name:
+        return system_config
+    profiles = system_config.get("profiles") or {}
+    if name not in profiles:
+        raise RuntimeError(
+            f"{system_name}: profile {name!r} is not defined under 'profiles' in "
+            f"workflow_config.yaml (available: {list(profiles) or 'none'})."
+        )
+    return _merge_defaults(system_config, profiles[name] or {})
+
+
 def get_config():
     global _config
     if _config is None:
-        _config = get_all_configs().get(get_system_name())
+        system_name = get_system_name()
+        _config = apply_profile(get_all_configs().get(system_name), system_name)
     return _config
 
 
