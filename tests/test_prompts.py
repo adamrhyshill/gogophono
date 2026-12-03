@@ -19,8 +19,8 @@ from gogophono.io_menu import prompts
 from gogophono.tools import common_file_conversion
 
 # importing main loads (and on a fresh install copies) the user's workflow
-# config; keep the tests away from the real home directory
-with mock.patch("gogophono.io_menu.config.load_workflow_config"):
+# config and VASP input templates; keep the tests away from the real home directory
+with mock.patch("gogophono.io_menu.config.load_workflow_config"),         mock.patch("gogophono.io_menu.config.ensure_user_templates"):
     from gogophono import main
 
 EXAMPLES = Path(main.__file__).parent / "examples" / "batch_test"

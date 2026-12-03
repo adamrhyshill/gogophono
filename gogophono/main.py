@@ -115,7 +115,7 @@ INHERIT_CONVERGENCE_PROMPT = (
     "if it could change the electronic character (a gap opening or closing) or "
     "the magnetic order. (y/n): "
 )
-from gogophono.io_menu.config import load_workflow_config
+from gogophono.io_menu.config import load_workflow_config, ensure_user_templates
 from gogophono.io_menu import output
 from gogophono.io_menu import mode
 from gogophono.io_menu import magnetism
@@ -143,8 +143,10 @@ mode.set_mode_setting(struct_mode)
 # default here (and on change) propagates to gogophono.tools.vasp_parse.write_incar.
 magnetism.set_magnetism(defaults.MAGNETISM)
 
-# ensure yaml file is present - copy if not
+# ensure yaml file and VASP input templates are present in ~/.config - copy any
+# that are missing (never overwrites the user's edited copies)
 load_workflow_config()
+ensure_user_templates()
 
 
 # prompt for optional INCAR tag/value replacements (shared by re-optimisation
