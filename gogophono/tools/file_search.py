@@ -14,6 +14,16 @@ def find_files(dir_read, string_search):
         if not file_list:
             say("NO CIFS FOUND")
         return file_list
+    elif string_search == "vasp":
+        # structure files named <name>.vasp (any case); ones with POSCAR in the
+        # name are already picked up as POSCARs by the "poscar" search
+        file_list = [
+            p for p in dir_path.rglob("*.[vV][aA][sS][pP]")
+            if p.is_file() and "POSCAR" not in p.name
+        ]
+        if not file_list:
+            say("NO .VASP FILES FOUND")
+        return file_list
     elif string_search == "poscar":
         say("SEARCHING FOR POSCARS")
         # match solid VASP POSCAR files (POSCAR, POSCAR_1, ...) but exclude the

@@ -427,14 +427,14 @@ class CifConvertBatchTests(unittest.TestCase):
         # the user's own file is kept
         self.assertTrue(cif.exists())
 
-    def test_cif_beside_a_poscar_is_warned_about_and_not_converted(self):
+    def test_cif_beside_a_poscar_is_not_converted(self):
+        # ambiguous which is wanted: neither is set up, and starting_poscars
+        # (not the conversion) reports the folder once
         _write(self.tmp / "MgO" / "POSCAR")
         _write(self.tmp / "MgO" / "mgo_exp.cif")
         printed = self._run_capturing()
         self.assertFalse((self.tmp / "MgO" / "mgo_exp").exists())
-        warnings_ = [line for line in printed if line.startswith("WARNING")]
-        self.assertEqual(len(warnings_), 1)
-        self.assertIn("mgo_exp.cif", warnings_[0])
+        self.assertFalse([line for line in printed if line.startswith("WARNING")])
 
     def test_cif_in_a_stage_folder_is_ignored(self):
         _write(self.tmp / "MgO" / "1_structure_optimisation" / "relaxed.cif")

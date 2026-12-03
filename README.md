@@ -209,6 +209,53 @@ inside it:
         transport/, zt/          (in progress)
 ```
 
+### Input structures
+
+Point **Workflow → Batch convergence → Set up & submit** at a folder and every
+new structure under it (at any depth) is set up:
+
+- **`POSCAR`**: a folder holding exactly one POSCAR is one structure. Two
+  POSCARs in the same folder would share its stage folders, so both are skipped
+  with a warning.
+- **`<name>.cif`** and **`<name>.vasp`**: each file gets a folder named after
+  it, with a POSCAR inside, beside the original (which is kept). This lets
+  several phases sit in one compound folder:
+
+  ```
+  parent/
+      SnSe/
+          SnSe_pnma.vasp    ->  SnSe/SnSe_pnma/POSCAR
+          SnSe_cmcm.vasp    ->  SnSe/SnSe_cmcm/POSCAR
+      GeSe/
+          GeSe_pnma.cif     ->  GeSe/GeSe_pnma/POSCAR
+  ```
+
+  A file already in a folder of the same name (`SnSe_pnma/SnSe_pnma.vasp`) is
+  converted in place. `.vasp` files with `POSCAR` in their name are treated as
+  POSCARs.
+
+Two layouts are flagged with a `WARNING` when convergence is set up:
+
+- **A stray POSCAR in a compound folder.** For example, `SnSe/POSCAR` beside
+  `SnSe_pnma.vasp`. Setting it up would make `SnSe/` a structure with the
+  phases nested inside it, so neither the POSCAR nor the files beside it are
+  set up until you delete the POSCAR or move it into a folder of its own. The
+  rest of the batch goes ahead.
+- **Structures with the same name.** A structure's name is its folder name, so
+  `SnSe/pnma` and `GeSe/pnma` are both `pnma`. They still run, but progress
+  lines and status tables cannot tell them apart, and a supercell or mesh
+  override CSV entry for `pnma` applies to both. Every later batch stage
+  repeats this warning. Rename the folders (`SnSe_pnma`, `GeSe_pnma`),
+  ideally before submitting anything.
+
+When either problem is found, the setup offers to fix it before anything is
+converted or submitted. For a stray POSCAR you can delete it, move it into a
+folder of its own, or skip it. For clashing names it lists the renames that put
+the parent folder's name in front (`SnSe/pnma.vasp` → `SnSe/SnSe_pnma.vasp`,
+along with its folder if it has already been converted) and asks before making
+them. Structures that are already set up are never renamed, because their jobs
+use the old paths. A new name that would itself clash is left for you to choose.
+
 The stages run in this order:
 
 1. **Convergence**, then **optimisation**. In series: each waits for the

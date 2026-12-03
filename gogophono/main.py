@@ -2057,6 +2057,91 @@ def restore_config_menu():
     )
 
 
+def _fix_stray_poscar(poscar, sources, root):
+    """Ask what to do with one stray POSCAR; act on the answer."""
+    shown = workflow._shown(poscar, root)
+    print(
+        f"\n{shown} sits beside {', '.join(sources)}, which each get a folder "
+        "of their own, so nothing in this folder can be set up while it is there."
+    )
+    while True:
+        answer = ask(
+            "  [d] delete the POSCAR, [m] move it into a folder of its own, "
+            "[s] skip (leave it, set up nothing here): "
+        ).strip().lower()
+        if answer == "s" or answer == "":
+            print("  Left as it is.")
+            return
+        if answer == "d":
+            if get_confirm(f"  Delete {shown}? This cannot be undone. (y/n): "):
+                Path(poscar).unlink()
+                print(f"  Deleted {shown}.")
+            else:
+                print("  Not deleted.")
+            return
+        if answer == "m":
+            name = ask(
+                f"  Folder name for it, inside {Path(poscar).parent.name}/ "
+                f"(e.g. {Path(poscar).parent.name}_other): "
+            )
+            try:
+                moved = workflow.move_stray_poscar(poscar, name)
+            except (ValueError, OSError) as exc:
+                print(f"  Not moved: {exc}.")
+                continue
+            print(f"  Moved to {workflow._shown(moved, root)}.")
+            return
+        print("  Please enter d, m or s.")
+
+
+def fix_input_layout_menu(parent_dir):
+    """Offer to fix stray POSCARs and clashing structure names before setup.
+
+    Only input files and structure folders not yet set up are touched:
+    a structure with a 0_convergence_test keeps its name, since its jobs use
+    the old paths. Anything left unfixed is still reported by the setup.
+    """
+    issues = workflow.input_layout_issues(parent_dir)
+    if not issues:
+        return
+    root = issues.root
+    if issues.strays:
+        print(
+            f"\nFound {len(issues.strays)} stray POSCAR(s): a POSCAR in a folder "
+            "whose CIF/.vasp files each become a structure folder of their own."
+        )
+        for poscar, sources in issues.strays:
+            _fix_stray_poscar(poscar, sources, root)
+        # deleting or moving a POSCAR changes which structures there are
+        issues = workflow.input_layout_issues(parent_dir)
+
+    if not issues.duplicates:
+        return
+    print("\nSome structures would share a name (a structure is named after its folder):")
+    for name, group in issues.duplicates.items():
+        shown = []
+        for found in group:
+            what = ", ".join(workflow._shown(s, root) for s in found.sources)
+            text = what or workflow._shown(found.struct_dir, root)
+            shown.append(text + (" (already set up)" if found.set_up else ""))
+        print(f"  '{name}': {'; '.join(shown)}")
+    renames, unresolved = workflow.plan_prefix_renames(issues)
+    if renames:
+        print("\nAdding the parent folder's name in front would rename:")
+        for old, new in renames:
+            kind = "/" if Path(old).is_dir() else ""
+            print(f"  {workflow._shown(old, root)}{kind} -> {Path(new).name}{kind}")
+    for message in unresolved:
+        print(f"  Not fixed - {message}")
+    if not renames:
+        return
+    if get_confirm("Rename these? (y/n): "):
+        workflow.apply_renames(renames)
+        print(f"Renamed {len(renames)} file(s)/folder(s).")
+    else:
+        print("Not renamed - the setup goes ahead and warns about the clash.")
+
+
 ####### workflow sub-menus (high-throughput batch stages) ######
 def workflow_convergence_menu():
     # start from the central defaults; the menu can override them per run
@@ -2066,7 +2151,7 @@ def workflow_convergence_menu():
     while True:
         clear_screen()
         menu_title("Workflow: Batch Convergence")
-        item("1. Set up & submit convergence tests (CIFs and/or POSCARs)")
+        item("1. Set up & submit convergence tests (CIFs, .vasp files and/or POSCARs)")
         item("2. Compute convergence thresholds (once the tests have finished)")
         item("\nq. Back to workflow menu")
         choice = menu_choice("\nChoose an option: ")
@@ -2074,24 +2159,33 @@ def workflow_convergence_menu():
         with cancellable():
             match choice:
                 case "1":
-                    parent_dir = get_valid_dir("dir containing CIFs and/or POSCARs")
+                    parent_dir = get_valid_dir(
+                        "dir containing CIFs, .vasp files and/or POSCARs"
+                    )
                     if parent_dir is None:
                         pause()
                         continue
-                    # CIFs become structure folders with a POSCAR first; any
-                    # POSCARs given directly are picked up alongside them. The
-                    # conversion has to run before the job-resource question
-                    # (it decides whether there is anything to submit), so what
-                    # it made is removed again if that question is cancelled.
+                    # CIFs and <name>.vasp files become structure folders with
+                    # a POSCAR first; any POSCARs given directly are picked up
+                    # alongside them. The conversion has to run before the
+                    # job-resource question (it decides whether there is
+                    # anything to submit), so what it made is removed again if
+                    # that question is cancelled.
+                    # offer to fix stray POSCARs and clashing names first, while
+                    # nothing from this folder has been converted or submitted
+                    fix_input_layout_menu(parent_dir)
                     if workflow.find_files(parent_dir, "cif"):
                         undo_created(workflow.cif_convert_batch(parent_dir))
+                    if workflow.find_files(parent_dir, "vasp"):
+                        undo_created(workflow.vasp_convert_batch(parent_dir))
                     # scan before prompting for job resources so we don't ask
                     # the user for cores/time/nodes when there is nothing to run
                     poscars = workflow.starting_poscars(parent_dir, warn=True)
                     if not poscars:
                         print(
                             f"No structures needing a convergence test under "
-                            f"'{parent_dir}' (no readable CIFs or POSCARs, or all "
+                            f"'{parent_dir}' (no readable CIFs, .vasp files or "
+                            "POSCARs, or all "
                             "of them already have one). Nothing to submit."
                         )
                         pause()

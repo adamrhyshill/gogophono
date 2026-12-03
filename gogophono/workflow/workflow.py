@@ -1,3 +1,4 @@
+from dataclasses import dataclass, field
 from pathlib import Path
 from gogophono.tools import common_file_conversion
 from gogophono.tools.file_search import find_files
@@ -75,6 +76,228 @@ def _is_solid_poscar(path):
     )
 
 
+def _is_structure_source(path):
+    """A CIF or ``<name>.vasp`` that conversion turns into a structure folder."""
+    suffix = path.suffix.lower()
+    return path.is_file() and (
+        suffix == ".cif" or (suffix == ".vasp" and "POSCAR" not in path.name)
+    )
+
+
+def _sources_beside(folder):
+    """CIF/.vasp files in ``folder`` that each get (or got) a folder of their own.
+
+    A source named after the folder (``MgO/MgO.cif``) is converted in place, so
+    it belongs with that folder's POSCAR and is not counted.
+    """
+    folder = Path(folder)
+    return sorted(
+        p.name for p in folder.iterdir()
+        if _is_structure_source(p) and p.stem != folder.name
+    )
+
+
+def _shown(path, root):
+    """``path`` relative to ``root`` where possible, for warnings."""
+    try:
+        return str(Path(path).relative_to(root)) or "."
+    except ValueError:
+        return str(path)
+
+
+def warn_duplicate_names(struct_dirs, root=None):
+    """Warn about structures that share a folder name; return those names.
+
+    A structure is named after its folder, and progress lines, status tables
+    and the supercell/mesh override CSVs identify structures by that name. Two
+    ``pnma`` folders under different compounds run correctly - each keeps its
+    own files - but cannot be told apart, and an override meant for one
+    applies to both.
+    """
+    by_name = {}
+    for struct_dir in struct_dirs:
+        by_name.setdefault(Path(struct_dir).name, set()).add(Path(struct_dir))
+    duplicates = {name: sorted(dirs) for name, dirs in by_name.items() if len(dirs) > 1}
+    for name, dirs in sorted(duplicates.items()):
+        where = ", ".join(_shown(d, root) for d in dirs) if root else ", ".join(map(str, dirs))
+        print(
+            f"WARNING: {len(dirs)} structures are called '{name}' ({where}). "
+            "They run independently, but progress lines and status tables "
+            f"cannot tell them apart, and a supercell or mesh override for "
+            f"'{name}' applies to all of them. Rename the folders to unique "
+            "names (e.g. SnSe_pnma, GeSe_pnma) - ideally before any jobs are "
+            "submitted, as running jobs keep the old paths."
+        )
+    return sorted(duplicates)
+
+
+# --- input layout check and fixes -------------------------------------------
+
+
+@dataclass
+class StructureEntry:
+    """A structure folder the convergence setup would use (or already has)."""
+
+    struct_dir: Path
+    set_up: bool = False  # has a 0_convergence_test: never renamed
+    sources: list = field(default_factory=list)  # CIF/.vasp files it comes from
+
+
+@dataclass
+class LayoutIssues:
+    """Problems in an input folder that the convergence setup would warn about."""
+
+    root: Path
+    # (stray POSCAR, names of the CIF/.vasp files beside it)
+    strays: list = field(default_factory=list)
+    # structure name -> the entries sharing it
+    duplicates: dict = field(default_factory=dict)
+    # every structure name found, clashing or not
+    names: set = field(default_factory=set)
+
+    def __bool__(self):
+        return bool(self.strays or self.duplicates)
+
+
+def input_layout_issues(parent_dir):
+    """Find stray POSCARs and clashing structure names under ``parent_dir``.
+
+    Looks at the input files as they are, before any conversion: each CIF or
+    ``.vasp`` counts as the structure folder it will become, each folder with
+    one POSCAR as a structure, and each folder already set up as one. Stage
+    folders are not entered. A stray POSCAR's folder is left out of the name
+    check, since nothing in it is set up until the stray is dealt with.
+    """
+    root = _search_root(parent_dir)
+    issues = LayoutIssues(root=root)
+    entries = {}
+
+    def entry(struct_dir, set_up):
+        found = entries.setdefault(struct_dir, StructureEntry(struct_dir))
+        found.set_up = found.set_up or set_up
+        return found
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        folder = Path(dirpath)
+        set_up = CONV_DIR_NAME in dirnames
+        # never look inside stage folders (or Gas_mols)
+        dirnames[:] = [d for d in dirnames if not _is_stage_dir(d)]
+        files = [folder / name for name in filenames]
+        poscars = [p for p in files if _is_solid_poscar(p)]
+        sources = [p for p in files if _is_structure_source(p)]
+        nested = [p for p in sources if p.stem != folder.name]
+
+        if set_up:
+            entry(folder, True)
+        elif len(poscars) == 1 and nested:
+            issues.strays.append((poscars[0], sorted(p.name for p in nested)))
+            continue
+        elif len(poscars) == 1:
+            entry(folder, False)
+        for src in sources:
+            target = folder if src.stem == folder.name else folder / src.stem
+            entry(target, (target / CONV_DIR_NAME).is_dir()).sources.append(src)
+
+    by_name = {}
+    for found in entries.values():
+        by_name.setdefault(found.struct_dir.name, []).append(found)
+    issues.names = set(by_name)
+    issues.duplicates = {
+        name: sorted(group, key=lambda e: e.struct_dir)
+        for name, group in sorted(by_name.items()) if len(group) > 1
+    }
+    issues.strays.sort()
+    return issues
+
+
+def plan_prefix_renames(issues):
+    """Renames that give clashing structures ``<parent folder>_<name>``.
+
+    Returns ``(renames, unresolved)``: ``renames`` is a list of ``(old, new)``
+    paths - each source file, and the structure folder if it exists - for
+    every clashing structure not yet set up; ``unresolved`` lists messages
+    for clashes this cannot fix (set-up structures keep their names, and a new
+    name must be free and unique).
+    """
+    renames, unresolved = [], []
+    # a new name must not match any structure that keeps its name
+    taken = set(issues.names)
+    plans = []
+    for name, group in issues.duplicates.items():
+        movable = [e for e in group if not e.set_up]
+        fixed = [e for e in group if e.set_up]
+        if not movable:
+            unresolved.append(
+                f"'{name}': " + ", ".join(_shown(e.struct_dir, issues.root) for e in fixed)
+                + " are already set up, so they keep their names."
+            )
+            continue
+        for found in movable:
+            plans.append((name, found, f"{found.struct_dir.parent.name}_{name}"))
+
+    new_names = [new for _, _, new in plans]
+    for name, found, new_name in plans:
+        new_dir = found.struct_dir.with_name(new_name)
+        clash = (
+            new_names.count(new_name) > 1
+            or new_name in taken
+            or new_dir.exists()
+            or any(src.with_name(new_name + src.suffix).exists() for src in found.sources)
+        )
+        if clash:
+            unresolved.append(
+                f"'{name}': {_shown(found.struct_dir, issues.root)} cannot become "
+                f"'{new_name}' (that name is already used) - rename it by hand."
+            )
+            continue
+        for src in found.sources:
+            renames.append((src, src.with_name(new_name + src.suffix)))
+        if found.struct_dir.is_dir():
+            renames.append((found.struct_dir, new_dir))
+    return renames, unresolved
+
+
+def apply_renames(renames):
+    """Carry out ``(old, new)`` renames: files first, then folders.
+
+    A file converted in place (``pnma/pnma.vasp``) is inside the folder being
+    renamed, so it is renamed before its folder moves.
+    """
+    files = [(old, new) for old, new in renames if not Path(old).is_dir()]
+    folders = [(old, new) for old, new in renames if Path(old).is_dir()]
+    for old, new in files + folders:
+        Path(old).rename(new)
+
+
+def move_stray_poscar(poscar, folder_name):
+    """Move a stray POSCAR into ``<its folder>/<folder_name>/POSCAR``."""
+    poscar = Path(poscar)
+    name = folder_name.strip()
+    if not name or any(c in name for c in '/\\:') or name in (".", ".."):
+        raise ValueError(f"'{folder_name}' is not a usable folder name")
+    if "POSCAR" in name:
+        # the POSCAR search matches names containing POSCAR, folders included
+        raise ValueError("the folder name must not contain 'POSCAR'")
+    if _is_stage_dir(name):
+        raise ValueError(f"'{name}' is a gogophono stage folder name")
+    target = poscar.parent / name
+    if target.exists():
+        raise ValueError(f"{target} already exists")
+    target.mkdir()
+    return poscar.rename(target / "POSCAR")
+
+
+def _set_up_structures(root):
+    """Structure folders under ``root`` that already have a convergence test."""
+    root = Path(root)
+    # a 0_convergence_test inside another stage folder (or Gas_mols) is not a
+    # structure of this batch
+    return [
+        conv.parent for conv in root.rglob(CONV_DIR_NAME)
+        if conv.is_dir() and not _in_stage_folder(conv, root)
+    ]
+
+
 def starting_poscars(parent_dir, warn=False):
     """POSCARs under ``parent_dir`` that still need a convergence test.
 
@@ -85,7 +308,12 @@ def starting_poscars(parent_dir, warn=False):
 
     A folder holding more than one POSCAR is left out too: the convergence
     test goes in ``<folder>/0_convergence_test``, so a second structure would
-    overwrite the first. With ``warn`` each such folder is reported.
+    overwrite the first. So is a POSCAR sitting beside CIF/.vasp files that get
+    folders of their own (a compound folder such as ``SnSe/`` holding
+    ``SnSe_pnma.vasp``): setting it up would make the compound folder a
+    structure with the phases nested inside it, and it is unclear which is
+    wanted. With ``warn`` each such folder is reported, and so are structures
+    that would share a name (see :func:`warn_duplicate_names`).
     """
     root = _search_root(parent_dir)
     by_folder = {}
@@ -98,16 +326,35 @@ def starting_poscars(parent_dir, warn=False):
 
     starting = []
     for folder, poscars in sorted(by_folder.items()):
-        if len(poscars) == 1:
-            starting.extend(poscars)
-        elif warn:
-            names = ", ".join(sorted(p.name for p in poscars))
-            print(
-                f"WARNING: {folder} holds {len(poscars)} POSCARs ({names}). "
-                "They would share one 0_convergence_test and overwrite each "
-                "other, so none of them is set up. Give each structure its "
-                "own folder."
-            )
+        if len(poscars) > 1:
+            if warn:
+                names = ", ".join(sorted(p.name for p in poscars))
+                print(
+                    f"WARNING: {folder} holds {len(poscars)} POSCARs ({names}). "
+                    "They would share one 0_convergence_test and overwrite each "
+                    "other, so none of them is set up. Give each structure its "
+                    "own folder."
+                )
+            continue
+        sources = _sources_beside(folder)
+        if sources:
+            if warn:
+                print(
+                    f"WARNING: {poscars[0]} sits beside structure files that "
+                    f"get folders of their own ({', '.join(sources)}). Setting "
+                    "it up would make this folder a structure with those "
+                    "nested inside it, so neither the POSCAR nor those files "
+                    "are set up. If the POSCAR is a stray copy, delete it; if "
+                    "it is a structure you want, move it into a folder of its "
+                    "own. Then run this again."
+                )
+            continue
+        starting.extend(poscars)
+
+    if warn:
+        warn_duplicate_names(
+            {p.parent for p in starting} | set(_set_up_structures(root)), root
+        )
     return sorted(starting)
 
 # find_files is re-exported here so existing ``workflow.find_files`` references
@@ -165,20 +412,11 @@ def cif_convert_batch(CIF_dir):
         if (dir_path / "POSCAR").exists():
             already += 1
             continue
-        if not in_place:
-            # a CIF beside a POSCAR is ambiguous: converting it would add a
-            # second structure inside the first one's folder
-            beside = sorted(
-                p.name for p in src.parent.iterdir() if _is_solid_poscar(p)
-            )
-            if beside:
-                print(
-                    f"WARNING: {src} sits next to {', '.join(beside)}, so it "
-                    f"would become a second structure in {dir_path}. Not "
-                    "converted - move it to its own folder (or remove it if "
-                    "the POSCAR is the structure you want)."
-                )
-                continue
+        if not in_place and any(_is_solid_poscar(p) for p in src.parent.iterdir()):
+            # a CIF beside a POSCAR is ambiguous: converting it would nest a
+            # structure inside the POSCAR's folder. Neither is set up;
+            # starting_poscars reports the folder once, with what to do
+            continue
         say(f"Running path {src}")
         # path to copy cif into its own folder
         dest_name = dir_path / src.name
@@ -218,6 +456,77 @@ def cif_convert_batch(CIF_dir):
                     dir_path.rmdir()
     say(
         f"CIF conversion complete: {success} converted, {already} already "
+        f"converted, {len(skipped)} failed."
+    )
+    if skipped:
+        print(
+            f"Skipped (unreadable, left out of later steps): {', '.join(skipped)}"
+        )
+    return created
+
+
+def vasp_convert_batch(vasp_dir):
+    """Give every new ``<name>.vasp`` under ``vasp_dir`` its own structure folder.
+
+    ``SnSe/pnma.vasp`` becomes ``SnSe/pnma/POSCAR`` - the same layout CIF
+    conversion makes - so several phases can sit side by side in one compound
+    folder. The file is read with ASE and written as a VASP 5 POSCAR (element
+    line included, fractional coordinates, atom order kept), so an unreadable
+    file is caught here rather than at the convergence stage. The ``.vasp``
+    file itself is never changed or removed.
+
+    Follows :func:`cif_convert_batch`: files inside stage folders are ignored,
+    one already in a folder named after it (``pnma/pnma.vasp``) is converted in
+    place, a folder that already has a POSCAR is left alone, and a ``.vasp``
+    sitting beside a POSCAR is reported rather than converted. Files with
+    ``POSCAR`` in their name are left to the POSCAR search.
+
+    Returns what this call created (new folders, or POSCARs written into
+    existing ones) so the menu can remove them if the user cancels.
+    """
+    from ase.io import read as ase_read, write as ase_write
+
+    say("scanning all .vasp files")
+    root = _search_root(vasp_dir)
+    created = []
+    success = already = 0
+    skipped = []
+    for src in progress(sorted(find_files(root, "vasp"))):
+        if _in_stage_folder(src, root):
+            continue
+        in_place = src.parent.name == src.stem
+        dir_path = src.parent if in_place else src.parent / src.stem
+        if (dir_path / "POSCAR").exists():
+            already += 1
+            continue
+        if not in_place and any(_is_solid_poscar(p) for p in src.parent.iterdir()):
+            # a POSCAR beside it: ambiguous which is wanted, so neither is set
+            # up - starting_poscars reports the folder once, with what to do
+            continue
+        say(f"Running path {src}")
+        new_dir = not dir_path.exists()
+        try:
+            atoms = ase_read(str(src), format="vasp")
+            if len(atoms) == 0:
+                raise ValueError("no atoms in the file")
+            os.makedirs(dir_path, exist_ok=True)
+            ase_write(
+                str(dir_path / "POSCAR"), atoms, format="vasp", direct=True, sort=False
+            )
+            success += 1
+            created.append(dir_path if new_dir else dir_path / "POSCAR")
+        except Exception as exc:
+            skipped.append(src.name)
+            print(f"ERROR processing {src}: {_describe_exc(exc)}")
+            print(
+                f"  Skipped {src.name}: no POSCAR made, so the later batch "
+                "steps will not pick it up."
+            )
+            (dir_path / "POSCAR").unlink(missing_ok=True)
+            if new_dir and dir_path.is_dir() and not any(dir_path.iterdir()):
+                dir_path.rmdir()
+    say(
+        f".vasp conversion complete: {success} converted, {already} already "
         f"converted, {len(skipped)} failed."
     )
     if skipped:
@@ -1059,6 +1368,7 @@ def _optimised_structure_dirs(parent_dir, include_superseded=False):
         )
     if skipped and not kept:
         _print_all_superseded_note(parent_dir, skipped)
+    warn_duplicate_names(kept, _search_root(parent_dir))
     return kept
 
 
