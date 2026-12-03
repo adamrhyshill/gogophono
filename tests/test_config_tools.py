@@ -125,5 +125,95 @@ class RestoreTests(ConfigToolsTestCase):
                 self.assertEqual(is_default, restored)
 
 
+class SettingsSummaryTestCase(unittest.TestCase):
+    def setUp(self):
+        self.defaults = yaml.safe_load(ct.default_config_path().read_text(encoding="utf-8"))
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _text(self, config, name="csf3", **kwargs):
+        return "\n".join(ct.settings_summary(config, name, **kwargs))
+
+    def test_main_settings_are_listed(self):
+        text = self._text(self.defaults["csf3"])
+        for expected in (
+            "account:             pp01",
+            "partition:           multicore",
+            "vasp_std_par",
+            "apps/intel-19.1/vasp/5.4.4",
+            "mpirun --bind-to none -n",
+            "potpaw_PBE.54",
+            "potpaw.54 / PBE",
+            "cores per node:      168",
+            "profile:             none - base settings  (available: vasp661)",
+        ):
+            self.assertIn(expected, text)
+
+    def test_selected_profile_is_shown_with_its_settings(self):
+        from gogophono.io_menu.config import apply_profile
+
+        raw = dict(self.defaults["csf3"], profile="vasp661")
+        text = self._text(apply_profile(raw, "csf3"), raw_system=raw)
+        self.assertIn("profile:             vasp661", text)
+        self.assertIn("vasp.6.6.1/csf3_bin/vasp_std", text)
+        self.assertIn("potpaw.64 / PBE", text)
+        self.assertIn("module purge:        yes", text)
+        self.assertIn("export LD_LIBRARY_PATH", text)
+
+    def test_paths_are_checked_on_this_machine(self):
+        pot_dir = Path(self.tmp.name) / "potpaw_PBE.64"
+        pot_dir.mkdir()
+        vasp = Path(self.tmp.name) / "vasp_std"
+        vasp.write_text("")
+        config = dict(self.defaults["GENERIC_SLURM"], pot_dir=str(pot_dir))
+        config["software"] = dict(config["software"], vasp_std={
+            "executable_name": str(vasp), "modules": ["PATH"],
+        })
+        config["software"]["vasp_gam"] = dict(
+            config["software"]["vasp_gam"], executable_name=str(vasp) + "_missing"
+        )
+        text = self._text(config, "GENERIC_SLURM")
+        self.assertIn(f"{pot_dir}  [found]", text)
+        self.assertIn(f"{vasp}  [found]", text)
+        self.assertIn(f"{vasp}_missing  [NOT FOUND on this machine]", text)
+        self.assertIn("none - already on PATH", text)
+
+    def test_unset_values_are_flagged(self):
+        text = self._text(self.defaults["GENERIC_SGE"], "GENERIC_SGE")
+        self.assertIn("pot_dir:             (not set) - POTCARs cannot be built", text)
+        self.assertIn("launched with:     (not set)", text)
+        self.assertIn("parallel env (-pe):  SGE_QUEUE_NAME", text)
+        self.assertNotIn("qos:", text)
+        self.assertIn("built-in defaults are used", text)
+
+    def test_menu_reports_an_undetected_system(self):
+        import gogophono.main as main
+        from gogophono.io_menu import config as cfg
+
+        out = io.StringIO()
+        with mock.patch.object(cfg, "get_all_configs", return_value=self.defaults), \
+                mock.patch.object(cfg, "get_system_name", side_effect=RuntimeError("Could not detect system")), \
+                mock.patch.object(main, "ensure_user_workflow_config", return_value=Path("cfg.yaml")), \
+                mock.patch("sys.stdout", out):
+            main.show_settings_menu()
+        self.assertIn("ERROR: Could not detect system", out.getvalue())
+
+    def test_menu_prints_the_detected_system(self):
+        import gogophono.main as main
+        from gogophono.io_menu import config as cfg
+
+        out = io.StringIO()
+        with mock.patch.object(cfg, "get_all_configs", return_value=self.defaults), \
+                mock.patch.object(cfg, "get_system_name", return_value="csf4"), \
+                mock.patch.object(cfg, "get_template_dir", return_value=Path("templates")), \
+                mock.patch.object(main, "ensure_user_workflow_config", return_value=Path("cfg.yaml")), \
+                mock.patch("sys.stdout", out):
+            main.show_settings_menu()
+        text = out.getvalue()
+        self.assertIn("System: csf4", text)
+        self.assertIn("vasp/5.4.4-iomkl-2020.02", text)
+        self.assertIn("other systems:       csf3, ARCHER", text)
+
+
 if __name__ == "__main__":
     unittest.main()

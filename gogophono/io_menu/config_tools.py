@@ -197,3 +197,136 @@ def apply_update(plan):
 
 def format_path(path):
     return ".".join(str(part) for part in path)
+
+
+# --- settings summary -------------------------------------------------------
+
+_SOFTWARE = (("vasp_std", "VASP (std)"), ("vasp_gam", "VASP (gamma)"), ("anaconda", "Python"))
+
+
+def _row(label, value, indent=2):
+    return f"{' ' * indent}{label + ':':<20} {value}"
+
+
+def _or_unset(value):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return "(not set)"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(v) for v in value) if value else "(none)"
+    return str(value)
+
+
+def _executable_note(name):
+    """Whether a full-path executable exists; bare names come from the modules."""
+    if not name or not str(name).strip():
+        return ""
+    path = Path(str(name)).expanduser()
+    if path.is_absolute():
+        return "  [found]" if path.is_file() else "  [NOT FOUND on this machine]"
+    return ""
+
+
+def settings_summary(config, system_name, *, raw_system=None, settings_path=None,
+                     template_dir=None, hostname=None, other_systems=()):
+    """The main settings gogophono runs with on this system, as printable lines.
+
+    ``config`` is the system's effective block (packaged defaults, the user's
+    file and the selected profile already applied); ``raw_system`` is the same
+    block before the profile, used to list the profiles on offer.
+    """
+    from gogophono.tools import potcar_select
+
+    raw_system = raw_system if raw_system is not None else config
+    lines = []
+    if settings_path:
+        lines.append(_row("Settings file", settings_path, indent=0))
+    if template_dir:
+        lines.append(_row("VASP templates", template_dir, indent=0))
+
+    detected = f" (detected from hostname '{hostname}')" if hostname else ""
+    lines += ["", f"System: {system_name}{detected}"]
+    lines.append(_row("scheduler", _or_unset(config.get("type"))))
+    profiles = list((raw_system.get("profiles") or {}).keys())
+    profile = raw_system.get("profile") or ""
+    offered = f"  (available: {', '.join(profiles)})" if profiles else ""
+    lines.append(_row("profile", (profile or "none - base settings") + offered))
+    if other_systems:
+        lines.append(_row("other systems", ", ".join(other_systems)))
+
+    job, hpc = config.get("job") or {}, config.get("hpc") or {}
+    lines += ["", "Job submission"]
+    lines.append(_row("account", _or_unset(job.get("account"))))
+    queue_label = "parallel env (-pe)" if config.get("type") == "SGE" else "partition"
+    lines.append(_row(queue_label, _or_unset(hpc.get("parallel_environments"))))
+    if hpc.get("parallel_environments_multinode"):
+        lines.append(_row("multinode", hpc["parallel_environments_multinode"]))
+    if config.get("type") != "SGE":
+        lines.append(_row("qos", _or_unset(hpc.get("qos"))))
+    if hpc.get("extra_directives"):
+        lines.append(_row("extra directives", _or_unset(hpc["extra_directives"])))
+    if hpc.get("max_array_size"):
+        lines.append(_row("max array size", hpc["max_array_size"]))
+
+    software = config.get("software") or {}
+    lines += ["", "Executables"]
+    for key, label in _SOFTWARE:
+        entry = software.get(key)
+        if not isinstance(entry, dict):
+            lines.append(_row(label, "(not set)"))
+            continue
+        name = entry.get("executable_name")
+        lines.append(_row(label, _or_unset(name) + _executable_note(name)))
+        modules = entry.get("modules") or []
+        if modules == ["PATH"]:
+            modules_text = "none - already on PATH"
+        else:
+            modules_text = _or_unset(modules)
+        lines.append(_row("  modules", modules_text))
+        if key != "anaconda":
+            lines.append(_row("  launched with", _or_unset(entry.get("executable_cmd"))))
+
+    environment = config.get("environment") or {}
+    if environment:
+        lines += ["", "Job environment"]
+        lines.append(_row("module purge", "yes" if environment.get("module_purge") else "no"))
+        for name, value in (environment.get("exports") or {}).items():
+            lines.append(_row(f"export {name}", value))
+
+    pot_dir = str(config.get("pot_dir") or "").strip()
+    lines += ["", "POTCARs"]
+    if pot_dir:
+        found = "  [found]" if Path(pot_dir).expanduser().is_dir() else "  [NOT FOUND on this machine]"
+        lines.append(_row("pot_dir", pot_dir + found))
+        try:
+            pot_set = potcar_select.pot_set_from_config(config)
+            lines.append(_row("set / functional", f"potpaw.{pot_set.version} / {pot_set.functional}"))
+            lines += [f"    note: {note}" for note in pot_set.notes]
+        except ValueError as exc:
+            lines.append(_row("set / functional", f"ERROR: {exc}"))
+        overrides, notes = potcar_select.config_overrides(config)
+        if overrides:
+            lines.append(_row(
+                "overrides", ", ".join(f"{el} -> {name}" for el, name in overrides.items())
+            ))
+        lines += [f"    note: {note}" for note in notes]
+    else:
+        lines.append(_row("pot_dir", "(not set) - POTCARs cannot be built"))
+
+    resources = config.get("resources") or {}
+    lines += ["", "Job sizing"]
+    if resources:
+        for key, label, unit in (
+            ("cores_per_node", "cores per node", ""),
+            ("mem_per_node_gb", "memory per node", " GB"),
+            ("max_nodes", "max nodes", ""),
+            ("exclusive_nodes", "whole nodes", ""),
+            ("default_walltime", "default walltime", ""),
+        ):
+            if key in resources:
+                value = resources[key]
+                if isinstance(value, bool):
+                    value = "yes" if value else "no"
+                lines.append(_row(label, f"{value}{unit}"))
+    else:
+        lines.append("  (no 'resources' block - built-in defaults are used)")
+    return lines

@@ -1803,6 +1803,7 @@ def tools_menu():
         section("Settings file (workflow_config.yaml)")
         item("7. Add new options to my config, keeping my settings")
         item("8. Restore my config to the defaults")
+        item("9. Show my current settings (system, VASP, POTCARs)")
         item("\nq. Return to main menu")
         choice = menu_choice("\nChoose a tools menu option: ")
 
@@ -1862,6 +1863,9 @@ def tools_menu():
                 case "8":
                     restore_config_menu()
                     pause()
+                case "9":
+                    show_settings_menu()
+                    pause()
                 case "q":
                     break
                 case _:
@@ -1916,6 +1920,50 @@ def update_config_menu():
         return
     backup = config_tools.apply_update(plan)
     print(f"Updated. The previous file is saved as {backup}")
+
+
+def show_settings_menu():
+    """Print the main settings in use on this system (read-only)."""
+    import socket
+
+    from gogophono.io_menu.config import (
+        apply_profile,
+        get_all_configs,
+        get_system_name,
+        get_template_dir,
+    )
+
+    all_configs = get_all_configs()
+    path = ensure_user_workflow_config()
+    try:
+        system_name = get_system_name()
+    except RuntimeError as exc:
+        print(f"Settings file: {path}\n\nERROR: {exc}")
+        print(
+            "Add a system named after a part of this machine's hostname to the "
+            "settings file, or edit one of those listed."
+        )
+        return
+    raw_system = all_configs.get(system_name) or {}
+    try:
+        config = apply_profile(raw_system, system_name)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}")
+        return
+    lines = config_tools.settings_summary(
+        config,
+        system_name,
+        raw_system=raw_system,
+        settings_path=path,
+        template_dir=get_template_dir(),
+        hostname=socket.gethostname(),
+        other_systems=[name for name in all_configs if name != system_name],
+    )
+    print("\n".join(lines))
+    print(
+        "\nThese are the settings this session started with: your file laid over "
+        "the packaged defaults. Edits to the file apply when gogophono restarts."
+    )
 
 
 def restore_config_menu():

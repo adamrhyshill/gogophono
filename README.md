@@ -169,6 +169,13 @@ checks the result before writing. **Tools → Restore my config to the
 defaults** resets the file; you have to type `yes` to confirm. Both save a
 timestamped backup next to the file first.
 
+To check what gogophono will actually use, **Tools → Show my current settings**
+prints the detected system and profile, the account and partition, each VASP
+and Python executable with its modules and launch command, the job environment,
+`pot_dir` with the detected potential set, and the job-sizing limits. Full paths
+to executables and `pot_dir` are marked `[found]` or `[NOT FOUND on this
+machine]`. It only reads the file and never changes it.
+
 User-editable INCAR templates are copied to
 `~/.config/gogophono/templates/vasp_inputs/` the same way. Edit them there.
 
