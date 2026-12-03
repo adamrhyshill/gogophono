@@ -115,10 +115,18 @@ INHERIT_CONVERGENCE_PROMPT = (
     "if it could change the electronic character (a gap opening or closing) or "
     "the magnetic order. (y/n): "
 )
-from gogophono.io_menu.config import load_workflow_config, ensure_user_templates
+from gogophono.io_menu.config import (
+    load_workflow_config,
+    ensure_user_templates,
+    ensure_user_workflow_config,
+    get_config,
+)
+from gogophono.io_menu import config_tools
+from gogophono.tools import potcar_select
 from gogophono.io_menu import output
 from gogophono.io_menu import mode
 from gogophono.io_menu import magnetism
+from gogophono.io_menu import accuracy
 from gogophono.io_menu import defaults
 from gogophono.workflow import status_report
 from gogophono.tools import lattice_energy
@@ -142,6 +150,11 @@ mode.set_mode_setting(struct_mode)
 # Magnetism treatment for generated INCARs ('auto'/'off'/'on'): applying the
 # default here (and on change) propagates to gogophono.tools.vasp_parse.write_incar.
 magnetism.set_magnetism(defaults.MAGNETISM)
+
+# Which of VASP's recommended potential tables new POTCARs use ('standard' /
+# 'gw' / 'high'): applying the default here (and on change) propagates to
+# gogophono.tools.vasp_parse.create_potcar.
+accuracy.set_accuracy(defaults.POTCAR_ACCURACY)
 
 # ensure yaml file and VASP input templates are present in ~/.config - copy any
 # that are missing (never overwrites the user's edited copies)
@@ -1787,6 +1800,9 @@ def tools_menu():
         item("5. Compare two structures")
         section("Housekeeping")
         item("6. Clean calculation directory (reclaim disk)")
+        section("Settings file (workflow_config.yaml)")
+        item("7. Add new options to my config, keeping my settings")
+        item("8. Restore my config to the defaults")
         item("\nq. Return to main menu")
         choice = menu_choice("\nChoose a tools menu option: ")
 
@@ -1840,11 +1856,88 @@ def tools_menu():
                     else:
                         print("Nothing deleted.")
                     pause()
+                case "7":
+                    update_config_menu()
+                    pause()
+                case "8":
+                    restore_config_menu()
+                    pause()
                 case "q":
                     break
                 case _:
                     print("\nERROR: Invalid choice in tools menu.")
                     pause()
+
+
+def _print_paths(title, paths, limit=25):
+    if not paths:
+        return
+    print(f"\n{title} ({len(paths)}):")
+    for path in paths[:limit]:
+        print(f"  {config_tools.format_path(path)}")
+    if len(paths) > limit:
+        print(f"  ... and {len(paths) - limit} more")
+
+
+def update_config_menu():
+    """Rebuild the user's config from the packaged one, keeping their settings."""
+    path = ensure_user_workflow_config()
+    try:
+        plan = config_tools.plan_update()
+    except ImportError:
+        print(
+            "Updating the config needs the ruamel.yaml package (it keeps the "
+            "file's comments): pip install ruamel.yaml"
+        )
+        return
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}")
+        return
+    if plan.unchanged:
+        print(f"{path} is already up to date - nothing to add.")
+        return
+    print(f"Updating {path}")
+    if plan.added:
+        _print_paths("New settings to add, with their default values", plan.added)
+    else:
+        print(
+            "\nNo settings are missing; the update brings in the current layout "
+            "and the comments describing each option (e.g. optional settings)."
+        )
+    _print_paths("Your values that differ from the defaults - kept", plan.changed)
+    _print_paths("Settings and systems of your own - kept", plan.custom)
+    print(
+        "\nEvery current setting is kept (checked by reloading the result), so "
+        "gogophono behaves exactly as before. Comments you wrote on their own "
+        "lines inside a block may not all carry over; the backup keeps them."
+    )
+    if not get_confirm("Write the updated config? (y/n): "):
+        print("Not written - your config is unchanged.")
+        return
+    backup = config_tools.apply_update(plan)
+    print(f"Updated. The previous file is saved as {backup}")
+
+
+def restore_config_menu():
+    """Replace the user's config with the packaged defaults, after typing 'yes'."""
+    path = ensure_user_workflow_config()
+    print(
+        f"This replaces {path} with the packaged defaults.\n"
+        "Every setting in it goes back to default: accounts, modules, "
+        "executables, pot_dir, pot_overrides, resources - and any systems you "
+        "added are removed.\n"
+        "A backup of the current file is saved next to it first."
+    )
+    answer = ask("Type 'yes' to restore the defaults (anything else cancels): ")
+    if answer.strip().lower() != "yes":
+        print("Not restored - your config is unchanged.")
+        return
+    backup = config_tools.restore_defaults()
+    print(
+        f"Restored. The previous file is saved as {backup}\n"
+        "Restart gogophono to use the defaults - this session keeps the settings "
+        "it started with."
+    )
 
 
 ####### workflow sub-menus (high-throughput batch stages) ######
@@ -2868,7 +2961,7 @@ def _two_columns(left, right):
     print(f" {left:<{_MAIN_MENU_COL}}{right}")
 
 
-def _print_main_menu_items(struct_mode, mag_state, output_state):
+def _print_main_menu_items(struct_mode, mag_state, output_state, pot_state):
     """The main menu: workflow first, then the single-structure toolbox, then
     the lettered tools/settings. Numbers launch stage menus; letters are
     everything else, all lower case."""
@@ -2886,14 +2979,187 @@ def _print_main_menu_items(struct_mode, mag_state, output_state):
         )
     print()
     _two_columns(f"t. {MAIN_MENU_ITEMS['t'][0]}", f"m. Operation mode ({struct_mode})")
-    _two_columns(f"s. Magnetism ({mag_state})", f"v. Output ({output_state})")
+    _two_columns(f"s. Magnetism ({mag_state})", f"p. Potentials ({pot_state})")
+    print(f" v. Output ({output_state})")
     print("\n q. Exit")
     # register the options so choosing one clears the menu away (q exits)
     for key, (label, _) in MAIN_MENU_ITEMS.items():
         register(key, label)
     register("m", "Operation mode")
     register("s", "Magnetism")
+    register("p", "Potentials")
     register("v", "Output")
+
+
+def potential_menu():
+    """Choose which of VASP's recommended potential tables new POTCARs use."""
+    current = accuracy.get_accuracy()
+    print(
+        f"\nPseudopotentials for new POTCARs. Currently "
+        f"{accuracy.ACCURACY_NAMES[current]} ({current})."
+    )
+    pot_set = None
+    pot_dir = None
+    try:
+        config = get_config()
+        pot_dir = config.get("pot_dir", "")
+        potcar_select.load_config_overrides(config)
+        pot_set = potcar_select.pot_set_from_config(config)
+        print(f"Potential set: {pot_set.label}, from pot_dir '{pot_dir}'.")
+        for note in pot_set.notes:
+            print(f"  {note}")
+    except Exception as exc:  # unregistered host, bad pot_set override, ...
+        print(f"Potential set: could not be worked out ({exc}).")
+    # what each choice means depends on the set: potpaw.54 has no reference
+    # table, so its high-accuracy option is its GW table
+    on_54 = pot_set is not None and pot_set.version == "54"
+    descriptions = {
+        "standard": "standard DFT: relaxations, phonons, transport (default)",
+        "gw": "many unoccupied states: optics, GW (VASP's GW table)",
+        "high": (
+            "VASP's GW table (_GW potentials; potpaw.54 has no reference table)"
+            if on_54
+            else "VASP's reference table: hard _h/_GW potentials, much more expensive"
+        ),
+    }
+    keys = {"standard": "s", "gw": "u", "high": "h"}
+    options = (
+        potcar_select.accuracy_options(pot_set)
+        if pot_set is not None
+        else accuracy.VALID_ACCURACY
+    )
+    if current not in options:
+        print(
+            f"  ({accuracy.ACCURACY_NAMES[current]} is not offered for "
+            f"{pot_set.label}; it uses the GW table, as high accuracy does.)"
+        )
+    for option in options:
+        label = accuracy.ACCURACY_SHORT[option]
+        print(f"  [{keys[option]}] {label:<18}- {descriptions[option]}")
+    overrides = accuracy.get_overrides()
+    from_config = accuracy.get_config_overrides()
+    print("\n  [e] Hand-pick the potential for one or more elements")
+    if overrides:
+        print("  [c] Clear all hand-picked potentials")
+        print(
+            "  Hand-picked (used instead of the above): "
+            + ", ".join(
+                f"{el} -> {name}"
+                + (" (config)" if from_config.get(el) == name else "")
+                for el, name in overrides.items()
+            )
+        )
+    print("  [Enter] Cancel")
+    sub = ask("Choose: ").strip().lower()
+    if sub == "e":
+        if pot_set is None:
+            print("Cannot list potentials without a pot_dir for this system.")
+        else:
+            pick_element_potentials(pot_set, pot_dir)
+        return
+    if sub == "c" and overrides:
+        accuracy.clear_override()
+        print("Hand-picked potentials cleared - every element uses the recommendation.")
+        if from_config:
+            print(
+                "This is for this session only: the config's pot_overrides ("
+                + ", ".join(from_config)
+                + ") apply again when gogophono restarts."
+            )
+        return
+    # the letters, plus the names spelled out
+    aliases = {
+        "s": "standard", "standard": "standard",
+        "u": "gw", "gw": "gw", "unoccupied": "gw",
+        "h": "high", "high": "high", "r": "high", "reference": "high",
+    }
+    new_accuracy = aliases.get(sub)
+    if new_accuracy not in options:
+        if sub:
+            print(f"'{sub}' is not one of the options.")
+        return
+    accuracy.set_accuracy(new_accuracy)
+    print(
+        f"Potentials set to {accuracy.ACCURACY_NAMES[new_accuracy]} "
+        f"({new_accuracy}). Applies to POTCARs built from now on. Existing POTCARs "
+        "are kept: to change a structure's, delete its POTCAR and rerun its "
+        "convergence test (ENCUT is converged for the POTCAR it ran with)."
+    )
+    if pot_set is not None:
+        _, notes = potcar_select.choose_potentials([], pot_set, new_accuracy)
+        for note in notes:
+            print(note)
+    if overrides:
+        print(
+            "Hand-picked potentials still apply to "
+            + ", ".join(overrides)
+            + " ([c] in this menu clears them)."
+        )
+
+
+def pick_element_potentials(pot_set, pot_dir):
+    """Hand-pick, element by element, which potential in pot_dir new POTCARs use.
+
+    Lists every potential folder for each element (with its valence electrons
+    and ENMAX from the POTCAR header), marking VASP's recommendation for the
+    current accuracy. A pick holds for the rest of the session, whatever the
+    accuracy, until reverted here or cleared.
+    """
+    elements = potcar_select.parse_elements(
+        ask("Elements (e.g. 'Sn Se', or a formula like SnSe2): ")
+    )
+    if not elements:
+        print("No elements given.")
+        return
+    current_accuracy = accuracy.get_accuracy()
+    for element in elements:
+        options = potcar_select.available_potentials(pot_dir, element)
+        if not options:
+            print(f"\n{element}: no potentials found in '{pot_dir}'.")
+            continue
+        (recommended,), _ = potcar_select.choose_potentials(
+            [element], pot_set, current_accuracy
+        )
+        picked = accuracy.get_overrides().get(element)
+        print(f"\n{element}: potentials in {pot_dir}")
+        for number, (name, valence, enmax) in enumerate(options, start=1):
+            valence_text = f"{valence:g} e-" if valence is not None else "? e-"
+            enmax_text = f"ENMAX {enmax:g} eV" if enmax is not None else "ENMAX ?"
+            marks = []
+            if name == recommended:
+                marks.append(f"recommended, {accuracy.ACCURACY_SHORT[current_accuracy]}")
+            if name == picked:
+                marks.append("hand-picked")
+            mark_text = f"  ({'; '.join(marks)})" if marks else ""
+            print(f"  [{number:>2}] {name:<12} {valence_text:<7} {enmax_text}{mark_text}")
+        if recommended not in {name for name, _, _ in options}:
+            print(f"  (the recommended {recommended} is not in this folder)")
+        print("  [r] Use the recommended potential")
+        print("  [Enter] Keep the current choice")
+        pick = ask(f"Potential for {element}: ").strip().lower()
+        if pick == "r":
+            accuracy.clear_override(element)
+            print(f"{element}: back to the recommendation ({recommended}).")
+            if element in accuracy.get_config_overrides():
+                print(
+                    f"  (for this session - the config's pot_overrides sets {element} "
+                    "again on restart)"
+                )
+        elif pick.isdigit() and 1 <= int(pick) <= len(options):
+            name = options[int(pick) - 1][0]
+            accuracy.set_override(element, name)
+            print(f"{element}: using {name} for POTCARs built from now on.")
+            if element not in accuracy.get_config_overrides():
+                print(
+                    f"  (this session only - add '{element}: {name}' under "
+                    "pot_overrides in your workflow_config.yaml to keep it)"
+                )
+        elif pick:
+            print(f"'{pick}' is not one of the options - {element} unchanged.")
+    print(
+        "\nExisting POTCARs are kept: delete a structure's POTCAR and rerun its "
+        "convergence test to use the new choice."
+    )
 
 
 def main_menu():
@@ -2904,7 +3170,10 @@ def main_menu():
         menu_title("Main Menu", show=False)
         mag_state = magnetism.get_magnetism()
         output_state = "silent" if output.is_silent() else "verbose"
-        _print_main_menu_items(struct_mode, mag_state, output_state)
+        pot_state = accuracy.ACCURACY_SHORT[accuracy.get_accuracy()]
+        if accuracy.get_overrides():
+            pot_state += f", {len(accuracy.get_overrides())} hand-picked"
+        _print_main_menu_items(struct_mode, mag_state, output_state, pot_state)
         # top level: Esc just redraws, Ctrl+C quits (see main)
         choice = menu_choice("\nSelect an option: ", back=None)
         choice = MAIN_MENU_ALIASES.get(choice, choice)
@@ -2977,6 +3246,9 @@ def main_menu():
                         "Applies to INCARs generated from now on."
                     )
                 pause()
+            elif choice == "p":
+                potential_menu()
+                pause()
             elif choice == "v":
                 # flip verbosity via the single control point; this also (un)mutes
                 # the benign ase/pymatgen CIF warnings
@@ -2993,8 +3265,22 @@ def main_menu():
 
 
 # Run the full menu system
+def _seed_pot_overrides():
+    """Apply the config's pot_overrides before the first menu is drawn, so the
+    main menu's hand-picked count is right; pause if there is a problem to
+    read before the screen is cleared."""
+    try:
+        config = get_config()
+    except Exception:
+        # unregistered host: reported when a job script is first written
+        return
+    if config and potcar_select.load_config_overrides(config):
+        pause()
+
+
 def main():
     try:
+        _seed_pot_overrides()
         main_menu()
     except KeyboardInterrupt:
         # Ctrl+C: at a question anywhere in the menus (prompts.Quit, after the

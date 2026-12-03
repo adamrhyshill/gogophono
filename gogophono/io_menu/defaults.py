@@ -23,6 +23,14 @@ STRUCT_MODE = "auto"
 # (e.g. d0 transition metals like Ti(IV) in SrTiO3).
 MAGNETISM = "auto"
 
+# Which of VASP's recommended PAW potential tables new POTCARs use (see
+# gogophono.io_menu.accuracy): "standard" for standard DFT, "gw" for
+# calculations needing many unoccupied states (optics, GW; potpaw.64 only),
+# "high" for high accuracy (potpaw.64: the reference table; potpaw.54: the GW
+# table). The potential set (potpaw.54/.64) and functional (PBE/LDA) are
+# detected from the config's pot_dir.
+POTCAR_ACCURACY = "standard"
+
 # --- Convergence acceptance thresholds ---
 
 # Pressure / k-points convergence threshold, in kbar. A parameter counts as

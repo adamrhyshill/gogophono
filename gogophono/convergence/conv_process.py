@@ -58,6 +58,9 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
             potcar_ready = vp.create_potcar(new_poscar_path)
 
         if potcar_ready:
+            # the INCAR comes straight from the template, so check here that
+            # its functional suits the POTCAR (a kept one included)
+            vp.check_functional(conv_folder_path / "INCAR")
             # size cores/nodes from the structure (no-op unless auto-sizing was
             # requested)
             resources = hpc.resolve_resources_for_poscar(resources, new_poscar_path)

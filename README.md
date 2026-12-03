@@ -48,11 +48,28 @@ recognised as well.
 1. Copy one of them in your config file.
 2. Rename the copy to a part of your cluster's hostname.
 3. Fill in the account, partition, modules, executables and `pot_dir`.
+   Each element gets VASP's recommended potential for the set in `pot_dir`
+   (potpaw.54 or .64, PBE or LDA, read from the folder name - or set
+   `pot_set` / `pot_functional` if the name does not say). The main menu's
+   **Potentials** option switches between VASP's tables
+   (<https://vasp.at/wiki/Recommended_pseudopotentials>): for potpaw.64,
+   standard, unoccupied states (GW table) and high accuracy (reference table);
+   for potpaw.54, standard and high accuracy (GW table). It can also
+   hand-pick any element's potential from those in `pot_dir` for the session;
+   to keep a choice, add it under `pot_overrides` (e.g. `Sn: Sn_d_GW`).
 4. Optionally, add a `resources:` block with your node specifications (see the
    `csf4` entry for the fields).
 
 If no entry matches the hostname, gogophono stops with an error that lists the
 available systems when it first writes a job script.
+
+Your config is never rewritten automatically; new settings work anyway, because
+the packaged defaults fill in whatever your file leaves out. To see them in the
+file, use **Tools → Add new options to my config**. It rebuilds the file with
+every current option and its comments, keeps all your values and systems, and
+checks the result before writing. **Tools → Restore my config to the
+defaults** resets the file; you have to type `yes` to confirm. Both save a
+timestamped backup next to the file first.
 
 User-editable INCAR templates are copied to
 `~/.config/gogophono/templates/vasp_inputs/` the same way. Edit them there.

@@ -172,6 +172,18 @@ GENERIC_SLURM:
   # pot_dir is read as config["pot_dir"], so it belongs at system level - not
   # nested under software
   pot_dir: ""
+  # optional: the potential set and functional in pot_dir. Normally detected
+  # from its name (e.g. potpaw_PBE.64 -> set 64, PBE); set these only if the
+  # name does not say. They choose which of VASP's recommended potentials
+  # each element gets.
+  # pot_set: 64            # 54 or 64
+  # pot_functional: PBE    # PBE or LDA
+  # optional: potentials to use instead of VASP's recommendation, by element
+  # (folder names in pot_dir). They apply whatever accuracy is chosen in the
+  # menu, which can change them for a session; quote 'No' (nobelium).
+  # pot_overrides:
+  #   Sn: Sn_d_GW
+  #   Se: Se
 
 GENERIC_SGE:
   type: "SGE"
@@ -200,3 +212,15 @@ GENERIC_SGE:
   # pot_dir is read as config["pot_dir"], so it belongs at system level - not
   # nested under software
   pot_dir: ""
+  # optional: the potential set and functional in pot_dir. Normally detected
+  # from its name (e.g. potpaw_PBE.64 -> set 64, PBE); set these only if the
+  # name does not say. They choose which of VASP's recommended potentials
+  # each element gets.
+  # pot_set: 64            # 54 or 64
+  # pot_functional: PBE    # PBE or LDA
+  # optional: potentials to use instead of VASP's recommendation, by element
+  # (folder names in pot_dir). They apply whatever accuracy is chosen in the
+  # menu, which can change them for a session; quote 'No' (nobelium).
+  # pot_overrides:
+  #   Sn: Sn_d_GW
+  #   Se: Se

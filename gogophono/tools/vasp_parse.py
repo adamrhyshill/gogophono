@@ -12,110 +12,11 @@ from gogophono.io_menu.config import get_template_dir
 from gogophono.io_menu.mode import get_struct_mode
 from gogophono.io_menu.magnetism import get_magnetism
 from gogophono.io_menu.output import ok, say
+from gogophono.tools import potcar_select
 
 from importlib_resources import files
 
 silent = True
-
-pref_potcar = {
-    "H": ["H", 1, "1s1", 250.0],
-    "He": ["He", 2, "1s2", 478.896],
-    "Li": ["Li_sv", 3, "1s2 2s1", 499.034],
-    "Be": ["Be", 2, "2s1.99 2p0.01", 247.543],
-    "B": ["B", 3, "2s2 2p1", 318.614],
-    "C": ["C", 4, "2s2 2p2", 400.0],
-    "N": ["N", 5, "2s2 2p3", 400.0],
-    "O": ["O", 6, "2s2 2p4", 400.0],
-    "F": ["F", 7, "2s2 2p5", 400.0],
-    "Ne": ["Ne", 8, "2s2 2p6", 343.606],
-    "Na": ["Na_pv", 7, "2p6 3s1", 259.561],
-    "Mg": ["Mg", 2, "3s2", 200.0],
-    "Al": ["Al", 3, "3s2 3p1", 240.3],
-    "Si": ["Si", 4, "3s2 3p2", 245.345],
-    "P": ["P", 5, "3s2 3p3", 255.04],
-    "S": ["S", 6, "3s2 3p4", 258.689],
-    "Cl": ["Cl", 7, "3s2 3p5", 262.472],
-    "Ar": ["Ar", 8, "3s2 3p6", 266.408],
-    "K": ["K_sv", 9, "3s2 3p6 4s1", 259.264],
-    "Ca": ["Ca_sv", 10, "3s2 3p6 4s2", 266.622],
-    "Sc": ["Sc_sv", 11, "3s2 3p6 3d2 4s1", 222.66],
-    "Ti": ["Ti_sv", 12, "3s2 3p6 3d3 4s1", 274.61],
-    "V": ["V_sv", 13, "3s2 3p6 3d4 4s1", 263.673],
-    "Cr": ["Cr_pv", 12, "3p6 3d5 4s1", 265.681],
-    "Mn": ["Mn_pv", 13, "3p6 3d6 4s1", 269.864],
-    "Fe": ["Fe", 8, "3d7 4s1", 267.882],
-    "Co": ["Co", 9, "3d8 4s1", 267.968],
-    "Ni": ["Ni", 10, "3d9 4s1", 269.532],
-    "Cu": ["Cu", 11, "3d10 4s1", 295.446],
-    "Zn": ["Zn", 12, "3d10 4s2", 276.723],
-    "Ga": ["Ga_d", 13, "3d10 4s2 4p1", 282.691],
-    "Ge": ["Ge_d", 14, "3d10 4s2 4p2", 310.294],
-    "As": ["As", 5, "4s2 4p3", 208.702],
-    "Se": ["Se", 6, "4s2 4p4", 211.555],
-    "Br": ["Br", 7, "4s2 4p5", 216.285],
-    "Kr": ["Kr", 8, "4s2 4p6", 185.331],
-    "Rb": ["Rb_sv", 9, "4s2 4p6 4d0.001 5s0.999", 220.112],
-    "Sr": ["Sr_sv", 10, "4s2 4p6 4d0.001 5s1.999", 229.353],
-    "Y": ["Y_sv", 11, "4s2 4p6 4d2 5s1", 202.626],
-    "Zr": ["Zr_sv", 12, "4s2 4p6 4d3 5s1", 229.898],
-    "Nb": ["Nb_sv", 13, "4s2 4p6 4d4 5s1", 293.235],
-    "Mo": ["Mo_sv", 14, "4s2 4p6 4d5 5s1", 242.676],
-    "Tc": ["Tc_pv", 13, "4p6 4d6 5s1", 263.523],
-    "Ru": ["Ru_pv", 14, "4p6 4d7 5s1", 240.049],
-    "Rh": ["Rh_pv", 15, "4p6 4d8 5s1", 247.408],
-    "Pd": ["Pd", 10, "4d9 5s1", 250.925],
-    "Ag": ["Ag", 11, "4d10 5s1", 249.844],
-    "Cd": ["Cd", 12, "4d10 5s2", 274.336],
-    "In": ["In_d", 13, "4d10 5s2 5p1", 239.211],
-    "Sn": ["Sn_d", 14, "4d10 5s2 5p2", 241.083],
-    "Sb": ["Sb", 5, "5s2 5p3", 172.069],
-    "Te": ["Te", 6, "5s2 5p4", 174.982],
-    "I": ["I", 7, "5s2 5p5", 175.647],
-    "Xe": ["Xe", 8, "5s2 5p6", 153.118],
-    "Cs": ["Cs_sv", 9, "5s2 5p6 6s1", 220.318],
-    "Ba": ["Ba_sv", 10, "5s2 5p6 5d0.01 6s1.99", 187.181],
-    "La": ["La", 11, "4f0.0001 5s2 5p6 5d0.9999 6s2", 219.292],
-    "Ce": ["Ce", 12, "4f1 5s2 5p6 5d1 6s2", 273.042],
-    "Pr": ["Pr_3", 11, "5s2 5p6 5d1 6s2", 181.719],
-    "Nd": ["Nd_3", 11, "5s2 5p6 5d1 6s2", 182.619],
-    "Pm": ["Pm_3", 11, "5s2 5p6 5d1 6s2", 176.959],
-    "Sm": ["Sm_3", 11, "5s2 5p6 5d1 6s2", 177.087],
-    "Eu": ["Eu_2", 8, "5p6 6s2", 99.328],
-    "Gd": ["Gd_3", 9, "5p6 5d1 6s2", 154.332],
-    "Tb": ["Tb_3", 9, "5p6 5d1 6s2", 155.613],
-    "Dy": ["Dy_3", 9, "5p6 5d1 6s2", 155.713],
-    "Ho": ["Ho_3", 9, "5p6 5d1 6s2", 154.137],
-    "Er": ["Er_3", 9, "5p6 5d1 6s2", 155.037],
-    "Tm": ["Tm_3", 9, "5p6 5d1 6s2", 149.221],
-    "Yb": ["Yb_2", 8, "5p6 6s2", 112.578],
-    "Lu": ["Lu_3", 9, "5p6 5d1 6s2", 154.992],
-    "Hf": ["Hf_pv", 10, "5p6 5d3 6s1", 220.334],
-    "Ta": ["Ta_pv", 11, "5p6 5d4 6s1", 223.667],
-    "W": ["W_sv", 14, "5s2 5p6 5d5 6s1", 223.057],
-    "Re": ["Re", 7, "5d6 6s1", 226.216],
-    "Os": ["Os", 8, "5d7 6s1", 228.022],
-    "Ir": ["Ir", 9, "5d8 6s1", 210.864],
-    "Pt": ["Pt", 10, "5d9 6s1", 230.283],
-    "Au": ["Au", 11, "5d10 6s1", 229.943],
-    "Hg": ["Hg", 12, "5d10 6s2", 233.204],
-    "Tl": ["Tl_d", 13, "5d10 6s2 6p1", 237.053],
-    "Pb": ["Pb_d", 14, "5d10 6s2 6p2", 237.835],
-    "Bi": ["Bi_d", 15, "5d10 6s2 6p3", 242.839],
-    "Po": ["Po_d", 16, "5d10 6s2 6p4", 264.565],
-    "At": ["At", 7, "6s2 6p5", 161.43],
-    "Rn": ["Rn", 8, "6s2 6p6", 151.497],
-    "Fr": ["Fr_sv", 9, "6s2 6p6 7s1", 214.54],
-    "Ra": ["Ra_sv", 10, "6s2 6p6 7s2", 237.367],
-    "Ac": ["Ac", 11, "6s2 6p6 6d1 7s2", 172.351],
-    "Th": ["Th", 12, "5f1 6s2 6p6 6d1 7s2", 247.306],
-    "Pa": ["Pa", 13, "5f1 6s2 6p6 6d2 7s2", 252.193],
-    "U": ["U", 14, "5f2 6s2 6p6 6d2 7s2", 252.502],
-    "Np": ["Np", 15, "5f3 6s2 6p6 6d2 7s2", 254.26],
-    "Pu": ["Pu", 16, "5f4 6s2 6p6 6d2 7s2", 254.353],
-    "Am": ["Am", 17, "5f5 6s2 6p6 6d2 7s2", 255.875],
-    "Cm": ["Cm", 18, "5f6 6s2 6p6 6d2 7s2", 257.953],
-    "Cf": ["Cf", 20, "5f8 6s2 6p6 6d2 7s2", 414.614],
-}
 
 
 def format_incar_value(value):
@@ -293,64 +194,61 @@ def check_all_overlaps(coords, tol=1e-3):
         return True
 
 
-## Create POTCAR for POSCAR - returns true if successful, false if not
 def create_potcar(poscar_path):
-    # find atom types in file - read line 6
-    poscar = open(poscar_path, "r")
-    pos_data = poscar.readlines()
-    ### hardcoded for line 6 in POSCAR
-    atom_line = pos_data[5].split()
+    """Build the POTCAR for a POSCAR from the configured ``pot_dir``.
 
-    sim_dir = Path(poscar_path).parent
-    # location for combined POTCAR to save
-    potcar_path = Path(sim_dir / "POTCAR")
-    # check if exists, delete if it does
-    if potcar_path.exists():
-        potcar_path.unlink()
-    # open file for combining POTCARs
-    potcar_file = open(potcar_path, "a")
+    One potential per species on the POSCAR's element line (line 6, VASP5),
+    in that order. Which potential each element gets is VASP's recommendation
+    for the set/functional in ``pot_dir`` and the accuracy chosen in the menu
+    (see :mod:`gogophono.tools.potcar_select`). Returns True on success; on a
+    missing potential returns False and leaves no POTCAR behind, so a rerun
+    does not mistake a partial one for a finished one.
+    """
+    with open(poscar_path, "r") as poscar:
+        atom_line = poscar.readlines()[5].split()
 
-    # specify POTCAR directory location - READ FROM LOCATION IN YAML
-    ######
-    potcar_dir = Path(get_config()["pot_dir"])
-    #####
+    potcar_path = Path(poscar_path).parent / "POTCAR"
+    config = get_config()
+    potcar_dir = Path(config["pot_dir"])
+    names = potcar_select.potentials_for(atom_line, config)
 
-    # copy POTCARs to folder
-    for i in range(len(atom_line)):
-        # lookup POTCAR by atom type in location
-        atom_str = atom_line[i]
+    pieces = []
+    for element, name in zip(atom_line, names):
+        potcar_src = potcar_dir / name / "POTCAR"
         try:
-            pot_atom_str = pref_potcar[atom_str][0]
-        except KeyError:
-            print("Atom type not found in preferred POTCAR list, using default")
-            pot_atom_str = atom_str
-        # path to main pseudopotential folder POTCAR
-        potcar_src = Path(potcar_dir / pot_atom_str / "POTCAR")
-        # path to simulation directory POTCAR
-        potcar_dest = Path(sim_dir / pot_atom_str)
-
-        ### will need to handle multiple results if a few POTCAR types exist for a single atom
-        try:
-            # copy file to location
-            shutil.copy(potcar_src, potcar_dest)
-        except PermissionError:
-            # remove files in case of overwrite
-            potcar_dest.unlink(missing_ok=True)
-            shutil.copy(potcar_src, potcar_dest)
-        except FileNotFoundError:
-            print("No default POTCAR for this atom type")
+            # bytes: concatenate the files exactly as distributed
+            pieces.append(potcar_src.read_bytes())
+        except OSError:
+            print(f"No POTCAR for {element}: {potcar_src} not found.")
+            potcar_path.unlink(missing_ok=True)
             return False
 
-        # read POTCAR for each atom
-        potcar_read = open(potcar_dest, "r")
-        pot_data = potcar_read.readlines()
-        potcar_read.close()
-        # remove files
-        potcar_dest.unlink(missing_ok=True)
-        # write POTCAR data to combined POTCAR
-        potcar_file.writelines(pot_data)
-    potcar_file.close()
+    potcar_path.write_bytes(b"".join(pieces))
+    check_functional(potcar_path.with_name("INCAR"), potcar_path)
     return True
+
+
+def check_functional(incar_path, potcar_path=None):
+    """Warn when an INCAR's functional does not suit its POTCAR's potentials.
+
+    VASP recommends PBE potentials for PBE and every other GGA, meta-GGA and
+    hybrid, and LDA potentials only for LDA (wiki, "Choosing
+    pseudopotentials"). Silent unless both files exist and disagree; each kind
+    of mismatch is printed once per session, so a batch does not repeat it.
+    Returns the warning text, or None.
+    """
+    incar_path = Path(incar_path)
+    potcar_path = Path(potcar_path) if potcar_path else incar_path.with_name("POTCAR")
+    if not (incar_path.is_file() and potcar_path.is_file()):
+        return None
+    message = potcar_select.functional_mismatch(
+        parse_incar(incar_path), potcar_select.potcar_functionals(potcar_path)
+    )
+    if message:
+        potcar_select.report_once(
+            f"WARNING: {message} (first seen in {incar_path.parent})", key=message
+        )
+    return message
 
 
 # Check INCAR:
@@ -1120,6 +1018,10 @@ def write_incar(path, cutoff, name, stage, cores=12, nodes=1):
     with open(incar_path, "w") as file:
         for key, value in incar_data.items():
             file.write(f"{key}={format_incar_value(value)}\n")
+
+    # the stages copy their POTCAR in before writing the INCAR, so this is
+    # where the two first meet (no-op while there is no POTCAR yet)
+    check_functional(incar_path)
 
     # set NCORE to a divisor of the total MPI ranks (cores * nodes) and drop any
     # NPAR (VASP honours only one of the two; leaving a stale NPAR aborts the run
