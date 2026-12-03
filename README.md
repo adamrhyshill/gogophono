@@ -63,6 +63,104 @@ recognised as well.
 If no entry matches the hostname, gogophono stops with an error that lists the
 available systems when it first writes a job script.
 
+### Module or locally built VASP
+
+Job scripts load every module listed under `software` (`"PATH"` means already
+on PATH: nothing to load), and `executable_name` may be a full path to a VASP
+binary. A build of your own usually needs a little more, set per system:
+
+```yaml
+  environment:
+    module_purge: true        # start each job with 'module purge'
+    exports:                  # written verbatim after the modules load
+      LD_LIBRARY_PATH: "${LD_LIBRARY_PATH}:/path/to/vasp/libs"
+  hpc:
+    extra_directives: ["--distribution=block:block"]   # extra #SBATCH lines
+```
+
+`exports` also replace the default `OMP_NUM_THREADS` / `MKL_NUM_THREADS` /
+`OPENBLAS_NUM_THREADS=1` of the same name.
+
+A system can keep both setups side by side as named **profiles** and pick one
+with `profile:`. A profile is laid over the system's settings, so it lists only
+what it changes. `csf3` ships a `vasp661` profile for the group's shared
+VASP 6.6.1 build (modules, libraries and binaries as in
+`examples/job_scripts_custom_VASP/`); to use it, set this in your config:
+
+```yaml
+csf3:
+  profile: "vasp661"
+```
+
+Leave `profile` empty for the cluster's VASP module. A profile name that is not
+defined is an error, so a typo never quietly runs a different VASP.
+
+### Quick start on CSF3 (shared VASP 6.6.1)
+
+For members of the Skelton group, using the group's shared VASP build and
+potpaw_PBE.64 potentials.
+
+1. Log in and load Python (3.10 or newer is needed; this module provides it):
+
+   ```bash
+   ssh <username>@csf3.itservices.manchester.ac.uk
+   module load apps/binapps/anaconda3/2023.03
+   ```
+
+2. Create an environment and install gogophono:
+
+   ```bash
+   conda create -n gogophono python=3.10 -y
+   source activate gogophono
+   git clone https://github.com/adamrhyshill/gogophono.git
+   cd gogophono
+   pip install -e .
+   ```
+
+   If pip cannot build phonopy or phono3py, run
+   `conda install -c conda-forge phonopy phono3py` and repeat `pip install -e .`.
+
+3. Run `gogophono` once and quit. This creates
+   `~/.config/gogophono/workflow_config.yaml`; the `csf3` entry is picked from
+   the login node's hostname.
+
+4. In that file, under `csf3:`, set the profile:
+
+   ```yaml
+     profile: "vasp661"
+   ```
+
+   This switches the VASP binaries, modules, libraries and potentials together.
+   Also check `account:` under `job:` and change it if your Slurm account
+   differs.
+
+5. Check you can reach the shared files (needs skelton-group membership):
+
+   ```bash
+   ls /mnt/chem01-rds/skelton-group/shared/vasp/vasp.6.6.1/csf3_bin/
+   ls /mnt/chem01-rds/skelton-group/shared/vasp/potpaw_PBE.64 | head
+   ```
+
+6. Always start gogophono from inside the environment. Job scripts activate
+   whichever environment was active when gogophono wrote them:
+
+   ```bash
+   module load apps/binapps/anaconda3/2023.03
+   source activate gogophono
+   gogophono
+   ```
+
+7. Check your first job. Submit something small (e.g. a convergence test). The
+   generated `.sub` file should start with `module purge`, load the gcc,
+   openmpi and hdf5 modules and export `LD_LIBRARY_PATH`, and the job output
+   should show VASP 6.6.1 starting. Adding `which mpirun` to that first script
+   confirms the openmpi 5.0.7 module's `mpirun` is used, not one from the
+   conda environment.
+
+If you installed gogophono before profiles existed, your config file has no
+`profile` line: add it under `csf3:` by hand, or use **Tools → Add new options
+to my config** first and then set it.
+
 Your config is never rewritten automatically; new settings work anyway, because
 the packaged defaults fill in whatever your file leaves out. To see them in the
 file, use **Tools → Add new options to my config**. It rebuilds the file with

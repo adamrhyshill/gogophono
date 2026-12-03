@@ -465,9 +465,77 @@ def array_chunks(n_tasks, max_size, throttle=None):
 # visible core inside every rank, oversubscribing the allocation: a run then
 # crawls with CPU time ~= wall time. The ARCHER script and the hand-written CSF3
 # scripts this tool replaces already pinned these to 1.
-_SINGLE_THREAD_EXPORTS = """export OMP_NUM_THREADS=1
-export MKL_NUM_THREADS=1
-export OPENBLAS_NUM_THREADS=1"""
+_SINGLE_THREAD_EXPORTS = {
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+}
+
+# placeholder for 'modules' meaning "already on PATH, nothing to load"
+_NO_MODULE = "PATH"
+
+
+def _modules_to_load(config):
+    """Every module the job needs, in load order and without repeats.
+
+    The python (anaconda) modules come first and the VASP builds' after, so the
+    VASP toolchain - its compilers and MPI - is what ends up first on PATH. All
+    of a program's modules are loaded, not only the first: a locally built VASP
+    typically needs its compiler, MPI and HDF5 modules together. The ``PATH``
+    placeholder (software already on PATH) loads nothing.
+    """
+    software = config.get("software") or {}
+    order = ["anaconda", "vasp_std", "vasp_gam"]
+    order += [name for name in software if name not in order]
+    modules = []
+    for name in order:
+        for module in (software.get(name) or {}).get("modules") or []:
+            module = str(module).strip()
+            if module and module != _NO_MODULE and module not in modules:
+                modules.append(module)
+    return modules
+
+
+def _environment_section(config):
+    """Shell lines that set up a job's environment before python starts.
+
+    Driven by the system's settings:
+
+    * ``environment.module_purge: true`` starts with ``module purge``, for
+      builds that must not inherit the login environment's modules;
+    * every module under ``software`` is loaded (see :func:`_modules_to_load`);
+    * the single-thread defaults are exported, then ``environment.exports``
+      (written verbatim, so ``${LD_LIBRARY_PATH}:/my/lib`` appends); an export
+      of a default's name replaces that default.
+    """
+    environment = config.get("environment") or {}
+    lines = []
+    if environment.get("module_purge"):
+        lines += ["module purge", ""]
+    lines += [f"module load {module}" for module in _modules_to_load(config)]
+
+    exports = dict(_SINGLE_THREAD_EXPORTS)
+    exports.update(
+        {str(k): str(v) for k, v in (environment.get("exports") or {}).items()}
+    )
+    lines.append("")
+    lines += [f"export {key}={value}" for key, value in exports.items()]
+    return "\n".join(lines)
+
+
+def _optional_directives(config, prefix, *lines):
+    """The optional directive lines of a job header, one per line, blanks dropped.
+
+    ``lines`` are directives the caller built (qos, job array; empty when not
+    wanted); ``hpc.extra_directives`` are appended between them and the array
+    line. Each extra entry is the directive's body (e.g.
+    ``--distribution=block:block``); the scheduler's prefix (``#SBATCH`` /
+    ``#$``) is added here.
+    """
+    entries = (config.get("hpc") or {}).get("extra_directives") or []
+    extras = [f"{prefix} {str(entry).strip()}" for entry in entries]
+    *leading, last = lines
+    return "\n".join(line for line in [*leading, *extras, last] if line)
 
 
 def write_job_script(
@@ -548,8 +616,6 @@ conda deactivate
                 pe_name = pe_multinode
             # optional: omitted entirely on systems with no qos to request
             qos = config["hpc"].get("qos", "")
-            anaconda_mod = config["software"]["anaconda"]["modules"][0]
-            vasp_mod = config["software"]["vasp_std"]["modules"][0]
 
             # Detect active Python environment
             env_info = detect_python_environment()
@@ -573,13 +639,9 @@ conda deactivate
 #SBATCH -p {pe_name}
 #SBATCH -J {job_name}
 #SBATCH -A {account_name}
-{f"#SBATCH --qos={qos}" if qos else ""}
-{array_directive}
+{_optional_directives(config, "#SBATCH", f"#SBATCH --qos={qos}" if qos else "", array_directive)}
 
-module load {anaconda_mod}
-module load {vasp_mod}
-
-{_SINGLE_THREAD_EXPORTS}
+{_environment_section(config)}
 
 # Activate the environment
 {activate_cmd}
@@ -597,8 +659,6 @@ source deactivate
         # SGE_template_script.sub). It has NOT been run against a live SGE
         # cluster - check the generated .sub before relying on a large batch.
         pe_name = config["hpc"]["parallel_environments"]
-        anaconda_mod = config["software"]["anaconda"]["modules"][0]
-        vasp_mod = config["software"]["vasp_std"]["modules"][0]
 
         env_info = detect_python_environment()
         say(env_info)
@@ -629,12 +689,9 @@ source deactivate
 #$ -pe {pe_name} {total_tasks}
 #$ -N {job_name}
 #$ -l h_rt={walltime_to_hms(walltime)}
-{sge_array}
+{_optional_directives(config, "#$", sge_array)}
 
-module load {anaconda_mod}
-module load {vasp_mod}
-
-{_SINGLE_THREAD_EXPORTS}
+{_environment_section(config)}
 
 # Activate the environment
 {activate_cmd}

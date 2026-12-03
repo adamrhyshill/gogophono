@@ -50,6 +50,31 @@ csf3:
     anaconda:
       executable_name: "python"
       modules: ["apps/binapps/anaconda3/2023.03"]
+
+  # optional: use one of the variants under 'profiles' instead of the module
+  # VASP above. Leave empty for the module build; set e.g. "vasp661" for the
+  # Skelton group's shared VASP 6.6.1 build. A profile is laid over this
+  # system's settings, so it lists only what it changes.
+  profile: ""
+  profiles:
+    # VASP 6.6.1 built in the group's shared space (CPU, multicore partition).
+    # It needs its own toolchain modules - and no others - plus the FFT and
+    # AOCL libraries it was linked against.
+    vasp661:
+      environment:
+        module_purge: true
+        exports:
+          LD_LIBRARY_PATH: "${LD_LIBRARY_PATH}:/mnt/chem01-rds/skelton-group/shared/vasp/amd-fftz/lib:/mnt/chem01-rds/skelton-group/shared/vasp/aocl-linux-gcc-5.3.0/5.3.0/gcc/MT/lib"
+      hpc:
+        extra_directives: ["--distribution=block:block"]
+      software:
+        vasp_std:
+          executable_name: "/mnt/chem01-rds/skelton-group/shared/vasp/vasp.6.6.1/csf3_bin/vasp_std"
+          modules: ["compilers/gcc/14.2.0", "mpi/gcc/openmpi/5.0.7-gcc-14.2.0", "libs/gcc/hdf5/1.13.0_mpi5.0.7_gcc14.2.0"]
+        vasp_gam:
+          executable_name: "/mnt/chem01-rds/skelton-group/shared/vasp/vasp.6.6.1/csf3_bin/vasp_gam"
+          modules: ["compilers/gcc/14.2.0", "mpi/gcc/openmpi/5.0.7-gcc-14.2.0", "libs/gcc/hdf5/1.13.0_mpi5.0.7_gcc14.2.0"]
+      pot_dir: "/mnt/chem01-rds/skelton-group/shared/vasp/potpaw_PBE.64"
   pot_dir: "/opt/apps/apps/intel-19.1/vasp/5.4.4/pseudopotentials/potpaw_PBE.54"
 
 csf4:
@@ -154,11 +179,24 @@ GENERIC_SLURM:
     # to 1000; set this only to override it. Bigger force sets are split into
     # several arrays automatically.
     # max_array_size: 1000
+    # optional: more '#SBATCH' lines for every job, without the prefix
+    # extra_directives: ["--distribution=block:block"]
 
   # no resources block: cores/nodes auto-sizing falls back to the built-in
   # defaults in gogophono.io_menu.hpc_scripts.DEFAULT_RESOURCE_MODEL. Add one
   # here (see csf4 above) to match this cluster's node specs.
 
+  # optional: job environment for a locally built VASP (see the csf3 profile
+  # for a full example). module_purge starts each job with 'module purge';
+  # exports are written verbatim after the modules load and replace the
+  # default OMP/MKL/OPENBLAS_NUM_THREADS=1 of the same name.
+  # environment:
+  #   module_purge: true
+  #   exports:
+  #     LD_LIBRARY_PATH: "${LD_LIBRARY_PATH}:/path/to/vasp/libs"
+
+  # modules: every module listed is loaded ("PATH" = already on PATH, load
+  # nothing). executable_name may be a full path to a VASP binary.
   software:
     vasp_std:
       executable_name: "vasp_std_par"

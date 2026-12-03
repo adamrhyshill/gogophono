@@ -1,0 +1,29 @@
+#!/bin/bash --login
+
+#SBATCH -p gpuA
+#SBATCH -n 2
+#SBATCH -c 1
+#SBATCH -G 2
+#SBATCH -t 4-00:00:00
+#SBATCH --mem-per-gpu=96G
+#SBATCH --distribution=block:block
+
+module purge
+
+module load compilers/intel/oneapi/2025.3.1
+module load mkl/2025.3
+module unload compilers/intel
+
+module load libs/nvidia-hpc-sdk/25.3
+module load mpi/gcc/openmpi/5.0.7-cuda-gcc-14.2.0
+
+export LD_LIBRARY_PATH=${LD_LIBRARY_PATH}:/mnt/chem01-rds/skelton-group/shared/vasp/hdf5-2.2.0/install/lib64
+
+export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK}
+export MKL_NUM_THREADS=${SLURM_CPUS_PER_TASK}
+
+mpirun \
+  --map-by :PE=${SLURM_CPUS_PER_TASK} \
+  --report-bindings \
+  /mnt/chem01-rds/skelton-group/shared/vasp/vasp.6.6.1/csf3_gpu_bin/vasp_std > vasp.out
+
