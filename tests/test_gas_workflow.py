@@ -362,7 +362,7 @@ class CifConvertBatchTests(unittest.TestCase):
 
         # stand-in for the real cif->vasp conversion: drop a POSCAR next to the
         # cif, as cif_convert would
-        def fake_conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
+        def fake_conversion(batch=False, file_path="", fmt_in="", fmt_out="", **kwargs):
             _write(Path(file_path).with_name("POSCAR"))
 
         self.patcher = mock.patch.object(
@@ -447,7 +447,7 @@ class CifConvertBatchTests(unittest.TestCase):
         _write(self.tmp / "good.cif")
         _write(self.tmp / "broken.cif")
 
-        def conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
+        def conversion(batch=False, file_path="", fmt_in="", fmt_out="", **kwargs):
             if Path(file_path).stem == "broken":
                 raise ValueError("No structure found in the input file.")
             _write(Path(file_path).with_name("POSCAR"))

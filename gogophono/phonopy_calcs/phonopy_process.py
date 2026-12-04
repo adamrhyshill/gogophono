@@ -9,6 +9,7 @@ from gogophono.io_menu.output import wrap
 from gogophono.phonopy_calcs import CalcPOP as calc_pop
 from gogophono.tools import submission
 from gogophono.tools import supersede as supersede_mod
+from gogophono.tools import symmetry
 import gogophono.tools.vasp_parse as vp
 import gogophono.io_menu.hpc_scripts as hpc
 import pandas as pd
@@ -134,7 +135,10 @@ def _valid_disp_values(disp_values, context="supercell"):
 
 def _run_displacements(cwd, dim_str):
     """Create displaced supercells (setup op; v3/v4 aware, see _run_phonopy_setup)."""
-    args = ["-d", f"--dim={dim_str}", "--pa=auto", "-c", "POSCAR"]
+    # --pa=auto, or for an antiferromagnet the magnetic primitive matrix and
+    # moments (see symmetry.phonopy_cell_args)
+    cell_args = symmetry.phonopy_cell_args(Path(cwd) / "POSCAR")
+    args = ["-d", f"--dim={dim_str}", *cell_args, "-c", "POSCAR"]
     return _run_phonopy_setup(cwd, args, "create displaced supercells")
 
 
@@ -344,10 +348,16 @@ def reduce_to_primitive(opt_folder_path, exists, tolerance=1e-5, poscar_path=Non
             print("POSCAR does not exist. Cannot reduce to primitive.")
             return None
 
-    # run phonopy's symmetry finder in the phonopy folder (a v4 setup op)
+    # run phonopy's symmetry finder in the phonopy folder (a v4 setup op); a
+    # stored antiferromagnetic order is passed on, so the magnetic symmetry
+    # and the magnetic primitive cell are reported
+    magmom_args = [
+        arg for arg in symmetry.phonopy_cell_args(phon_poscar_path)
+        if arg.startswith("--magmom")
+    ]
     result = _run_phonopy_setup(
         phon_folder_path,
-        ["--symmetry", "-c", "POSCAR", "--tolerance", str(tolerance)],
+        ["--symmetry", "-c", "POSCAR", "--tolerance", str(tolerance), *magmom_args],
         "reduce the cell to primitive",
     )
     if result is None:
@@ -512,7 +522,7 @@ def phonopy_forces_submit(
     # share the same composition/ordering); check_magnetic returns a full
     # per-atom list regardless of whether it flags the system magnetic.
     if "MAGMOM" in vp.parse_incar(incar_path):
-        _, magmom = vp.check_magnetic(disp_files[0])
+        magmom = vp.supercell_magmom(phon_folder_path / "POSCAR", disp_files[0])
         vp.incar_change(incar_path, ["MAGMOM"], [vp.format_magmom(magmom)])
 
     # size cores/nodes from a displacement supercell (all are the same size) -
@@ -3061,7 +3071,11 @@ def phonopy_born_submit(
     # defaults or abort, silently costing the Born charges this run exists for.
     born_incar_path = Path(born_folder_path / "INCAR")
     if "MAGMOM" in vp.parse_incar(born_incar_path):
-        _, magmom = vp.check_magnetic(born_folder_path / "POSCAR")
+        # the stored magnetic order when there is one (the unit cell maps
+        # onto itself), else the composition heuristic
+        magmom = vp.supercell_magmom(
+            born_folder_path / "POSCAR", born_folder_path / "POSCAR"
+        )
         vp.incar_change(born_incar_path, ["MAGMOM"], [vp.format_magmom(magmom)])
 
     # KPOINTS is the exception: the phonopy folder's mesh was divided down by the
@@ -3617,7 +3631,7 @@ def phonopy_qha_phonons(
         # Rewrite unconditionally when present - the count must match regardless
         # of whether check_magnetic re-flags the system as magnetic.
         if "MAGMOM" in vp.parse_incar(phon_incar_path):
-            _, magmom = vp.check_magnetic(disp_files[0])
+            magmom = vp.supercell_magmom(phon_dir / "POSCAR", disp_files[0])
             vp.incar_change(
                 phon_incar_path, ["MAGMOM"], [vp.format_magmom(magmom)]
             )

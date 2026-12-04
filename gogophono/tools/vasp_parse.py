@@ -320,6 +320,105 @@ def check_magnetic(poscar_path):
     return is_magnetic, magmom
 
 
+def magnetism_tags(poscar_path):
+    """The ISPIN / MAGMOM tags for an INCAR computing ``poscar_path``.
+
+    Returns a dict of tag -> value, where None means "remove the tag", and an
+    empty dict when the template's own settings should stand. In order:
+
+    * the global magnetism setting "off" forces non-magnetic (ISPIN=1, no
+      MAGMOM) for every structure;
+    * otherwise a magnetic order stored for the structure (from structure.yaml
+      or a magnetic CIF, see :mod:`gogophono.tools.symmetry`) is used: its
+      per-site moments, or non-magnetic for 'magmom: off';
+    * otherwise the composition heuristic decides, as before: "on" always
+      spin-polarises with the seeded MAGMOM, "auto" only when a usually
+      magnetic element is present.
+    """
+    from gogophono.tools import symmetry
+
+    magnetism = get_magnetism()
+    if magnetism == "off":
+        # note the mat templates default to ISPIN=2, so it is set explicitly
+        return {"ISPIN": 1, "MAGMOM": None}
+    if not validate_file(poscar_path, silent):
+        return {}
+    order = symmetry.stored_order(poscar_path)
+    if order is not None and order.magnetic is False:
+        say("Magnetism switched off for this structure (structure.yaml).")
+        return {"ISPIN": 1, "MAGMOM": None}
+    if order is not None and order.magnetic and order.moments is not None:
+        say("MAGMOM from the structure's stored magnetic order.")
+        return {"ISPIN": 2, "MAGMOM": format_magmom(order.moments)}
+    is_magnetic, magmom = check_magnetic(poscar_path)
+    if magnetism == "on" or is_magnetic:
+        return {"ISPIN": 2, "MAGMOM": format_magmom(magmom)}
+    return {}
+
+
+def _is_true(value):
+    return str(value).strip().strip(".").upper() in ("TRUE", "T")
+
+
+def _poscar_symbols(poscar_path):
+    """The element line of a VASP 5 POSCAR (POTCAR order), or None."""
+    try:
+        with open(poscar_path, "r", encoding="utf-8") as handle:
+            lines = [handle.readline() for _ in range(6)]
+    except OSError:
+        return None
+    symbols = lines[5].split()
+    if not symbols or symbols[0][0].isdigit():
+        return None
+    return [s.split("_")[0].split("/")[0] for s in symbols]
+
+
+def hubbard_tags(poscar_path, incar_data=None):
+    """The DFT+U tags for an INCAR computing ``poscar_path``.
+
+    The values were decided once for the structure when it was standardised
+    (see :func:`gogophono.tools.symmetry.hubbard_values`: the Materials Project
+    U for oxides and fluorides by default) and are read back from its record,
+    so every stage of a structure uses the same U. Returns {} when no U applies,
+    when the structure has no record (set up before +U was automatic), or when
+    ``incar_data`` (the template) already switches LDAU on - a template you
+    set up by hand is left alone.
+    """
+    from gogophono.tools import symmetry
+
+    if incar_data is not None and _is_true(incar_data.get("LDAU", False)):
+        return {}
+    record = symmetry.stored_record(poscar_path) if validate_file(poscar_path, silent) else None
+    values = (record or {}).get("hubbard_u")
+    symbols = _poscar_symbols(poscar_path) if values else None
+    if not values or not symbols:
+        return {}
+    return {
+        "LDAU": ".TRUE.",
+        "LDAUTYPE": 2,
+        "LDAUL": " ".join("2" if s in values else "-1" for s in symbols),
+        "LDAUU": " ".join(f"{values.get(s, 0.0):g}" for s in symbols),
+        "LDAUJ": " ".join("0" for _ in symbols),
+        # d-electron mixing, needed for a stable +U run
+        "LMAXMIX": 4,
+    }
+
+
+def supercell_magmom(unit_poscar, supercell_poscar):
+    """Per-atom MAGMOM for a (displaced) supercell built from ``unit_poscar``.
+
+    A stored magnetic order is carried over atom by atom, so an
+    antiferromagnetic pattern survives; without one the composition heuristic
+    seeds the supercell as before.
+    """
+    from gogophono.tools import symmetry
+
+    moments = symmetry.map_moments_to_supercell(unit_poscar, supercell_poscar)
+    if moments is None:
+        _, moments = check_magnetic(supercell_poscar)
+    return moments
+
+
 def format_magmom(magmom):
     """Compress a per-atom MAGMOM list into VASP's 'n*value' shorthand."""
     groups = []
@@ -879,18 +978,21 @@ TETRAHEDRON_MIN_KPOINTS = 4
 def count_irreducible_kpoints(poscar_path, mesh):
     """Irreducible k-points of a Gamma-centred ``mesh`` (VASP's NKPT).
 
-    Uses spglib with time-reversal symmetry, as VASP does. Magnetic moments are
-    ignored, so for a cell whose MAGMOM lowers the symmetry this is a lower
-    bound. Returns None when spglib is unavailable or the POSCAR cannot be read.
+    Uses spglib with time-reversal symmetry, as VASP does. A magnetic order
+    stored for the structure (see :mod:`gogophono.tools.symmetry`) is taken into
+    account by telling up and down spins apart. Returns None when spglib is
+    unavailable or the POSCAR cannot be read.
     """
     try:
         import spglib
         from ase.io import read
+        from gogophono.tools import symmetry
     except ImportError:
         return None
     try:
         atoms = read(str(poscar_path), format="vasp")
-        cell = (atoms.cell.array, atoms.get_scaled_positions(), atoms.numbers)
+        numbers = symmetry.typed_numbers(poscar_path, atoms.numbers)
+        cell = (atoms.cell.array, atoms.get_scaled_positions(), numbers)
         # spglib 2.x warns about its legacy error handling on every call
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
@@ -985,27 +1087,15 @@ def write_incar(path, cutoff, name, stage, cores=12, nodes=1):
     incar_data = parse_incar(template_incar_path)
     incar_data["ENCUT"] = cutoff
 
-    # decide spin polarisation / MAGMOM. The global magnetism control lets the
-    # user override the composition heuristic (get_magnetism from the menu):
-    #   "off" -> force non-magnetic (ISPIN=1, no MAGMOM) even if flagged magnetic
-    #   "on"  -> force spin-polarised (ISPIN=2 + seeded MAGMOM) for every cell
-    #   "auto"-> heuristic: spin-polarise + seed MAGMOM only when flagged magnetic
-    magnetism = get_magnetism()
-    if magnetism == "off":
-        # note the mat templates default to ISPIN=2, so we must set it explicitly
-        incar_data["ISPIN"] = 1
-        incar_data.pop("MAGMOM", None)
-    elif magnetism == "on":
-        if validate_file(poscar_path, silent):
-            _, magmom = check_magnetic(poscar_path)
-            incar_data["ISPIN"] = 2
-            incar_data["MAGMOM"] = format_magmom(magmom)
-    else:  # "auto"
-        if validate_file(poscar_path, silent):
-            is_magnetic, magmom = check_magnetic(poscar_path)
-            if is_magnetic:
-                incar_data["ISPIN"] = 2
-                incar_data["MAGMOM"] = format_magmom(magmom)
+    # decide spin polarisation / MAGMOM (see magnetism_tags) and DFT+U
+    # (see hubbard_tags)
+    tags = dict(magnetism_tags(poscar_path))
+    tags.update(hubbard_tags(poscar_path, incar_data))
+    for tag, value in tags.items():
+        if value is None:
+            incar_data.pop(tag, None)
+        else:
+            incar_data[tag] = value
 
     # make file called name
     incar_path = path.with_name(name)

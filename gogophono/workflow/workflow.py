@@ -3,6 +3,7 @@ from pathlib import Path
 from gogophono.tools import common_file_conversion
 from gogophono.tools.file_search import find_files
 from gogophono.convergence import conv_process
+from gogophono.convergence import magnetic_screen
 from gogophono.optimisation import opt_process
 from gogophono.phonopy_calcs import phonopy_process
 from gogophono.phono3py_calcs import phono3py_process
@@ -15,6 +16,7 @@ from gogophono.io_menu.output import say, progress, wrap
 from gogophono.tools import housekeeping
 from gogophono.tools import submission
 from gogophono.tools import supersede
+from gogophono.tools import symmetry
 import gogophono.tools.vasp_parse as vp
 import csv
 import json
@@ -39,6 +41,7 @@ CONV_DIR_NAME = "0_convergence_test"
 # new structure to converge.
 _STAGE_DIR_NAMES = {
     CONV_DIR_NAME,
+    magnetic_screen.MAG_DIR_NAME,
     phonopy_process.OPT_DIR_NAME,
     PHON_DIR_NAME,
     PHON3PY_DIR_NAME,
@@ -77,10 +80,10 @@ def _is_solid_poscar(path):
 
 
 def _is_structure_source(path):
-    """A CIF or ``<name>.vasp`` that conversion turns into a structure folder."""
+    """A CIF, ``.mcif`` or ``<name>.vasp`` that conversion turns into a structure folder."""
     suffix = path.suffix.lower()
     return path.is_file() and (
-        suffix == ".cif" or (suffix == ".vasp" and "POSCAR" not in path.name)
+        suffix in (".cif", ".mcif") or (suffix == ".vasp" and "POSCAR" not in path.name)
     )
 
 
@@ -426,15 +429,33 @@ def cif_convert_batch(CIF_dir):
             # copy the cif that was actually found (not a reconstructed path)
             if not in_place:
                 shutil.copy(src, dest_name)
+            # files already there are not this pass's to remove on a cancel
+            existing = {
+                dir_path / name
+                for name in (symmetry.INPUT_CELL_NAME, symmetry.RECORD_NAME)
+                if (dir_path / name).exists()
+            }
+            # standardised straight away, while the moments a magnetic CIF
+            # carries are still at hand
             common_file_conversion.conversion(
-                batch=True, file_path=dest_name, fmt_in="cif", fmt_out="vasp"
+                batch=True, file_path=dest_name, fmt_in="cif", fmt_out="vasp",
+                standardise=True,
             )
             # cif_convert reports an unreadable cif and returns without a
             # POSCAR rather than raising, so check for the output itself
             if not (dir_path / "POSCAR").exists():
                 raise ValueError("no POSCAR was produced from the CIF")
             success += 1
-            created.append(dir_path if new_dir else dir_path / "POSCAR")
+            if new_dir:
+                created.append(dir_path)
+            else:
+                created += [
+                    p for p in (
+                        dir_path / "POSCAR",
+                        dir_path / symmetry.INPUT_CELL_NAME,
+                        dir_path / symmetry.RECORD_NAME,
+                    ) if p.exists() and p not in existing
+                ]
         except Exception as exc:
             skipped.append(src.name)
             print(f"ERROR processing {src}: {_describe_exc(exc)}")
@@ -536,6 +557,182 @@ def vasp_convert_batch(vasp_dir):
     return created
 
 
+def _snapshot(folder, names):
+    """A function that puts the files ``names`` in ``folder`` back as they are now."""
+    saved = {
+        name: (folder / name).read_bytes() if (folder / name).is_file() else None
+        for name in names
+    }
+
+    def restore():
+        for name, content in saved.items():
+            if content is None:
+                (folder / name).unlink(missing_ok=True)
+            else:
+                (folder / name).write_bytes(content)
+
+    return restore
+
+
+def standardise_structures(poscars):
+    """Symmetrise each structure before its convergence test is set up.
+
+    Each POSCAR is standardised under its structure.yaml settings (see
+    :func:`gogophono.tools.symmetry.prepare_structure`); one already done with
+    the same settings is left as it is. Returns ``(ready, undo)``: the POSCARs
+    that can be set up (a structure that cannot be standardised is reported
+    and left out) and, for the menu to register, a function per changed
+    structure that restores its files should the option be cancelled.
+    """
+    ready, undo, failed, unordered = [], [], [], []
+    names = ("POSCAR", symmetry.INPUT_CELL_NAME, symmetry.RECORD_NAME)
+    for poscar in progress(poscars):
+        poscar = Path(poscar)
+        restore = _snapshot(poscar.parent, (poscar.name, *names[1:]))
+        try:
+            record, changed = symmetry.prepare_structure(poscar)
+        except symmetry.SymmetryError as exc:
+            failed.append(poscar.parent.name)
+            print(f"ERROR standardising {poscar}: {exc}")
+            continue
+        if changed:
+            undo.append((restore, poscar.parent))
+        if symmetry.needs_magnetic_order(record):
+            unordered.append(poscar.parent.name)
+        ready.append(poscar)
+    if failed:
+        print(
+            f"Not set up (could not be standardised): {', '.join(failed)}. Fix "
+            "them, or give them 'cell: input' in structure.yaml, and run this again."
+        )
+    if unordered:
+        shown = ", ".join(unordered[:8]) + (" ..." if len(unordered) > 8 else "")
+        print(
+            f"NOTE: {len(unordered)} structure(s) contain magnetic elements but no "
+            f"magnetic order is given ({shown}). The convergence test starts them "
+            "ferromagnetic; after it, Batch convergence -> 'Magnetic order screen' "
+            "finds each ground state (extended materials) before optimisation. To "
+            "set an order yourself instead: Tools -> 'Write a structure.yaml "
+            "template'."
+        )
+    return ready, undo
+
+
+_TEMPLATE_HEADER = """\
+# gogophono structure settings
+#
+# Every structure is symmetrised (spglib, as phonopy uses) before its first
+# calculation. Settings at the top of this file apply to every structure in
+# this folder and below; entries under 'structures:' apply to the structure
+# folder of that name (shell patterns such as 'Fe*' are allowed). A
+# structure.yaml inside a structure's own folder overrides this one.
+#
+#   cell:    conventional | primitive | input   (default: {cell})
+#            A magnetic order is always kept, so the cell is never smaller
+#            than the magnetic cell.
+#   symprec: symmetry tolerance in Angstrom    (default: {symprec:g})
+#   magmom:  {{Fe: 5.0}}   starting moments per element (ferromagnetic)
+#            [5, -5, ...] one per site, in the order of the input file
+#            off           non-magnetic, whatever the composition
+#   k:       [0.5, 0.5, 0.5]   antiferromagnetic propagation vector, in the
+#            reciprocal basis of the conventional cell: each magnetic site
+#            gets +- its element's magmom, the sign of cos(2 pi k.(r - r0))
+#            from the first magnetic site r0. Needs magmom per element.
+#            Perovskites: [0, 0, 0.5] = A-type, [0, 0.5, 0.5] = C-type,
+#            [0.5, 0.5, 0.5] = G-type; rock salt: [0.5, 0.5, 0.5] = AFM-II.
+#   u:       auto (Materials Project U for oxides/fluorides, default) | off |
+#            {{Fe: 4.0}} values in eV on the d states
+#
+# Without a magmom, magnetic extended materials go through the magnetic order
+# screen after their convergence test (Batch convergence -> Magnetic order
+# screen), which computes FM, ferrimagnetic and antiferromagnetic candidates
+# and keeps the lowest in energy. Giving magmom here skips the screen. A
+# magnetic CIF (.mcif, e.g. from MAGNDATA) brings its own moments; a magmom
+# given here takes precedence. Changes apply to structures that have no
+# convergence test yet.
+
+# cell: {cell}
+# symprec: {symprec:g}
+"""
+
+
+def write_structure_settings_template(parent_dir):
+    """Write a ``structure.yaml`` in ``parent_dir`` listing the magnetic structures.
+
+    Every structure found under it (CIF, .mcif, .vasp or a POSCAR folder) that
+    contains an element that usually carries a moment gets an entry with the
+    composition's default moments and a commented-out antiferromagnetic line,
+    so the batch's magnetic orders can be set from one file. Returns the path
+    written, or None when a structure.yaml is already there (it is never
+    overwritten).
+    """
+    root = _search_root(parent_dir)
+    target = root / symmetry.SETTINGS_NAME
+    if target.exists():
+        print(f"{target} already exists; not overwritten.")
+        return None
+
+    elements = {}
+    for path in sorted(find_files(root, "cif") + find_files(root, "vasp")):
+        if _in_stage_folder(path, root):
+            continue
+        try:
+            from pymatgen.core import Structure
+
+            found = Structure.from_file(str(path)).composition.elements
+            elements[path.stem] = sorted({str(e.symbol) for e in found})
+        except Exception:
+            continue
+    for poscar in sorted(find_files(root, "poscar")):
+        if _in_stage_folder(poscar, root) or not _is_solid_poscar(poscar):
+            continue
+        species = symmetry._poscar_species(poscar)
+        if species:
+            elements.setdefault(poscar.parent.name, sorted(set(species)))
+
+    lines = [
+        _TEMPLATE_HEADER.format(cell=symmetry.get_cell(), symprec=symmetry.get_symprec())
+    ]
+    magnetic = {
+        name: [e for e in found if e in vp.magnetic_elements]
+        for name, found in sorted(elements.items())
+    }
+    magnetic = {name: found for name, found in magnetic.items() if found}
+    if magnetic:
+        lines.append("structures:")
+        for name, found in magnetic.items():
+            moments = ", ".join(f"{e}: {vp.magnetic_elements[e]:g}" for e in found)
+            lines += [
+                f"  {_yaml_key(name)}:",
+                f"    magmom: {{{moments}}}",
+                "    # k: [0.5, 0.5, 0.5]   # uncomment for G-type antiferromagnetic order",
+                "    # magmom: off          # or: not magnetic",
+            ]
+    else:
+        lines.append("# No structure here contains an element that usually carries a moment.")
+        lines.append("structures: {}")
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(
+        f"Wrote {target}: {len(magnetic)} of {len(elements)} structure(s) listed "
+        "as potentially magnetic. Edit it, then set up the convergence tests."
+    )
+    return target
+
+
+def _yaml_key(name):
+    """``name`` quoted when YAML would not read it back as the same string."""
+    loaded = None
+    try:
+        import yaml
+
+        loaded = yaml.safe_load(f"{name}: 1")
+    except Exception:
+        pass
+    if isinstance(loaded, dict) and list(loaded) == [name]:
+        return name
+    return "'" + name.replace("'", "''") + "'"
+
+
 def POSCAR_convert_batch(POSCAR_dir, resources, poscars=None):
     """Set up and submit a convergence test for each new structure.
 
@@ -597,7 +794,7 @@ def batch_optimise_calc(parent_dir, override, conv_values, resources):
         return
     say("Setting up optimisation simulations")
     success, failed, skipped = 0, 0, 0
-    done, queued = [], []
+    done, queued, screening = [], [], []
     for conv_file_path in progress(conv_file_list):
         conv_file_path = Path(conv_file_path)
         say(f"Running path {conv_file_path}")
@@ -615,6 +812,16 @@ def batch_optimise_calc(parent_dir, override, conv_values, resources):
             conv_parent.parent.name, done, queued,
         ):
             skipped += 1
+            continue
+        # a magnetic material waits for its magnetic order (and cell) first
+        try:
+            if magnetic_screen.blocks_optimisation(conv_parent.parent):
+                skipped += 1
+                screening.append(conv_parent.parent.name)
+                continue
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR checking {conv_parent.parent.name}: {_describe_exc(exc)}")
             continue
 
         try:
@@ -639,6 +846,55 @@ def batch_optimise_calc(parent_dir, override, conv_values, resources):
         f"{skipped} skipped, {failed} failed."
     )
     _report_existing_optimisations(done, queued)
+    if screening:
+        shown = ", ".join(screening[:8]) + (" ..." if len(screening) > 8 else "")
+        print(
+            f"Waiting for their magnetic order screen: {shown}. Run Batch "
+            "convergence -> 'Magnetic order screen' (it submits the candidate "
+            "orders, then picks the ground state once they finish), then this "
+            "step again."
+        )
+
+
+def batch_magnetic_screen(parent_dir, resources, dry_run=False, allow_incomplete=False):
+    """Take every converged structure under ``parent_dir`` through the magnetic screen.
+
+    For each structure with a processed convergence test and no optimisation
+    yet, see :func:`magnetic_screen.advance`: structures that need no screen
+    are passed (non-magnetic ones recorded as such), magnetic materials get
+    their candidate orders submitted, and finished screens pick the ground
+    state and move the structure into its magnetic cell. Run it again once the
+    candidate runs finish. Returns the (structure, status) rows.
+    """
+    rows = []
+    for conv_file in progress(find_files(parent_dir, "converge_ready")):
+        conv_dir = Path(conv_file).parent
+        struct_dir = conv_dir.parent
+        if not validate_conv_dir(conv_dir):
+            continue
+        if (struct_dir / "1_structure_optimisation").exists():
+            rows.append((struct_dir.name, "already optimised"))
+            continue
+        try:
+            status = magnetic_screen.advance(
+                struct_dir, resources, dry_run, allow_incomplete
+            )
+        except Exception as exc:
+            status = f"ERROR: {_describe_exc(exc)}"
+        rows.append((struct_dir.name, status))
+    if not rows:
+        print(f"No structures with a processed convergence test under {parent_dir}.")
+        return rows
+    width = max(len(name) for name, _ in rows)
+    print("\nMagnetic order screen:")
+    for name, status in sorted(rows):
+        print(f"  {name:<{width}}  {status}")
+    if any(status.startswith(("submitted", "prepared", "waiting")) for _, status in rows):
+        print(
+            "Run this step again once the candidate runs have finished, to pick "
+            "each ground state; optimisation waits for it."
+        )
+    return rows
 
 
 def _skip_existing_optimisation(opt_folder, name, done, queued):
@@ -2848,6 +3104,20 @@ def batch_qha_process(parent_dir, mesh=(20, 20, 20)):
             failed += 1
             print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
     print(f"Batch QHA processing complete: {success} succeeded, {failed} failed.")
+
+
+def any_phonons_computed(parent_dir):
+    """True when at least one structure under ``parent_dir`` has FORCE_SETS.
+
+    The results summary's stability check needs computed phonons, so it is
+    only worth offering once one structure has them.
+    """
+    from gogophono.workflow import status_report as sr
+
+    return any(
+        (struct_dir / PHON_DIR_NAME / "FORCE_SETS").is_file()
+        for struct_dir in sr.find_structures(parent_dir)
+    )
 
 
 def batch_results_summary(parent_dir, check_stability=False):

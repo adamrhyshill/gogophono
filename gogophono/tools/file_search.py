@@ -10,7 +10,12 @@ def find_files(dir_read, string_search):
         dir_path = dir_path.parent
 
     if string_search == "cif":
-        file_list = list(dir_path.rglob("*.cif"))
+        # CIFs and magnetic CIFs (.mcif, e.g. from MAGNDATA), which carry the
+        # magnetic order
+        file_list = [
+            p for p in dir_path.rglob("*.*cif")
+            if p.is_file() and p.suffix.lower() in (".cif", ".mcif")
+        ]
         if not file_list:
             say("NO CIFS FOUND")
         return file_list

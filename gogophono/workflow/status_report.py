@@ -3,8 +3,8 @@
 Given a parent directory, this walks the structure folders produced by the
 workflow and summarises how far each has progressed through the pipeline:
 
-    convergence test  ->  threshold processing  ->  structure optimisation
-                                                      ->  phonopy calculations
+    convergence test  ->  threshold processing  ->  magnetic order screen
+                      ->  structure optimisation  ->  phonopy calculations
 
 Nothing here writes or submits anything; it only inspects the files/folders each
 stage leaves behind:
@@ -63,7 +63,7 @@ _KSPACING_MAX_MIN = (1.250, 0.100)
 # a normal, progressing calculation, so their presence is a reliable FAILED
 # signal even though we cannot see the queue.
 _FAILURE_SIGNATURES = (
-    "a vasp run failed to complete",  # run_opt.py driver
+    "vasp run failed to complete",  # run_opt.py / run_single.py drivers
     "vasp run failed in",  # run_phon_sp.py driver
     "error: job failed",  # run_conv.py driver
     "very bad news",  # VASP fatal internal error
@@ -608,11 +608,103 @@ def find_gas_optimisations(parent_dir):
     return sorted(gas_opts, key=lambda d: d.name)
 
 
+def screen_status(struct_dir, processed=True):
+    """Report the magnetic order screen for ``struct_dir`` (read-only).
+
+    Returns a dict with ``text``, ``relevant`` (False when the structure never
+    needs a screen and nothing was recorded, so the line can be left out),
+    ``done``, ``needed`` and ``failed``. ``processed`` says whether the
+    convergence thresholds are computed - the screen runs only after that.
+    """
+    from gogophono.convergence import magnetic_screen as ms
+    from gogophono.tools import symmetry
+
+    struct_dir = Path(struct_dir)
+    result = {"text": "", "relevant": True, "done": False, "needed": False, "failed": False}
+    record = symmetry.read_record(struct_dir)
+    if not record:
+        return dict(result, relevant=False)
+    screened = record.get("screened")
+    if screened:
+        name = screened.get("result", "done")
+        if screened.get("source") == "convergence test":
+            text = "DONE - non-magnetic (moments vanished in the convergence test)"
+        elif name == "non-magnetic":
+            text = "DONE - non-magnetic (lowest-energy candidate lost its moments)"
+        else:
+            output = record.get("output", {})
+            group = (record.get("magnetic_space_group") or {}).get("symbol")
+            text = (
+                f"DONE - {name} ({output.get('atoms', '?')} atoms, "
+                f"{output.get('cell', '?')} cell"
+                + (f", {group}" if group else "") + ")"
+            )
+        return dict(result, text=text, done=True, needed=True)
+
+    manifest = struct_dir / ms.MAG_DIR_NAME / ms.MANIFEST_NAME
+    if manifest.is_file():
+        import json
+
+        try:
+            names = [c["name"] for c in json.loads(manifest.read_text())["candidates"]]
+        except (OSError, ValueError, KeyError, TypeError):
+            return dict(result, text="FAILED (unreadable screen.json)", failed=True)
+        states = {n: run_state(struct_dir / ms.MAG_DIR_NAME / n) for n in names}
+        n_done = sum(s == "complete" for s in states.values())
+        failed = [n for n, s in states.items() if s == "failed"]
+        if failed:
+            text = (
+                f"FAILED ({len(failed)} of {len(names)} candidate runs: "
+                f"{', '.join(failed)}; {n_done} finished)"
+            )
+        elif n_done == len(names):
+            text = (
+                f"all {len(names)} candidate runs finished - run Batch convergence "
+                "-> 3 to pick the ground state"
+            )
+        else:
+            text = f"running ({n_done}/{len(names)} candidate runs finished)"
+        return dict(result, text=text, needed=True, failed=bool(failed))
+
+    if (struct_dir / OPT_DIR_NAME).exists():
+        # optimised without a screen (set up before it, or with it switched
+        # off): nothing for the screen to do any more
+        return dict(result, relevant=False)
+    if not processed:
+        state, detail = "pending", ""
+    else:
+        try:
+            state, detail = ms.classify(struct_dir)
+        except Exception as exc:
+            return dict(result, text=f"unknown ({exc})")
+    if state == "pending":
+        needs = record.get("magnetic_elements") and record.get("magnetic") is None
+        if not needs:
+            return dict(result, relevant=False)
+        return dict(result, text="after the convergence thresholds", needed=True)
+    if state == "non-magnetic":
+        return dict(
+            result, needed=True,
+            text="non-magnetic (moments vanished in the convergence test; recorded "
+            "at the screen or optimisation step)",
+        )
+    if state == "screen":
+        return dict(
+            result, needed=True,
+            text="to set up - Batch convergence -> 3. Magnetic order screen",
+        )
+    # not needed: only worth a line when the reason is not obvious
+    if detail in ("no magnetic elements", "set up before structures were standardised"):
+        return dict(result, relevant=False)
+    return dict(result, text=f"not needed ({detail})")
+
+
 def structure_status(struct_dir):
     """Collect the full pipeline status for a single structure folder."""
     conv_dir = Path(struct_dir) / CONV_DIR_NAME
     conv_text, done, total = convergence_status(conv_dir)
     proc_text = processing_status(conv_dir)
+    screen = screen_status(struct_dir, processed=proc_text != "pending")
     opt = optimisation_report(struct_dir)
     phonopy = phonopy_status(struct_dir)
     phono3py = phono3py_status(struct_dir)
@@ -623,12 +715,14 @@ def structure_status(struct_dir):
         "conv_failed": _is_failed_text(conv_text),
         "proc_text": proc_text,
         "processed": proc_text != "pending",
+        "screen": screen,
         "opt": opt,
         "optimised": opt["optimised"],
         "opt_failed": opt["failed"],
         "phonopy": phonopy,
         "phono3py": phono3py,
         "failed": _is_failed_text(conv_text)
+        or screen["failed"]
         or opt["failed"]
         or (phonopy.get("started") and phonopy.get("failed"))
         or (phono3py.get("started") and phono3py.get("failed")),
@@ -660,6 +754,7 @@ def report_progress(parent_dir):
     if structures:
         print(f"\nCrystal structures ({len(structures)}):\n")
         n_conv = n_proc = n_opt = n_failed = 0
+        n_screen_needed = n_screen_done = 0
         n_unstable = n_superseded = n_unreplaced = 0
         for i, struct in enumerate(structures, 1):
             try:
@@ -697,6 +792,11 @@ def report_progress(parent_dir):
                 )
             print(f"    Convergence : {status['conv_text']}")
             print(f"    Processing  : {status['proc_text']}")
+            screen = status["screen"]
+            n_screen_needed += screen["needed"]
+            n_screen_done += screen["done"]
+            if screen["relevant"]:
+                print(f"    Magnetic    : {screen['text']}")
 
             opt = status["opt"]
             if opt["selected_name"]:
@@ -730,9 +830,13 @@ def report_progress(parent_dir):
                 print(f"      kappa(T) export : {phono3py['export_text']}")
             print()
         total = len(structures)
+        screens = (
+            f"{n_screen_done}/{n_screen_needed} magnetic orders settled, "
+            if n_screen_needed else ""
+        )
         print(
             f"Crystal summary: {n_conv}/{total} convergence complete, "
-            f"{n_proc}/{total} processed, {n_opt}/{total} optimised, "
+            f"{n_proc}/{total} processed, {screens}{n_opt}/{total} optimised, "
             f"{n_failed}/{total} with failures."
         )
         if n_unstable or n_superseded:

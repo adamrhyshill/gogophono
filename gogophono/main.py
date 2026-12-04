@@ -17,6 +17,7 @@ from gogophono.io_menu.prompts import (
     menu_choice,
     cancellable,
     undo_created,
+    on_cancel,
 )
 from gogophono.tools.vasp_parse import check_incar, check_poscar, check_k_points
 from gogophono.tools.common_file_conversion import (
@@ -132,6 +133,8 @@ from gogophono.workflow import status_report
 from gogophono.tools import lattice_energy
 from gogophono.tools import housekeeping
 from gogophono.tools import struct_inspect
+from gogophono.tools import symmetry
+from gogophono.convergence import magnetic_screen
 from gogophono.tools.mode_detect import recommend_mode
 
 # Terminal verbosity: the default lives in gogophono.io_menu.defaults; applying it here
@@ -155,6 +158,15 @@ magnetism.set_magnetism(defaults.MAGNETISM)
 # 'gw' / 'high'): applying the default here (and on change) propagates to
 # gogophono.tools.vasp_parse.create_potcar.
 accuracy.set_accuracy(defaults.POTCAR_ACCURACY)
+
+# Cell every structure is standardised to before its first calculation, and
+# the symmetry tolerance (structure.yaml files override both per structure).
+symmetry.set_cell(defaults.STANDARD_CELL)
+symmetry.set_symprec(defaults.SYMPREC)
+# automatic DFT+U, and the magnetic order screen before optimisation
+symmetry.set_hubbard(defaults.HUBBARD_U)
+magnetic_screen.set_enabled(defaults.MAGNETIC_SCREEN)
+magnetic_screen.set_limits(defaults.SCREEN_MAX_CANDIDATES, defaults.SCREEN_MAX_CELL_FACTOR)
 
 # ensure yaml file and VASP input templates are present in ~/.config - copy any
 # that are missing (never overwrites the user's edited copies)
@@ -375,7 +387,7 @@ def convergence_menu():
                     # a CIF is converted to a POSCAR first; a POSCAR is used
                     # as-is. The hydrogen question is asked now, with the rest,
                     # so cancelling at any question leaves nothing written.
-                    is_cif = struct_path.suffix.lower() == ".cif"
+                    is_cif = struct_path.suffix.lower() in (".cif", ".mcif")
                     add_h = False
                     if is_cif and cif_missing_hydrogens(struct_path):
                         warn_missing_hydrogens(struct_path)
@@ -384,15 +396,22 @@ def convergence_menu():
                     # before its INCARs are written (a preview; reads only)
                     check_mode_recommendation(struct_path)
                     resources = prompt_job_resources()
-                    if is_cif:
-                        print("CIF provided - converting to POSCAR.")
-                        poscar_path = cif_convert(struct_path, add_hydrogens=add_h)
-                    else:
-                        poscar_path = struct_path
-                    if poscar_path and validate_file(poscar_path, silent=False):
-                        conv_setup(poscar_path, resources)
-                    else:
-                        print("Could not obtain a valid POSCAR from the CIF.")
+                    # the structure is symmetrised before anything is run
+                    # (a CIF on conversion, a POSCAR by conv_setup)
+                    try:
+                        if is_cif:
+                            print("CIF provided - converting to POSCAR.")
+                            poscar_path = cif_convert(
+                                struct_path, add_hydrogens=add_h, standardise=True
+                            )
+                        else:
+                            poscar_path = struct_path
+                        if poscar_path and validate_file(poscar_path, silent=False):
+                            conv_setup(poscar_path, resources)
+                        else:
+                            print("Could not obtain a valid POSCAR from the CIF.")
+                    except symmetry.SymmetryError as exc:
+                        print(f"ERROR: could not standardise the structure: {exc}")
                     pause()
 
                 case "2":
@@ -601,14 +620,15 @@ def optimisation_menu():
                             )
                             poscar_path = get_file_path("POSCAR for optimisation calc")
                         resources = prompt_job_resources()
-                        opt_setup(
-                            convergence_path,
-                            conv_values,
-                            override,
-                            conv_existing,
-                            resources,
-                            poscar_path=poscar_path,
-                        )
+                        if _standardised(poscar_path):
+                            opt_setup(
+                                convergence_path,
+                                conv_values,
+                                override,
+                                conv_existing,
+                                resources,
+                                poscar_path=poscar_path,
+                            )
                     else:
                         print("OPTIMISATION CANCELLED - NO INPUT DATA AVAILABLE")
                     pause()
@@ -920,7 +940,7 @@ def phonopy_force_menu(opt_path, opt_exists, dry_run=False):
                         else:
                             print("Aborting displaced supercell creation.")
                             proceed = False
-                    if proceed:
+                    if proceed and _standardised(poscar_path):
                         phonopy_setup(
                             disp_values,
                             opt_path,
@@ -1798,6 +1818,7 @@ def tools_menu():
         item("3. Tidy all CIFs (add missing hydrogens under a folder)")
         item("4. Inspect a structure (formula, cell, symmetry, supercell)")
         item("5. Compare two structures")
+        item("11. Write a structure.yaml template (cell, magnetic orders) for a folder")
         section("Housekeeping")
         item("6. Clean calculation directory (reclaim disk)")
         section("Settings file (workflow_config.yaml)")
@@ -1870,6 +1891,13 @@ def tools_menu():
                     pause()
                 case "10":
                     refresh_templates_menu()
+                    pause()
+                case "11":
+                    template_dir = get_valid_dir(
+                        "batch folder (the structure.yaml is written in it)"
+                    )
+                    if template_dir:
+                        workflow.write_structure_settings_template(template_dir)
                     pause()
                 case "q":
                     break
@@ -2153,6 +2181,10 @@ def workflow_convergence_menu():
         menu_title("Workflow: Batch Convergence")
         item("1. Set up & submit convergence tests (CIFs, .vasp files and/or POSCARs)")
         item("2. Compute convergence thresholds (once the tests have finished)")
+        item(
+            "3. Magnetic order screen (after 2; finds each magnetic ground state "
+            "before optimisation - run again to collect)"
+        )
         item("\nq. Back to workflow menu")
         choice = menu_choice("\nChoose an option: ")
 
@@ -2181,6 +2213,13 @@ def workflow_convergence_menu():
                     # scan before prompting for job resources so we don't ask
                     # the user for cores/time/nodes when there is nothing to run
                     poscars = workflow.starting_poscars(parent_dir, warn=True)
+                    # symmetrise every structure before the resource question,
+                    # so its space group is reported first and cancelling
+                    # puts the files back
+                    if poscars:
+                        poscars, restores = workflow.standardise_structures(poscars)
+                        for restore, folder in restores:
+                            on_cancel(restore, f"restored {folder}")
                     if not poscars:
                         print(
                             f"No structures needing a convergence test under "
@@ -2218,6 +2257,23 @@ def workflow_convergence_menu():
                     workflow.batch_convergence_param_calc(
                         parent_dir, safe_mode, threshold_cut, threshold_k
                     )
+                    pause()
+                case "3":
+                    parent_dir = get_valid_dir("Parent dir containing converged calcs")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    print(
+                        "Extended materials with magnetic elements and no order "
+                        "given get one static run per candidate order (FM, "
+                        "ferrimagnetic, antiferromagnetic); the others pass "
+                        "straight through. Run this again once the runs finish."
+                    )
+                    dry_run = get_confirm(
+                        "Dry run - write the candidate runs without submitting? (y/n): "
+                    )
+                    resources = prompt_job_resources()
+                    workflow.batch_magnetic_screen(parent_dir, resources, dry_run)
                     pause()
                 case "q":
                     break
@@ -3051,7 +3107,7 @@ def workflow_menu():
         clear_screen()
         menu_title("Workflow Menu (high-throughput)")
         section("In series (each waits on the one before)")
-        item("1. Batch convergence (CIFs / POSCARs / thresholds)")
+        item("1. Batch convergence (CIFs / POSCARs / thresholds / magnetic screen)")
         item("2. Batch optimisation (optimise / reoptimise / gas)")
         item(
             "3. Batch phonons (displacements + forces / force constants / "
@@ -3102,10 +3158,13 @@ def workflow_menu():
                         pause()
                         continue
                     # the stability check recomputes a phonon mesh per structure, so
-                    # it is opt-in
-                    check_stability = get_confirm(
-                        "Include a phonon stability check per structure? "
-                        "(slower) (y/n): "
+                    # it is opt-in - and only offered once some structure has
+                    # computed phonons (FORCE_SETS) to check
+                    check_stability = workflow.any_phonons_computed(
+                        parent_dir
+                    ) and get_confirm(
+                        "Include a phonon stability check per structure with "
+                        "computed phonons? (slower) (y/n): "
                     )
                     workflow.batch_results_summary(parent_dir, check_stability)
                     pause()
@@ -3172,7 +3231,9 @@ def _two_columns(left, right):
     print(f" {left:<{_MAIN_MENU_COL}}{right}")
 
 
-def _print_main_menu_items(struct_mode, mag_state, output_state, pot_state):
+def _print_main_menu_items(
+    struct_mode, mag_state, output_state, pot_state, cell_state=None
+):
     """The main menu: workflow first, then the single-structure toolbox, then
     the lettered tools/settings. Numbers launch stage menus; letters are
     everything else, all lower case."""
@@ -3191,7 +3252,12 @@ def _print_main_menu_items(struct_mode, mag_state, output_state, pot_state):
     print()
     _two_columns(f"t. {MAIN_MENU_ITEMS['t'][0]}", f"m. Operation mode ({struct_mode})")
     _two_columns(f"s. Magnetism ({mag_state})", f"p. Potentials ({pot_state})")
-    print(f" v. Output ({output_state})")
+    if cell_state is None:
+        cell_state = symmetry.get_cell()
+    _two_columns(
+        f"v. Output ({output_state})",
+        f"c. Cell & +U ({cell_state}, +U {symmetry.get_hubbard()})",
+    )
     print("\n q. Exit")
     # register the options so choosing one clears the menu away (q exits)
     for key, (label, _) in MAIN_MENU_ITEMS.items():
@@ -3200,6 +3266,81 @@ def _print_main_menu_items(struct_mode, mag_state, output_state, pot_state):
     register("s", "Magnetism")
     register("p", "Potentials")
     register("v", "Output")
+    register("c", "Cell")
+
+
+def _standardised(poscar_path):
+    """Symmetrise a POSCAR the user picked to run directly; False if it cannot be.
+
+    The convergence test does this for the usual route; this covers the manual
+    routes that skip it. None (no POSCAR picked) is fine.
+    """
+    if poscar_path is None or not validate_file(poscar_path):
+        return True
+    try:
+        symmetry.prepare_structure(poscar_path)
+    except symmetry.SymmetryError as exc:
+        print(f"ERROR: could not standardise {poscar_path}: {exc}")
+        return False
+    return True
+
+
+def cell_menu():
+    """Choose the default cell, tolerance, +U and magnetic screen."""
+    current = symmetry.get_cell()
+    print(
+        f"\nEvery structure is symmetrised before its first calculation. Default "
+        f"cell: {symmetry.CELL_NAMES[current]} ({current}); tolerance "
+        f"{symmetry.get_symprec():g} A; +U {symmetry.get_hubbard()}; magnetic "
+        f"screen {'on' if magnetic_screen.get_enabled() else 'off'}."
+    )
+    print("  [conv]   - standard conventional cell (default)")
+    print("  [prim]   - standard primitive cell (fewer atoms, cheaper runs)")
+    print("  [input]  - the cell as given, symmetrised in place")
+    print("  [tol]    - change the symmetry tolerance")
+    print("  [u]      - switch automatic +U (MP values, oxides/fluorides) on/off")
+    print("  [screen] - switch the magnetic order screen on/off")
+    print(
+        "  A magnetic order is always kept: the cell is never smaller than the "
+        "magnetic cell.\n  structure.yaml files override this per structure or "
+        "batch (Tools -> 'Write a structure.yaml template')."
+    )
+    print("  [Enter] Cancel")
+    sub = ask("Choose: ").strip().lower()
+    new_cell = {
+        "conv": "conventional", "conventional": "conventional",
+        "prim": "primitive", "primitive": "primitive",
+        "input": "input",
+    }.get(sub)
+    if new_cell:
+        symmetry.set_cell(new_cell)
+        print(
+            f"Default cell set to {symmetry.CELL_NAMES[new_cell]} ({new_cell}). "
+            "Applies to structures without a convergence test from now on."
+        )
+    elif sub == "tol":
+        value = ask("Symmetry tolerance in Angstrom (e.g. 1e-3): ").strip()
+        try:
+            symmetry.set_symprec(value)
+        except ValueError:
+            print(f"'{value}' is not a positive number; tolerance unchanged.")
+        else:
+            print(f"Symmetry tolerance set to {symmetry.get_symprec():g} A.")
+    elif sub == "u":
+        symmetry.set_hubbard("off" if symmetry.get_hubbard() == "auto" else "auto")
+        print(
+            f"Automatic +U is now {symmetry.get_hubbard()}. Applies to structures "
+            "without a convergence test from now on (a structure keeps one U "
+            "through all its stages)."
+        )
+    elif sub == "screen":
+        magnetic_screen.set_enabled(not magnetic_screen.get_enabled())
+        state = "on" if magnetic_screen.get_enabled() else "off"
+        print(
+            f"Magnetic order screen is now {state}."
+            + ("" if magnetic_screen.get_enabled() else
+               " Magnetic materials start ferromagnetic, as before.")
+        )
 
 
 def potential_menu():
@@ -3459,6 +3600,9 @@ def main_menu():
                 pause()
             elif choice == "p":
                 potential_menu()
+                pause()
+            elif choice == "c":
+                cell_menu()
                 pause()
             elif choice == "v":
                 # flip verbosity via the single control point; this also (un)mutes

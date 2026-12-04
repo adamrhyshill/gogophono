@@ -24,6 +24,19 @@ with mock.patch("gogophono.io_menu.config.load_workflow_config"),         mock.p
     from gogophono import main
 
 EXAMPLES = Path(main.__file__).parent / "examples" / "batch_test"
+# a readable structure for the conversion stand-ins: the batch setup
+# symmetrises every structure before the job-resource question
+MGO_POSCAR = """MgO
+1.0
+0.0 2.106 2.106
+2.106 0.0 2.106
+2.106 2.106 0.0
+Mg O
+1 1
+Direct
+0.0 0.0 0.0
+0.5 0.5 0.5
+"""
 
 
 def _answers(*values):
@@ -189,8 +202,8 @@ class MenuCancelTests(PromptTestCase):
         (self.tmp / "foo.cif").write_text("data_foo\n")
 
         # stand-in for the real cif->vasp conversion, as in test_gas_workflow
-        def fake_conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
-            Path(file_path).with_name("POSCAR").write_text("POSCAR\n")
+        def fake_conversion(batch=False, file_path="", fmt_in="", fmt_out="", **kwargs):
+            Path(file_path).with_name("POSCAR").write_text(MGO_POSCAR)
 
         submit = mock.Mock()
         with mock.patch.object(
@@ -227,8 +240,8 @@ class MenuCancelTests(PromptTestCase):
     def test_ctrl_c_deep_in_the_menus_exits_the_program(self):
         (self.tmp / "foo.cif").write_text("data_foo\n")
 
-        def fake_conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
-            Path(file_path).with_name("POSCAR").write_text("POSCAR\n")
+        def fake_conversion(batch=False, file_path="", fmt_in="", fmt_out="", **kwargs):
+            Path(file_path).with_name("POSCAR").write_text(MGO_POSCAR)
 
         with mock.patch.object(
             common_file_conversion, "conversion", fake_conversion

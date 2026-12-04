@@ -233,6 +233,8 @@ new structure under it (at any depth) is set up:
   A file already in a folder of the same name (`SnSe_pnma/SnSe_pnma.vasp`) is
   converted in place. `.vasp` files with `POSCAR` in their name are treated as
   POSCARs.
+- **`<name>.mcif`**: a magnetic CIF (for example from MAGNDATA) is handled
+  like a CIF and also brings its magnetic order (see below).
 
 Two layouts are flagged with a `WARNING` when convergence is set up:
 
@@ -256,10 +258,135 @@ along with its folder if it has already been converted) and asks before making
 them. Structures that are already set up are never renamed, because their jobs
 use the old paths. A new name that would itself clash is left for you to choose.
 
+### Symmetry, cell choice and magnetic order
+
+Before its first calculation, every structure is symmetrised with spglib (the
+library phonopy uses for symmetry) and written in a standard setting. One line
+per structure reports the space group and the atom count before and after. The
+cell as given is kept as `INPUT_CELL` (POSCAR format), and what was done is
+recorded in `symmetry.yaml`. Structures that cannot be standardised (overlapping
+atoms, partial occupancies) are reported and are not set up.
+
+- **Cell.** The default is the standard **conventional** cell. **primitive**
+  gives fewer atoms and cheaper runs. **input** keeps the cell as given. Change
+  the default from the main menu (`c. Cell & +U`).
+- **Tolerance.** The default is `1e-3` Å. When a CIF declares a space group
+  that is not found at that tolerance (as happens with rounded experimental
+  coordinates), looser tolerances up to 0.1 Å are tried. The declared group
+  is accepted only if one of them finds it, and the report says so.
+- **Magnetic order.** Collinear moments are part of the symmetry: Fe↑ and
+  Fe↓ count as different atoms. The cell is therefore never smaller than the
+  magnetic cell, whichever cell you choose. The order comes from, in priority
+  order: `structure.yaml`, then a magnetic CIF's moments, then the **magnetic
+  order screen** (below). Without any of these, the composition default
+  applies: ferromagnetic, seeded for elements that usually carry a moment.
+- **+U.** Oxides and fluorides of Co, Cr, Fe, Mn, Mo, Ni, V and W get the
+  Materials Project U values on the d states (LDAUTYPE 2, e.g. Fe 5.3 eV, Ni
+  6.2 eV). The values are decided once per structure, when it is
+  standardised, and stored in `symmetry.yaml`, so every stage of that
+  structure (convergence test included) uses the same U. Override per
+  structure with `u: off` or `u: {Fe: 4.0}`, or switch it off globally
+  (`c. Cell & +U`). A template whose INCAR already sets `LDAU = .TRUE.` is left
+  alone.
+
+#### The magnetic order screen
+
+You can start from a plain folder of CIFs. Their spins are not known, so
+**Batch convergence → Magnetic order screen** (run after the convergence
+thresholds are computed) works the order out:
+
+- **Structures that need no screen pass straight through**: those with no
+  magnetic elements, an order already given, molecular crystals (by the
+  mol/mat detection) and anything with magnetism off. If the convergence test
+  was spin-polarised and the moments vanished (for example Ti⁴⁺ in SrTiO₃),
+  the structure is recorded as **non-magnetic**, and later stages run with
+  ISPIN = 1, which is cheaper.
+- **Extended magnetic materials** get candidate orders:
+  - ferromagnetic;
+  - ferrimagnetic (one set of symmetry-equivalent magnetic sites flipped);
+  - antiferromagnetic, from propagation vectors with components 0, ½ or 1 of
+    the conventional cell (A-, C- and G-type in perovskites; type-I and AFM-II
+    in rock salt).
+
+  Equivalent candidates are merged. Each is built in its smallest magnetic
+  cell, capped at 4× the primitive cell, with at most 8 candidates. Each runs
+  as a static calculation at the converged ENCUT and k-point spacing, with
+  the structure's +U. Every candidate uses Gaussian smearing (σ = 0.05 eV),
+  so the energies are comparable and coarse meshes in larger cells still run.
+- **Running the same step again** once those jobs finish picks the lowest
+  energy per atom. A candidate whose moments changed pattern during its run is
+  passed over, and a winner whose moments vanished means the structure is
+  non-magnetic. The result is stored in `symmetry.yaml`, a table is written to
+  `0_magnetic_screen/screen_results.csv`, and the structure is standardised
+  again in the winning magnetic cell. The optimisation then starts from that
+  cell, with the converged k-point spacing carried over.
+
+Batch optimisation waits for any structure whose screen is unfinished, and
+says which ones. The progress report (**Workflow → p**) adds a `Magnetic` line
+per structure: still to set up, candidate runs finished (failed runs are
+flagged), or the order chosen and its cell. The limits are set in `defaults.py`
+(`SCREEN_MAX_CANDIDATES`, `SCREEN_MAX_CELL_FACTOR`), and the screen can be
+switched off from `c. Cell & +U` (magnetic materials then start
+ferromagnetic). It finds collinear orders only. Large cells, such as spinels,
+are limited to the orders that fit within the cap.
+
+#### Carrying the order through
+
+The stored moments are carried through every later stage. They set
+ISPIN/MAGMOM in every INCAR, convergence test included. Supercell MAGMOMs are
+mapped atom by atom, so an antiferromagnetic pattern survives. For an
+antiferromagnet, phonopy and phono3py are given `--magmom` and a primitive
+matrix that keeps up and down spins apart, so the displacements use the
+magnetic symmetry. The global `s. Magnetism: off` setting still switches
+magnetism off everywhere.
+
+#### Overriding: `structure.yaml`
+
+**`structure.yaml`** sets the cell, tolerance, magnetic order and U. You only
+need it to override the automatic choices. One file at the top of a batch
+covers every structure under it. **Tools → Write a structure.yaml template**
+writes one that lists each structure with magnetic elements:
+
+```yaml
+cell: conventional          # conventional | primitive | input
+symprec: 1.0e-3             # Angstrom
+structures:                 # keyed by structure folder name; 'Fe*' patterns allowed
+  NiO:
+    magmom: {Ni: 2.0}       # moments per element (mu_B)
+    k: [0.5, 0.5, 0.5]      # AFM propagation vector (conventional reciprocal basis)
+    cell: primitive         # the 4-atom magnetic cell rather than 12 atoms
+  Fe_bcc:
+    magmom: {Fe: 2.2}       # ferromagnetic
+  Cr_afm:
+    magmom: [3.0, -3.0]     # one per site, in the input file's order
+  SrTiO3:
+    magmom: off             # non-magnetic, whatever the composition
+  FeS2:
+    u: {Fe: 2.0}            # +U in eV (default: MP values for oxides/fluorides)
+```
+
+With `k`, each magnetic site gets ± its element's `magmom`, on the supercell
+that `k` needs. The sign is that of cos(2π k·(r − r₀)), measured from the
+first magnetic site r₀; a π/4 shift is applied when a site falls on a node.
+In a perovskite, `[0, 0, 0.5]` is A-type, `[0, 0.5, 0.5]` is C-type and
+`[0.5, 0.5, 0.5]` is G-type. In rock salt, `[0.5, 0.5, 0.5]` is AFM-II and
+`[1, 0, 0]` is type-I. Top-level keys apply to every structure in the folder
+and below. A `structure.yaml` inside a structure's own folder overrides one
+further up. Giving `magmom` skips the magnetic order screen for that
+structure.
+
+When a structure's settings change, it is standardised again from
+`INPUT_CELL` the next time convergence is set up. This only happens while the
+structure has no convergence test, because a structure with one is never
+changed; the magnetic order screen is the one exception. Soft-mode distortions
+that reuse their parent's convergence settings are not re-standardised, and
+they start from the composition default moments.
+
 The stages run in this order:
 
-1. **Convergence**, then **optimisation**. In series: each waits for the
-   previous stage's jobs to finish.
+1. **Convergence**, then the **magnetic order screen** (magnetic materials
+   only), then **optimisation**. In series: each waits for the previous
+   stage's jobs to finish.
 2. **Harmonic phonons**: displaced supercells, then force calculations, then
    `FORCE_SETS` and force constants.
 3. **BORN / dielectric**. Needed for any gapped (polar) material, because NAC
@@ -352,14 +479,19 @@ warning), the working folder is treated as the structure folder:
 | Phonopy      | symmetry, force generation, stability check, BORN/POP, QHA            |
 | Phono3py     | inheritance status, fc3 force generation, BORN, thermal conductivity  |
 | Analysis     | band/DOS plots, thermodynamics, irreps, Grueneisen, lattice energies, polymorph comparison |
-| Tools (`t`)  | input-file checks, file conversion, CIF tidying, structure inspection, cleanup |
+| Tools (`t`)  | input-file checks, file conversion, CIF tidying, structure inspection, structure.yaml template, cleanup |
 
-The main menu also sets three options that apply everywhere:
+The main menu also sets four options that apply everywhere:
 
 - **Operation mode**: `auto` / `mol` / `mat`. This chooses between
   molecular-crystal and extended-material INCAR defaults. `auto` detects it
   per structure.
-- **Magnetism**: `auto` / `off` / `on`.
+- **Magnetism**: `auto` / `off` / `on`. A magnetic order given in
+  `structure.yaml` or a magnetic CIF takes precedence over `auto` and `on`.
+- **Cell & +U**: the cell new structures are standardised to
+  (`conventional` / `primitive` / `input`), the symmetry tolerance, automatic
+  +U on or off, and the magnetic order screen on or off; see
+  [Symmetry, cell choice and magnetic order](#symmetry-cell-choice-and-magnetic-order).
 - **Output**: verbose or silent.
 
 The phonopy, phono3py and batch menus have a **dry-run** option. It writes
