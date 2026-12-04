@@ -907,9 +907,19 @@ def _confirm(prompt):
         print("Invalid input. Please enter 'y' or 'n'.")
 
 
-def cif_convert(input_path, interactive=False, add_hydrogens=None):
+def cif_convert(input_path, interactive=False, add_hydrogens=None, standardise=False):
+    """Write a POSCAR beside ``input_path`` from a CIF (or magnetic .mcif).
+
+    With ``standardise`` the cell is symmetrised and written in the standard
+    setting the structure's settings ask for, keeping any magnetic moments the
+    file carries (see :func:`gogophono.tools.symmetry.prepare_structure`);
+    otherwise it is written exactly as pymatgen reads it. Returns the POSCAR
+    path, or "" for a file that could not be read. A structure that cannot be
+    standardised raises :class:`~gogophono.tools.symmetry.SymmetryError`.
+    """
     say("Creating POSCAR from CIF with pymatgen")
     input_path = Path(input_path)
+    original_path = input_path
     # flag CIFs that look like they are missing hydrogens; in interactive mode
     # offer to add them programmatically and convert the fixed CIF instead.
     # A caller that already asked (to keep all its questions before any file
@@ -931,7 +941,14 @@ def cif_convert(input_path, interactive=False, add_hydrogens=None):
         print("Skipping file")
         return ""
     out_path = input_path.with_name("POSCAR")
-    s.to(fmt="poscar", filename=out_path)
+    if standardise:
+        from gogophono.tools import symmetry
+
+        # the declared space group is read from the file as given (a
+        # hydrogenated copy may have been written in P1)
+        symmetry.prepare_structure(out_path, structure=s, source=original_path)
+    else:
+        s.to(fmt="poscar", filename=out_path)
     return out_path
 
 
@@ -982,9 +999,14 @@ def symmetrise_poscar(poscar_path):
 
 
 #### MAIN PROGRAM, triggers functions
-def conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
-    # input path
-    input_path, atom_data = path_find_and_read(batch, file_path)
+def conversion(batch=False, file_path="", fmt_in="", fmt_out="", standardise=False):
+    # standardise: CIFs only - see cif_convert
+    # input path. ASE cannot read a magnetic CIF (.mcif); pymatgen reads it
+    # below, so a batch skips the ASE read for one
+    if batch and Path(file_path).suffix.lower() == ".mcif":
+        input_path, atom_data = Path(file_path), None
+    else:
+        input_path, atom_data = path_find_and_read(batch, file_path)
 
     # SELECT OUTPUT FORMAT
     if not batch:
@@ -995,11 +1017,13 @@ def conversion(batch=False, file_path="", fmt_in="", fmt_out=""):
 
     # FUNCTION TO WRITE DATA INTO OUTPUT
     # ASE can't handle symmetry well - use pymatgen for CIFs
-    if input_path.suffix != ".cif":
+    if input_path.suffix.lower() not in (".cif", ".mcif"):
         file_out = file_write(atom_data, file_out_name, file_ext, input_path)
     # function for pymatgen instead
     else:
-        file_out = cif_convert(input_path, interactive=not batch)
+        file_out = cif_convert(
+            input_path, interactive=not batch, standardise=standardise
+        )
     if len(str(file_out)) > 0:
         say("Output file written to ", file_out)
     else:

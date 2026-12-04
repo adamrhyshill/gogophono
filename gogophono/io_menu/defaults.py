@@ -23,6 +23,32 @@ STRUCT_MODE = "auto"
 # (e.g. d0 transition metals like Ti(IV) in SrTiO3).
 MAGNETISM = "auto"
 
+# Every structure is symmetrised with spglib before its first calculation (see
+# gogophono.tools.symmetry). STANDARD_CELL picks the cell it is written in:
+# "conventional" (the standard conventional cell), "primitive", or "input"
+# (the cell as given, symmetrised in place). A magnetic order is always kept,
+# so the cell is never smaller than the magnetic cell. SYMPREC is the symmetry
+# tolerance in Angstrom. Both can be set per structure or per batch in a
+# structure.yaml file.
+STANDARD_CELL = "conventional"
+SYMPREC = 1e-3
+
+# DFT+U: "auto" applies the Materials Project U values (Co, Cr, Fe, Mn, Mo,
+# Ni, V, W d states) to oxides and fluorides, decided once per structure when
+# it is standardised so every stage uses the same U; "off" never applies U.
+# structure.yaml can override per structure ("u: off" or "u: {Fe: 4.0}").
+HUBBARD_U = "auto"
+
+# Magnetic order screen (Batch convergence -> Magnetic order screen): extended
+# materials with magnetic elements and no order given get a static run per
+# candidate order (FM, ferrimagnetic, antiferromagnetic) and the lowest-energy
+# order, in its magnetic cell, is optimised. At most SCREEN_MAX_CANDIDATES
+# orders, each in a cell of at most SCREEN_MAX_CELL_FACTOR times the primitive
+# cell. False: magnetic materials start ferromagnetic, as before.
+MAGNETIC_SCREEN = True
+SCREEN_MAX_CANDIDATES = 8
+SCREEN_MAX_CELL_FACTOR = 4
+
 # Which of VASP's recommended PAW potential tables new POTCARs use (see
 # gogophono.io_menu.accuracy): "standard" for standard DFT, "gw" for
 # calculations needing many unoccupied states (optics, GW; potpaw.64 only),

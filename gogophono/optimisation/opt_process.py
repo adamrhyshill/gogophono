@@ -12,6 +12,7 @@ import gogophono.tools.vasp_parse as vp
 import gogophono.io_menu.hpc_scripts as hpc
 from gogophono.io_menu.output import say
 from gogophono.tools import submission
+from gogophono.convergence import magnetic_screen
 
 # Written into an optimisation folder when its job is handed to the scheduler,
 # so a re-run of the batch step can tell a queued job (no output yet) from a
@@ -87,21 +88,35 @@ def opt_setup(
     opt_folder_path = Path(parent_folder / "1_structure_optimisation")
     os.makedirs(opt_folder_path, exist_ok=True)
 
+    # the converged structure and mesh - or, after a magnetic screen moved the
+    # structure into its magnetic cell, that cell with the converged k-point
+    # spacing (see magnetic_screen.optimisation_inputs)
+    kmesh = list(conv_data[:3])
+    source_poscar = Path(conv_folder_path) / "POSCAR"
+    if exists:
+        source_poscar, kmesh = magnetic_screen.optimisation_inputs(
+            conv_folder_path, conv_data[:3]
+        )
+
     # size cores/nodes from the converged structure before NCORE/jobscript are
     # written (no-op unless auto-sizing was requested)
-    resources = hpc.resolve_resources_for_poscar(
-        resources, Path(conv_folder_path) / "POSCAR"
-    )
+    resources = hpc.resolve_resources_for_poscar(resources, source_poscar)
 
     # copy files to simulation folder if convergence exists
 
     if exists:
-        # copy POSCAR from conv
-        new_poscar_path = Path(conv_folder_path / "POSCAR")
-        shutil.copy(new_poscar_path, opt_folder_path)
-        # copy POTCAR from conv
+        # copy the starting POSCAR (and the convergence POTCAR, which suits it
+        # whenever the element order is the same)
+        new_poscar_path = Path(opt_folder_path / "POSCAR")
+        shutil.copy(source_poscar, new_poscar_path)
         potcar_path = Path(conv_folder_path / "POTCAR")
-        shutil.copy(potcar_path, opt_folder_path)
+        if vp._poscar_symbols(new_poscar_path) == vp._poscar_symbols(
+            Path(conv_folder_path) / "POSCAR"
+        ):
+            shutil.copy(potcar_path, opt_folder_path)
+        elif not vp.create_potcar(new_poscar_path):
+            print("CANNOT CREATE COMPLETE POTCAR. ABORTING")
+            return
 
     ## write new INCAR
     opt_data_path = Path(opt_folder_path / "INCAR")
@@ -111,7 +126,7 @@ def opt_setup(
     )
 
     # make new KPOINTS file from converged data
-    vp.write_k_points(opt_data_path, conv_data[:3], "KPOINTS")
+    vp.write_k_points(opt_data_path, kmesh, "KPOINTS")
 
     if override:
         # new POSCAR file needs to be defined because the program doesn't know where it is

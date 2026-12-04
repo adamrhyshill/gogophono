@@ -4,6 +4,7 @@ import shutil
 from pathlib import Path
 from gogophono.io_menu.file_validation import validate_file
 import gogophono.tools.vasp_parse as vp
+from gogophono.tools import symmetry
 import gogophono.io_menu.hpc_scripts as hpc
 from gogophono.io_menu.config import get_template_dir
 from gogophono.io_menu.output import say
@@ -15,6 +16,10 @@ from importlib_resources import files
 
 
 def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
+    # every structure is symmetrised before its first calculation; a structure
+    # already standardised under its current settings is left as it is. Raises
+    # symmetry.SymmetryError when it cannot be standardised.
+    symmetry.prepare_structure(poscar_path)
     # operation mode ('mol'/'mat') comes from the central control point. When the
     # mode setting is "auto", refresh it from this structure first so the correct
     # mol/mat convergence template is copied (this path selects the template
@@ -61,6 +66,20 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
             # the INCAR comes straight from the template, so check here that
             # its functional suits the POTCAR (a kept one included)
             vp.check_functional(conv_folder_path / "INCAR")
+            # spin polarisation, MAGMOM and +U as for every other INCAR, so the
+            # test converges the same Hamiltonian the later stages compute
+            tags = dict(vp.magnetism_tags(new_poscar_path))
+            template = vp.parse_incar(conv_folder_path / "INCAR")
+            tags.update(vp.hubbard_tags(new_poscar_path, template))
+            if tags.get("ISPIN") == 2 and "LORBIT" not in template:
+                # per-ion moments in OUTCAR, so a moment that collapses to
+                # zero is recognised afterwards (magnetic_screen)
+                tags["LORBIT"] = 10
+            if tags:
+                vp.incar_change(
+                    conv_folder_path / "INCAR", list(tags), list(tags.values()),
+                    add_missing=True,
+                )
             # size cores/nodes from the structure (no-op unless auto-sizing was
             # requested)
             resources = hpc.resolve_resources_for_poscar(resources, new_poscar_path)

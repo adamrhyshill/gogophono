@@ -34,6 +34,8 @@ from importlib_resources import files
 import gogophono.io_menu.hpc_scripts as hpc
 from gogophono.io_menu.output import wrap
 import gogophono.tools.vasp_parse as vp
+from gogophono.tools import symmetry
+from gogophono.tools import tensor_frames
 import pandas as pd
 from gogophono.phonopy_calcs.phonopy_process import (
     ANALYSIS_SUBDIRS,
@@ -270,7 +272,7 @@ def _generate_harmonic_fc2(phon_folder_path, dim):
         f"--dim={dim[0]} {dim[1]} {dim[2]}",
         "--writefc",
         "--hdf5",
-        "--pa=auto",
+        *symmetry.phonopy_cell_args(phon_folder_path / "POSCAR"),
     ]
     try:
         result = sp.run(
@@ -735,7 +737,12 @@ def phono3py_setup(
         return False
 
     dim_str = " ".join(str(n) for n in disp_values)
-    args = ["-d", f"--dim={dim_str}", "--pa=auto", "-c", "POSCAR"]
+    # --pa=auto, or the magnetic primitive matrix and moments for an
+    # antiferromagnet (see symmetry.phonopy_cell_args)
+    args = [
+        "-d", f"--dim={dim_str}", *symmetry.phonopy_cell_args(phon3 / "POSCAR"),
+        "-c", "POSCAR",
+    ]
     # only declare a separate harmonic supercell when it really is a different
     # one; otherwise phono3py builds both orders on the same supercell
     separate_fc2 = bool(fc2_dim) and list(fc2_dim) != list(disp_values)
@@ -824,7 +831,7 @@ def phono3py_forces_submit(
     # MAGMOM was seeded from the unit cell; rewrite it from a displacement
     # supercell so its entry count matches the supercell's NIONS
     if "MAGMOM" in vp.parse_incar(incar_path):
-        _, magmom = vp.check_magnetic(disp_files[0])
+        magmom = vp.supercell_magmom(phon3 / "POSCAR", disp_files[0])
         vp.incar_change(incar_path, ["MAGMOM"], [vp.format_magmom(magmom)])
 
     # size cores/nodes from a displacement supercell rather than the unit cell
@@ -1455,7 +1462,7 @@ def _kappa_command_forms(phon3_folder_path):
         "-c",
         "POSCAR",
         f"--dim={dim[0]} {dim[1]} {dim[2]}",
-        "--pa=auto",
+        *symmetry.phonopy_cell_args(phon3 / "POSCAR"),
     ]
     fc2_dim = _supercell_dim(disp_yaml, "phonon_supercell_matrix")
     if fc2_dim and list(fc2_dim) != list(dim):
@@ -2203,6 +2210,20 @@ def phono3py_kappa_export(opt_folder_path, mesh=None, mode="rta"):
         f"{'x'.join(str(n) for n in mesh)}) for {df['T [K]'].min():g}-"
         f"{df['T [K]'].max():g} K written to {csv_path}."
     )
+    # the same tensor in the IEEE frame and in the input's axes (the file
+    # above stays in the calculation frame, which the zT stage reads)
+    try:
+        frames = tensor_frames.write_voigt_csv_frames(
+            csv_path, phon3 / "POSCAR", KAPPA_T_COLUMNS[1:7]
+        )
+    except Exception as exc:
+        frames = []
+        print(f"WARNING: kappa not rotated into the IEEE/input frames ({exc}).")
+    if frames:
+        print(
+            "  ...and in other frames: " + ", ".join(p.name for p in frames)
+            + f" (see {tensor_frames.FRAMES_RECORD})."
+        )
     return csv_path
 
 
