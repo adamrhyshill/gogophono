@@ -603,7 +603,8 @@ def standardise_structures(poscars):
     if failed:
         print(
             f"Not set up (could not be standardised): {', '.join(failed)}. Fix "
-            "them, or give them 'cell: input' in structure.yaml, and run this again."
+            "them, or give them a different symprec in structure.yaml, and run "
+            "this again."
         )
     if unordered:
         shown = ", ".join(unordered[:8]) + (" ..." if len(unordered) > 8 else "")
@@ -630,6 +631,12 @@ _TEMPLATE_HEADER = """\
 #   cell:    conventional | primitive | input   (default: {cell})
 #            A magnetic order is always kept, so the cell is never smaller
 #            than the magnetic cell.
+#   setting: standard | input   (default: standard)
+#            standard: the International Tables setting (Pbnm -> Pnma),
+#            oriented a along x, b in the xy plane.
+#            input: keep the input's setting, axis labels, origin and
+#            orientation (Pbnm stays Pbnm), symmetrised in place; the same
+#            as cell: input. Exported tensors come in both frames anyway.
 #   symprec: symmetry tolerance in Angstrom    (default: {symprec:g})
 #   magmom:  {{Fe: 5.0}}   starting moments per element (ferromagnetic)
 #            [5, -5, ...] one per site, in the order of the input file

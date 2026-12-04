@@ -46,8 +46,11 @@ def _nio_primitive():
 def _settings(**changes):
     settings = {
         "cell": "conventional", "symprec": 1e-3, "magmom": None, "k": None, "u": "auto",
+        "setting": "standard",
     }
     settings.update(changes)
+    if settings["cell"] == "input" or settings["setting"] == "input":
+        settings["cell"] = settings["setting"] = "input"
     return settings
 
 
@@ -158,7 +161,9 @@ class StandardiseTests(_TmpCase):
     def test_input_cell_keeps_the_cell(self):
         mgo = Structure.from_file(str(EXAMPLES / "MgO.cif"))
         result = symmetry.standardise(mgo, _settings(cell="input"))
-        np.testing.assert_allclose(result.structure.lattice.matrix, mgo.lattice.matrix)
+        np.testing.assert_allclose(
+            result.structure.lattice.matrix, mgo.lattice.matrix, atol=1e-8
+        )
 
     def test_sites_grouped_by_element_in_input_order(self):
         result = symmetry.standardise(_sto(), _settings())
@@ -771,6 +776,149 @@ class ScreenProgressTests(_ScreenCase):
         mgo = self.structure_dir("MgO", Structure.from_file(str(EXAMPLES / "MgO.cif")))
         self.prepare(mgo / "POSCAR")
         self.assertFalse(self.status(mgo)["relevant"])
+
+
+def _pbnm():
+    """A GdFeO3-type perovskite in the non-standard Pbnm setting."""
+    return Structure.from_spacegroup(
+        "Pbnm", Lattice.orthorhombic(5.40, 5.59, 7.69), ["La", "Mn", "O", "O"],
+        [[0.99, 0.05, 0.25], [0.5, 0, 0], [0.07, 0.49, 0.25], [0.72, 0.31, 0.04]],
+    )
+
+
+def _tight_group(structure):
+    return symmetry._space_group(
+        (structure.lattice.matrix, structure.frac_coords, structure.atomic_numbers), 1e-5
+    )
+
+
+class SettingAndFrameTests(_TmpCase):
+    def test_setting_key(self):
+        (self.tmp / symmetry.SETTINGS_NAME).write_text("setting: input\n")
+        settings, _ = symmetry.structure_settings(self.tmp)
+        self.assertEqual((settings["setting"], settings["cell"]), ("input", "input"))
+        (self.tmp / symmetry.SETTINGS_NAME).write_text("cell: input\n")
+        settings, _ = symmetry.structure_settings(self.tmp)
+        self.assertEqual(settings["setting"], "input")
+        (self.tmp / symmetry.SETTINGS_NAME).write_text("setting: pbnm\n")
+        with self.assertRaises(symmetry.SymmetryError):
+            symmetry.structure_settings(self.tmp)
+
+    def test_standard_setting_relabels_and_records_how(self):
+        result = symmetry.standardise(_pbnm(), _settings())
+        self.assertEqual(result.output_group, ("Pnma", 62))
+        # each output axis is one of the input's (a permutation, up to sign)
+        basis = np.abs(np.round(result.basis, 6))
+        self.assertTrue(np.allclose(np.sort(basis, axis=1)[:, -1], 1))
+        self.assertTrue(np.allclose(basis.sum(axis=0), 1))
+        # the rotation carries the input lattice onto the output one
+        rotated = result.basis @ _pbnm().lattice.matrix @ result.rotation.T
+        np.testing.assert_allclose(rotated, result.structure.lattice.matrix, atol=1e-6)
+
+    def test_input_setting_keeps_axes_origin_and_order(self):
+        rattled = _pbnm()
+        rattled.perturb(0.002)
+        result = symmetry.standardise(rattled, _settings(setting="input", symprec=0.01))
+        out = result.structure
+        np.testing.assert_allclose(out.lattice.abc, (5.40, 5.59, 7.69), atol=0.01)
+        np.testing.assert_allclose(result.rotation, np.eye(3))
+        self.assertEqual([s.specie.symbol for s in out], [s.specie.symbol for s in rattled])
+        shifts = [out.lattice.get_distance_and_image(a, b)[0]
+                  for a, b in zip(out.frac_coords, rattled.frac_coords)]
+        self.assertLess(max(shifts), 0.01)
+        self.assertEqual(_tight_group(out), ("Pnma", 62))
+
+    def test_positions_are_fully_symmetrised(self):
+        rattled = _sto()
+        rattled.perturb(0.002)
+        for setting in ("standard", "input"):
+            out = symmetry.standardise(
+                rattled, _settings(setting=setting, symprec=0.01)
+            ).structure
+            self.assertEqual(_tight_group(out), ("Pm-3m", 221), setting)
+
+    def test_input_setting_magnetic_cell_along_the_input_axes(self):
+        # A-type order: doubled along Pnma b, which is Pbnm c
+        result = symmetry.standardise(
+            _pbnm(), _settings(setting="input", magmom={"Mn": 4.0}, k=[0, 0.5, 0])
+        )
+        np.testing.assert_allclose(np.round(result.basis, 6), np.diag([1, 1, 2]))
+        self.assertEqual(len(result.structure), 40)
+        self.assertIsNotNone(result.magnetic_group)
+
+    def test_record_holds_the_frame(self):
+        folder = self.structure_dir("LaMnO3", _pbnm())
+        record, _ = self.prepare(folder / "POSCAR")
+        self.assertEqual(record["output"]["setting"], "standard")
+        rotation = np.array(record["frame"]["rotation_from_input"])
+        np.testing.assert_allclose(rotation @ rotation.T, np.eye(3), atol=1e-8)
+
+
+class TensorFrameTests(_TmpCase):
+    def setUp(self):
+        super().setUp()
+        from gogophono.tools import tensor_frames
+
+        self.tf = tensor_frames
+
+    def test_voigt_round_trip_and_rotation(self):
+        values = [1.0, 2.0, 3.0, 0.1, 0.2, 0.3]
+        self.assertEqual(self.tf.matrix_to_voigt(self.tf.voigt_to_matrix(values)), values)
+        swap = np.array([[0, 1, 0], [1, 0, 0], [0, 0, -1]], dtype=float)
+        rotated = self.tf.rotate(np.diag([1.0, 2.0, 3.0]), swap)
+        np.testing.assert_allclose(np.diag(rotated), [2.0, 1.0, 3.0])
+
+    def test_kappa_in_the_input_frame_follows_the_cif_axes(self):
+        import pandas as pd
+
+        folder = self.structure_dir("LaMnO3", _pbnm())
+        self.prepare(folder / "POSCAR")
+        # an anisotropic kappa along the calculation's (Pnma) axes
+        result = symmetry.standardise(_pbnm(), _settings())
+        calc_abc = result.structure.lattice.abc
+        kappa = {round(l, 2): v for l, v in zip(calc_abc, (1.0, 2.0, 3.0))}
+        csv = self.tmp / "kappa_lattice_vs_T.csv"
+        pd.DataFrame(
+            [[300, 1.0, 2.0, 3.0, 0, 0, 0, 2.0]],
+            columns=["T [K]", "k_xx", "k_yy", "k_zz", "k_yz", "k_xz", "k_xy", "k_iso"],
+        ).to_csv(csv, index=False)
+        written = self.tf.write_voigt_csv_frames(
+            csv, folder / "POSCAR", ["k_xx", "k_yy", "k_zz", "k_yz", "k_xz", "k_xy"]
+        )
+        self.assertEqual({p.name for p in written},
+                         {"kappa_lattice_vs_T_ieee.csv", "kappa_lattice_vs_T_input.csv"})
+        row = pd.read_csv(self.tmp / "kappa_lattice_vs_T_input.csv").iloc[0]
+        # x, y, z of the input frame are the Pbnm a, b, c (5.40, 5.59, 7.69)
+        expected = [kappa[l] for l in (5.40, 5.59, 7.69)]
+        np.testing.assert_allclose([row.k_xx, row.k_yy, row.k_zz], expected, atol=1e-8)
+        self.assertEqual(row.k_iso, 2.0)  # the trace is the same in every frame
+        frames = yaml.safe_load((self.tmp / self.tf.FRAMES_RECORD).read_text())
+        self.assertEqual(set(frames), {"calc", "ieee", "input"})
+
+    def test_born_tensors_in_every_frame(self):
+        import csv as csvlib
+
+        folder = self.structure_dir("LaMnO3", _pbnm())
+        self.prepare(folder / "POSCAR")
+        born = self.tmp / "BORN"
+        eps = "4 0 0 0 5 0 0 0 6"
+        born.write_text(f"default\n{eps}\n{eps}\n")
+        out = self.tf.write_born_frames(born, folder / "POSCAR")
+        rows = list(csvlib.DictReader(open(out)))
+        self.assertEqual({r["frame"] for r in rows}, {"calc", "ieee", "input"})
+        self.assertEqual({r["quantity"] for r in rows}, {"epsilon_inf", "Z*_1"})
+        traces = {
+            r["frame"]: float(r["xx"]) + float(r["yy"]) + float(r["zz"])
+            for r in rows if r["quantity"] == "epsilon_inf"
+        }
+        for trace in traces.values():
+            self.assertAlmostEqual(trace, 15.0, places=6)
+
+    def test_no_record_no_input_frame(self):
+        folder = self.structure_dir("STO", _sto())
+        found = self.tf.rotations(folder / "POSCAR")
+        self.assertNotIn("input", found)
+        self.assertIn("ieee", found)
 
 
 class SummaryStabilityQuestionTests(_TmpCase):

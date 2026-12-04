@@ -261,15 +261,27 @@ use the old paths. A new name that would itself clash is left for you to choose.
 ### Symmetry, cell choice and magnetic order
 
 Before its first calculation, every structure is symmetrised with spglib (the
-library phonopy uses for symmetry) and written in a standard setting. One line
-per structure reports the space group and the atom count before and after. The
-cell as given is kept as `INPUT_CELL` (POSCAR format), and what was done is
-recorded in `symmetry.yaml`. Structures that cannot be standardised (overlapping
-atoms, partial occupancies) are reported and are not set up.
+library phonopy uses for symmetry). The lattice is idealised, and each atom is
+placed exactly where its space group puts it, by averaging it over the
+group's operations. The structure is then written in a standard setting. One
+line per structure reports the space group and the atom count before and
+after. The cell as given is kept as `INPUT_CELL` (POSCAR format), and what was
+done is recorded in `symmetry.yaml`. Structures that cannot be standardised
+(overlapping atoms, partial occupancies) are reported and are not set up.
 
 - **Cell.** The default is the standard **conventional** cell. **primitive**
-  gives fewer atoms and cheaper runs. **input** keeps the cell as given. Change
-  the default from the main menu (`c. Cell & +U`).
+  gives fewer atoms and cheaper runs. Change the default from the main menu
+  (`c. Cell & +U`).
+- **Setting.** By default the structure is written in the International Tables
+  standard setting, and spglib may relabel the axes to get there: a Pbnm CIF
+  becomes Pnma, monoclinic cells use the b-unique standard cell and triclinic
+  cells are reduced. The cell is oriented with a along x and b in the xy
+  plane, the same convention as ASE. Use `setting: input` in `structure.yaml`
+  to keep the input's own setting, axis labels, origin, orientation and atom
+  order (a Pbnm CIF stays Pbnm). The cell is still symmetrised in place.
+  `cell: input` means the same thing. With `setting: input`, a magnetic order
+  that needs a larger cell gets a supercell along the input's own axes where
+  one fits.
 - **Tolerance.** The default is `1e-3` Å. When a CIF declares a space group
   that is not found at that tolerance (as happens with rounded experimental
   coordinates), looser tolerances up to 0.1 Å are tried. The declared group
@@ -330,6 +342,37 @@ switched off from `c. Cell & +U` (magnetic materials then start
 ferromagnetic). It finds collinear orders only. Large cells, such as spinels,
 are limited to the orders that fit within the cap.
 
+#### Tensor frames
+
+Every stage of a structure computes in the same Cartesian frame, that of its
+standardised cell. Scalars (energies, frequencies, κ averages) don't depend
+on that frame, and the tensors are consistent with one another. For reading
+and comparing them, each exported tensor is also written in two more frames:
+
+- **`ieee`**: the IEEE 176 / Materials Project convention for the crystal's
+  standard conventional cell. This is the frame published elastic,
+  piezoelectric and dielectric tensors use. For monoclinic cells, for
+  example, y ∥ b and z ∥ c. For a magnetic supercell it refers to the axes of
+  the crystal itself.
+- **`input`**: the Cartesian frame of the input file (`INPUT_CELL`). For a
+  POSCAR or `.vasp` input that is exactly the file's frame. For a CIF it is
+  pymatgen's frame for the CIF's lattice (c along z, a in the xz plane), so in
+  orthogonal lattices x, y, z run along the CIF's own a, b, c. These are the
+  labels before any relabelling to the standard setting: for a Pbnm CIF,
+  `k_xx` is along the Pbnm a.
+
+| Exported in the calculation frame | Also written as |
+| --- | --- |
+| `kappa_lattice_vs_T*.csv` | `kappa_lattice_vs_T*_ieee.csv`, `kappa_lattice_vs_T*_input.csv` |
+| `BORN` (stays as phonopy reads it) | `born_tensors.csv` (ε∞ and Born charges, one row per frame) |
+
+Each folder gets a `tensor_frames.json` with the rotation from the
+calculation frame to each frame. The isotropic average (`k_iso`) is the same
+in every frame. The `input` frame is available for structures standardised by
+this version, whose `symmetry.yaml` records the rotation from the input.
+Elastic constants and transport tensors from the tensor and AMSET stages will
+follow the same pattern.
+
 #### Carrying the order through
 
 The stored moments are carried through every later stage. They set
@@ -349,6 +392,7 @@ writes one that lists each structure with magnetic elements:
 
 ```yaml
 cell: conventional          # conventional | primitive | input
+setting: standard           # standard | input (keep e.g. Pbnm, its axes and frame)
 symprec: 1.0e-3             # Angstrom
 structures:                 # keyed by structure folder name; 'Fe*' patterns allowed
   NiO:

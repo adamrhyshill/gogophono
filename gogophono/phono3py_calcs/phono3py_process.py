@@ -35,6 +35,7 @@ import gogophono.io_menu.hpc_scripts as hpc
 from gogophono.io_menu.output import wrap
 import gogophono.tools.vasp_parse as vp
 from gogophono.tools import symmetry
+from gogophono.tools import tensor_frames
 import pandas as pd
 from gogophono.phonopy_calcs.phonopy_process import (
     ANALYSIS_SUBDIRS,
@@ -2209,6 +2210,20 @@ def phono3py_kappa_export(opt_folder_path, mesh=None, mode="rta"):
         f"{'x'.join(str(n) for n in mesh)}) for {df['T [K]'].min():g}-"
         f"{df['T [K]'].max():g} K written to {csv_path}."
     )
+    # the same tensor in the IEEE frame and in the input's axes (the file
+    # above stays in the calculation frame, which the zT stage reads)
+    try:
+        frames = tensor_frames.write_voigt_csv_frames(
+            csv_path, phon3 / "POSCAR", KAPPA_T_COLUMNS[1:7]
+        )
+    except Exception as exc:
+        frames = []
+        print(f"WARNING: kappa not rotated into the IEEE/input frames ({exc}).")
+    if frames:
+        print(
+            "  ...and in other frames: " + ", ".join(p.name for p in frames)
+            + f" (see {tensor_frames.FRAMES_RECORD})."
+        )
     return csv_path
 
 

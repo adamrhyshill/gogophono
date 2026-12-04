@@ -10,6 +10,7 @@ from gogophono.phonopy_calcs import CalcPOP as calc_pop
 from gogophono.tools import submission
 from gogophono.tools import supersede as supersede_mod
 from gogophono.tools import symmetry
+from gogophono.tools import tensor_frames
 import gogophono.tools.vasp_parse as vp
 import gogophono.io_menu.hpc_scripts as hpc
 import pandas as pd
@@ -3309,6 +3310,16 @@ def phonopy_born_generate(opt_folder_path):
         f"BORN file written to {born_path}. It will be used automatically for "
         "LO-TO splitting in the band/DOS steps."
     )
+    # the dielectric tensor and Born charges also in the IEEE frame and the
+    # input's axes, for reading and comparison (BORN itself stays as phonopy
+    # needs it, in the calculation frame)
+    try:
+        tables = tensor_frames.write_born_frames(born_path, phon_folder_path / "POSCAR")
+    except Exception as exc:
+        tables = None
+        print(f"WARNING: BORN tensors not rotated into the IEEE/input frames ({exc}).")
+    if tables:
+        print(f"  Dielectric tensor and Born charges in every frame: {tables}")
 
     # this is the single source of BORN: the phono3py folder only holds a copy,
     # so refresh that copy now rather than leave a stale (or absent) one for the

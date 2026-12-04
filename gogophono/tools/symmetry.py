@@ -23,6 +23,7 @@ structure search does not treat it as a second structure).
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from fractions import Fraction
+from itertools import product
 from pathlib import Path
 import math
 import re
@@ -42,9 +43,16 @@ VALID_CELLS = ("conventional", "primitive", "input")
 CELL_NAMES = {
     "conventional": "standard conventional cell",
     "primitive": "standard primitive cell",
-    "input": "input cell, symmetrised in place",
+    "input": "input cell and setting, symmetrised in place",
 }
-SETTING_KEYS = ("cell", "symprec", "magmom", "k", "u")
+SETTING_KEYS = ("cell", "symprec", "magmom", "k", "u", "setting")
+# "standard": the International Tables standard setting, oriented as spglib
+# idealises it (a along x, b in the xy plane). "input": the input's own
+# setting, axis labels, origin and Cartesian frame, symmetrised in place.
+VALID_SETTINGS = ("standard", "input")
+# the largest multiple along each input axis tried when a magnetic cell is
+# re-expressed as a supercell of the input cell (setting: input)
+_INPUT_SUPERCELL_MAX = 4
 
 # Hubbard U (eV, on the d states) applied automatically to oxides and fluorides
 # of these elements: the Materials Project values (pymatgen MPRelaxSet), so
@@ -169,6 +177,7 @@ def structure_settings(struct_dir):
     settings = {
         "cell": get_cell(), "symprec": get_symprec(), "magmom": None, "k": None,
         "u": get_hubbard(),
+        "setting": "standard",
     }
     sources = {}
     for path in files:
@@ -212,6 +221,15 @@ def _validate(settings, sources):
             f"cell: {settings['cell']!r} in {where('cell')} - expected one of "
             f"{', '.join(VALID_CELLS)}"
         )
+    setting = str(settings.get("setting", "standard")).strip().lower()
+    if setting not in VALID_SETTINGS:
+        raise SymmetryError(
+            f"setting: {settings.get('setting')!r} in {where('setting')} - expected "
+            f"one of {', '.join(VALID_SETTINGS)}"
+        )
+    # the input cell and the input setting are the same thing
+    if cell == "input" or setting == "input":
+        cell, setting = "input", "input"
 
     try:
         symprec = float(settings["symprec"])
@@ -276,7 +294,10 @@ def _validate(settings, sources):
             f"u: {u!r} in {where('u')} - expected auto, off, or values per element "
             "in eV (e.g. {Fe: 5.3})"
         )
-    return {"cell": cell, "symprec": symprec, "magmom": magmom, "k": k, "u": u}
+    return {
+        "cell": cell, "symprec": symprec, "magmom": magmom, "k": k, "u": u,
+        "setting": setting,
+    }
 
 
 def _number(value, what, where):
@@ -407,6 +428,8 @@ class Standardised:
     """The result of :func:`standardise`."""
 
     structure: object  # pymatgen Structure, sorted by element
+    rotation: object  # 3x3: Cartesian vector in the output frame = rotation @ input
+    basis: object  # 3x3: output lattice vectors (rows) in terms of the input's
     magnetic: object  # True / False (switched off) / None (not given)
     moments: list  # per site of ``structure``, or None
     symprec: float  # the tolerance actually used
@@ -437,25 +460,28 @@ def _input_moments(structure, settings):
     return (True, moments) if moments is not None else (None, None)
 
 
-def _modulate(structure, per_element, k, cell, symprec):
+def _modulate(structure, per_element, k, symprec):
     """The supercell holding the order of propagation vector ``k``.
 
-    ``k`` is in the reciprocal basis of the standard conventional cell (of the
-    input cell for ``cell: input``). Each magnetic site gets its element's
-    moment with the sign of cos(2 pi k.(r - r0)), r0 being the first magnetic
-    site, so k = (1/2, 1/2, 1/2) alternates the sign between neighbouring
-    cells along all three axes.
+    ``k`` is in the reciprocal basis of the standard conventional cell. Each
+    magnetic site gets its element's moment with the sign of
+    cos(2 pi k.(r - r0)), r0 being the first magnetic site, so
+    k = (1/2, 1/2, 1/2) alternates the sign between neighbouring cells along
+    all three axes.
+
+    Returns ``(supercell, moments, dataset)``: the supercell is in the standard
+    frame, and ``dataset`` is spglib's for the input (its setting change,
+    origin shift and rotation lead back to the input's frame).
     """
     from pymatgen.core import Lattice, Structure
 
-    if cell == "input":
-        base = structure
-    else:
-        lattice, frac, numbers = _standard_cell(
-            structure.lattice.matrix, structure.frac_coords, structure.atomic_numbers,
-            None, False, symprec,
-        )
-        base = Structure(Lattice(lattice), numbers, frac)
+    data = _dataset(
+        (structure.lattice.matrix, structure.frac_coords, structure.atomic_numbers),
+        symprec,
+    )
+    if data is None:
+        raise SymmetryError(f"spglib could not find the symmetry at {symprec:g} A")
+    base = Structure(Lattice(data.std_lattice), list(data.std_types), data.std_positions)
     multipliers = [Fraction(v).limit_denominator(24).denominator for v in k]
     supercell = base.copy()
     supercell.make_supercell(multipliers)
@@ -464,7 +490,7 @@ def _modulate(structure, per_element, k, cell, symprec):
     r = supercell.frac_coords * np.array(multipliers)
     magnetic = [i for i, site in enumerate(supercell) if per_element.get(site.specie.symbol, 0.0)]
     if not magnetic:
-        return supercell, [0.0] * len(supercell)
+        return supercell, [0.0] * len(supercell), data
     phases = 2 * math.pi * ((r - r[magnetic[0]]) @ np.array(k, dtype=float))
     # a site half-way along k (a face centre for k = [1/2, 0, 0]) falls on a
     # node; a pi/4 shift then gives the up-up-down-down order instead
@@ -481,7 +507,119 @@ def _modulate(structure, per_element, k, cell, symprec):
     for site, factor in zip(supercell, factors):
         value = per_element.get(site.specie.symbol, 0.0) * float(np.sign(factor))
         moments.append(0.0 if abs(value) < 1e-6 else round(value, 4))
-    return supercell, moments
+    return supercell, moments, data
+
+
+def _std_rotation(lattice, frac, numbers, moments, symprec):
+    """The Cartesian rotation spglib applies when it standardises this cell."""
+    cell, _ = _typed_cell(lattice, frac, numbers, moments)
+    data = _dataset(cell, symprec)
+    return np.eye(3) if data is None else np.array(data.std_rotation_matrix, dtype=float)
+
+
+def _to_input_frame(structure, data):
+    """A structure in the standard frame, moved back onto the input's frame.
+
+    Undoes the rotation and origin shift ``data`` (spglib's dataset for the
+    input) describes, so the result overlays the input crystal.
+    """
+    from pymatgen.core import Lattice, Structure
+
+    rotation = np.array(data.std_rotation_matrix, dtype=float)
+    shift = np.array(data.origin_shift, dtype=float) @ np.array(data.std_lattice, dtype=float)
+    lattice = structure.lattice.matrix @ rotation
+    cart = (structure.cart_coords - shift) @ rotation
+    return Structure(
+        Lattice(lattice), structure.species, cart, coords_are_cartesian=True,
+        site_properties=structure.site_properties,
+    )
+
+
+def _input_aligned(structure, input_lattice):
+    """``structure`` as a supercell along the input's own axes, if one fits.
+
+    Looks for the smallest multiples (n_a, n_b, n_c) of the input cell whose
+    lattice contains the structure's; returns the structure re-expressed in
+    that cell, or the structure unchanged when none fits within
+    :data:`_INPUT_SUPERCELL_MAX`.
+    """
+    inverse = np.linalg.inv(structure.lattice.matrix)
+    best = None
+    for n in product(range(1, _INPUT_SUPERCELL_MAX + 1), repeat=3):
+        matrix = np.diag(n) @ input_lattice @ inverse
+        if np.allclose(matrix, np.round(matrix), atol=1e-3) and abs(np.linalg.det(matrix)) > 0.5:
+            if best is None or np.prod(n) < np.prod(best[0]):
+                best = (n, np.round(matrix).astype(int))
+    if best is None:
+        return structure
+    supercell = structure.copy()
+    supercell.make_supercell(best[1])
+    return supercell
+
+
+def _symmetrise_positions(lattice, frac, types, symprec):
+    """Atom positions averaged over the cell's space-group operations.
+
+    Every operation maps each atom onto a symmetry-equivalent one; averaging
+    those images puts each atom exactly where the group says it belongs, so
+    the cell then has its full symmetry at any tolerance. spglib's idealised
+    cell fixes the lattice but leaves the positions as found.
+    """
+    frac = np.array(frac, dtype=float)
+    types = np.array(types)
+    data = _dataset((np.asarray(lattice), frac, list(types)), symprec)
+    if data is None or len(data.rotations) <= 1:
+        return frac
+    lattice = np.asarray(lattice, dtype=float)
+    total = np.zeros_like(frac)
+    different = types[:, None] != types[None, :]
+    for rotation, translation in zip(data.rotations, data.translations):
+        mapped = frac @ np.asarray(rotation).T + np.asarray(translation)
+        # delta[i, j]: from mapped atom i to atom j, nearest image
+        delta = frac[None, :, :] - mapped[:, None, :]
+        delta -= np.round(delta)
+        distance = np.linalg.norm(delta @ lattice, axis=2)
+        distance[different] = np.inf
+        target = np.argmin(distance, axis=1)
+        rows = np.arange(len(frac))
+        # mapped atom i lands on atom target[i]: add its image next to it
+        np.add.at(total, target, frac[target] - delta[rows, target])
+    return total / len(data.rotations)
+
+
+def _symmetrise_in_place(lattice, frac, numbers, moments, symprec):
+    """Symmetrise a cell without changing its setting, origin, frame or atom order.
+
+    spglib's idealised standard cell is mapped back through the cell's own
+    setting change, origin shift and rotation, and each atom moves to its
+    symmetrised position. Returns ``(lattice, frac, numbers, moments)``.
+    """
+    cell, _ = _typed_cell(lattice, frac, numbers, moments)
+    data = _dataset(cell, symprec)
+    if data is None:
+        raise SymmetryError(
+            f"spglib could not find the symmetry at a tolerance of {symprec:g} A"
+        )
+    to_std = np.array(data.transformation_matrix, dtype=float)
+    rotation = np.array(data.std_rotation_matrix, dtype=float)
+    std_lattice = np.array(data.std_lattice, dtype=float)
+    new_lattice = to_std.T @ std_lattice @ rotation
+    candidates = (np.array(data.std_positions) - np.array(data.origin_shift)) @ np.linalg.inv(to_std).T
+    std_types = np.array(data.std_types)
+    new_frac = np.array(frac, dtype=float).copy()
+    for i, (position, kind) in enumerate(zip(frac, cell[2])):
+        same = candidates[std_types == kind]
+        delta = same - position
+        delta -= np.round(delta)
+        distance = np.linalg.norm(delta @ new_lattice, axis=1)
+        best = int(np.argmin(distance))
+        if distance[best] > max(10 * symprec, 0.05):
+            raise SymmetryError(
+                "could not map the symmetrised positions back onto the input "
+                "cell; use the standard setting for this structure"
+            )
+        new_frac[i] = position + delta[best]
+    return new_lattice, new_frac, list(numbers), moments
 
 
 def _standard_cell(lattice, frac, numbers, moments, to_primitive, symprec):
@@ -504,8 +642,7 @@ def _standard_cell(lattice, frac, numbers, moments, to_primitive, symprec):
         raise SymmetryError(
             f"spglib could not find the symmetry at a tolerance of {symprec:g} A "
             "(overlapping atoms, or a tolerance that is too large or too small). "
-            "Fix the structure, change symprec, or set 'cell: input' for it in "
-            "structure.yaml"
+            "Fix the structure, or change symprec for it in structure.yaml"
         )
     new_lattice, new_frac, types = result
     out_numbers = [key_of_type[int(t)][0] for t in types]
@@ -561,17 +698,31 @@ def standardise(structure, settings, declared=None):
 
     magnetic, moments = _input_moments(structure, settings)
     source = structure
+    pre_rotation = np.eye(3)
     if settings["k"] is not None:
-        source, moments = _modulate(structure, settings["magmom"], settings["k"], cell, symprec)
+        source, moments, base = _modulate(
+            structure, settings["magmom"], settings["k"], symprec
+        )
+        pre_rotation = np.array(base.std_rotation_matrix, dtype=float)
+        if settings["setting"] == "input":
+            # back onto the input's frame, along its own axes where possible
+            source.add_site_property("magmom", moments)
+            source = _input_aligned(_to_input_frame(source, base), structure.lattice.matrix)
+            moments = list(source.site_properties["magmom"])
+            source.remove_site_property("magmom")
 
     lattice, frac, numbers = source.lattice.matrix, source.frac_coords, source.atomic_numbers
-    if cell == "input":
-        # keep the cell and atom positions as given (nothing is moved)
-        out = (lattice, frac, numbers) + ((moments,) if moments is not None else ())
+    if settings["setting"] == "input":
+        out = _symmetrise_in_place(lattice, frac, numbers, moments, symprec)
+        rotation = np.eye(3)
     else:
         out = _standard_cell(lattice, frac, numbers, moments, cell == "primitive", symprec)
+        rotation = _std_rotation(lattice, frac, numbers, moments, symprec) @ pre_rotation
     out_lattice, out_frac, out_numbers = out[:3]
     out_moments = out[3] if len(out) > 3 else None
+    # exact positions for the group found (with the moments as part of it)
+    typed, _ = _typed_cell(out_lattice, out_frac, out_numbers, out_moments)
+    out_frac = _symmetrise_positions(out_lattice, out_frac, typed[2], symprec)
 
     # group the sites by element (VASP needs one block per element), in the
     # input's element order; within an element, spin up before spin down
@@ -602,8 +753,13 @@ def standardise(structure, settings, declared=None):
         primitive = _standard_cell(*blind_out, out_moments, True, symprec)
         magnetic_primitive_atoms = len(primitive[2])
 
+    # how the result relates to the input: calc = rotation . input (Cartesian),
+    # and each output lattice vector in terms of the input's (rows)
+    basis = np.asarray(out_lattice) @ np.linalg.inv(structure.lattice.matrix @ rotation.T)
     return Standardised(
         structure=result,
+        rotation=rotation,
+        basis=basis,
         magnetic=magnetic,
         moments=out_moments,
         symprec=symprec,
@@ -773,10 +929,18 @@ def prepare_structure(poscar_path, structure=None, source=None):
             "declared": result.declared,
         },
         "output": {
+            "setting": settings["setting"],
             "cell": settings["cell"],
             "atoms": len(result.structure),
             "space_group": result.output_group[0],
             "number": result.output_group[1],
+        },
+        # Cartesian vectors in the calculation frame = rotation . input frame;
+        # output lattice vectors (rows) in terms of the input's. Used to report
+        # tensors in the input's axes (gogophono.tools.tensor_frames)
+        "frame": {
+            "rotation_from_input": np.round(result.rotation, 10).tolist(),
+            "basis_from_input": np.round(result.basis, 6).tolist(),
         },
         "note": result.note or None,
         "magnetic": result.magnetic,

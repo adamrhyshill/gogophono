@@ -257,7 +257,9 @@ def candidates(struct_dir, max_candidates=None, max_cell_factor=None):
     structure = symmetry._read_structure(struct_dir / symmetry.INPUT_CELL_NAME)
     seeds = {e: vp.magnetic_elements[e] for e in record["magnetic_elements"]}
 
-    base = dict(settings, cell="primitive", magmom=None, k=None)
+    # candidates run in the smallest standard cells, whatever the setting the
+    # structure is finally written in
+    base = dict(settings, cell="primitive", setting="standard", magmom=None, k=None)
     primitive_atoms = len(symmetry.standardise(structure, base).structure)
     limit = max_cell_factor * primitive_atoms
 

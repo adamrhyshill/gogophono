@@ -3296,7 +3296,7 @@ def cell_menu():
     )
     print("  [conv]   - standard conventional cell (default)")
     print("  [prim]   - standard primitive cell (fewer atoms, cheaper runs)")
-    print("  [input]  - the cell as given, symmetrised in place")
+    print("  [input]  - the input's own cell and setting (e.g. Pbnm), symmetrised in place")
     print("  [tol]    - change the symmetry tolerance")
     print("  [u]      - switch automatic +U (MP values, oxides/fluorides) on/off")
     print("  [screen] - switch the magnetic order screen on/off")
