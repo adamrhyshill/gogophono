@@ -238,6 +238,50 @@ class ArrayJobTests(ConvArrayCase):
         self.assertTrue((self.conv / cp.CSV_NAME).is_file())
 
 
+class ConvergenceWalltimeTests(unittest.TestCase):
+    MODEL = dict(hpc.DEFAULT_RESOURCE_MODEL, default_walltime="3-00:00:00")
+
+    def walltime(self, n_atoms=10, stage="convergence", **model):
+        return hpc.estimate_walltime(n_atoms, dict(self.MODEL, **model), stage)
+
+    def test_convergence_gets_its_own_shorter_walltime(self):
+        self.assertEqual(self.walltime(), "12:00:00")
+        self.assertEqual(self.walltime(stage=None), "3-00:00:00")
+        self.assertEqual(self.walltime(convergence_walltime="02:30:00"), "02:30:00")
+
+    def test_never_longer_than_the_job_walltime(self):
+        self.assertEqual(self.walltime(default_walltime="06:00:00"), "06:00:00")
+        # a per-atom estimate below it wins too
+        self.assertEqual(
+            self.walltime(n_atoms=4, walltime_per_atom_min=15, walltime_base_min=30),
+            "01:30:00",
+        )
+
+    def test_empty_means_the_job_walltime(self):
+        self.assertEqual(self.walltime(convergence_walltime=""), "3-00:00:00")
+        self.assertEqual(self.walltime(convergence_walltime=None), "3-00:00:00")
+
+    def test_text_names_the_convergence_walltime(self):
+        with mock.patch.object(hpc, "_resource_model", return_value=dict(self.MODEL)):
+            self.assertEqual(hpc.auto_walltime_text("convergence"), "a walltime of 12:00:00")
+            self.assertEqual(hpc.auto_walltime_text(), "a walltime of 3-00:00:00")
+        model = dict(self.MODEL, walltime_per_atom_min=2, max_walltime="2-00:00:00")
+        with mock.patch.object(hpc, "_resource_model", return_value=model):
+            self.assertIn("(at most 12:00:00)", hpc.auto_walltime_text("convergence"))
+            self.assertIn("(at most 2-00:00:00)", hpc.auto_walltime_text())
+
+
+class AutoConvergenceJobTests(ConvArrayCase):
+    def test_auto_configured_convergence_job_asks_for_the_convergence_walltime(self):
+        model = dict(hpc.DEFAULT_RESOURCE_MODEL, default_walltime="3-00:00:00")
+        resources = hpc.JobResources(0, "3-00:00:00", 0, auto=True)
+        with mock.patch.object(hpc, "_resource_model", return_value=model), \
+                mock.patch.object(hpc, "write_job_script", return_value="#!/bin/bash\n") as write, \
+                mock.patch("builtins.print"):
+            conv_process.write_conv_job(self.conv, resources)
+        self.assertEqual(write.call_args[0][3], "12:00:00")
+
+
 def _load_driver(argv):
     """Import run_conv.py with the cluster config it reads stubbed out."""
     fake_config = types.ModuleType("gogophono.io_menu.config")

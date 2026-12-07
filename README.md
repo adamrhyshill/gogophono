@@ -263,7 +263,9 @@ in `convergence_points.json` when the test is set up, and each point runs as
 its own array task (at most 10 at once per test). The walltime you give is for
 one point, not the whole sweep. A short walltime lets the scheduler fit the
 tasks into gaps in the queue (backfill), so they usually start sooner than a
-single multi-day job would. A finished point writes `point_result.json` in its
+single multi-day job would. Auto-configured, each point gets
+`resources.convergence_walltime` from `workflow_config.yaml` (12 hours unless
+set; never more than the walltime other jobs get, and empty to use that). A finished point writes `point_result.json` in its
 folder, and `convergence_test.csv` is rebuilt from those, in sweep order, as
 points finish. One failed point does not stop the others.
 

@@ -47,7 +47,14 @@ DEFAULT_RESOURCE_MODEL = {
     "walltime_base_min": 30,
     "walltime_per_atom_min": 0,  # 0 -> use default_walltime (no scaling)
     "max_walltime": None,
+    # each convergence point is its own array task, so it needs far less than a
+    # whole job's walltime; never more than the walltime above. Empty -> that.
+    "convergence_walltime": "12:00:00",
 }
+
+# the stages with a walltime of their own in the resource model: stage ->
+# resource-model key
+_STAGE_WALLTIME_KEYS = {"convergence": "convergence_walltime"}
 
 
 def _resource_model():
@@ -169,11 +176,32 @@ def _format_walltime(total_minutes):
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
-def estimate_walltime(n_atoms, model=None):
+def _stage_walltime(walltime, model, stage):
+    """``walltime`` lowered to ``stage``'s own walltime (e.g.
+    ``convergence_walltime``) when it has one that is shorter."""
+    key = _STAGE_WALLTIME_KEYS.get(stage)
+    own = model.get(key) if key else None
+    if not own:
+        return walltime
+    try:
+        if _walltime_to_minutes(str(own)) < _walltime_to_minutes(walltime):
+            return str(own)
+    except (ValueError, AttributeError):
+        pass
+    return walltime
+
+
+def estimate_walltime(n_atoms, model=None, stage=None):
     """Auto walltime: the configured default, or a linear estimate from the atom
     count (``walltime_base_min + n_atoms * walltime_per_atom_min``, capped at
-    ``max_walltime``) when ``walltime_per_atom_min`` is set."""
+    ``max_walltime``) when ``walltime_per_atom_min`` is set. A ``stage`` with a
+    walltime of its own (``convergence``) gets that when it is shorter."""
     model = model or _resource_model()
+    return _stage_walltime(_job_walltime(n_atoms, model), model, stage)
+
+
+def _job_walltime(n_atoms, model):
+    """:func:`estimate_walltime` for a job of no particular stage."""
     per_atom = float(model.get("walltime_per_atom_min", 0) or 0)
     if per_atom <= 0 or not n_atoms:
         return model.get("default_walltime", "1-00:00:00")
@@ -187,34 +215,38 @@ def estimate_walltime(n_atoms, model=None):
     return _format_walltime(minutes)
 
 
-def auto_walltime_text():
+def auto_walltime_text(stage=None):
     """What auto-configured jobs get as walltime under the current config, in
-    words: the default, or the per-atom rule when one is set."""
+    words: the default, or the per-atom rule when one is set; for a ``stage``
+    with a walltime of its own, that as the most."""
     model = _resource_model()
     default = model.get("default_walltime", "1-00:00:00")
     per_atom = float(model.get("walltime_per_atom_min", 0) or 0)
+    key = _STAGE_WALLTIME_KEYS.get(stage)
+    own = model.get(key) if key else None
     if per_atom <= 0:
-        return f"a walltime of {default}"
+        return f"a walltime of {_stage_walltime(default, model, stage)}"
     text = (
         f"a walltime of {model.get('walltime_base_min', 30)} min + "
         f"{per_atom:g} min per atom"
     )
-    if model.get("max_walltime"):
-        text += f" (at most {model['max_walltime']})"
+    caps = [c for c in (model.get("max_walltime"), own) if c]
+    if caps:
+        text += f" (at most {min(caps, key=lambda c: _walltime_to_minutes(str(c)))})"
     return text
 
 
-def resolve_resources(resources, n_atoms):
+def resolve_resources(resources, n_atoms, stage=None):
     """Return concrete :class:`JobResources`.
 
     If ``resources`` was flagged ``auto``, size cores/nodes and choose a walltime
     from ``n_atoms`` (falling back to the minimum allocation when the count is
-    unknown).
+    unknown); ``stage`` as for :func:`estimate_walltime`.
     """
     if not getattr(resources, "auto", False):
         return resources
     model = _resource_model()
-    walltime = estimate_walltime(n_atoms, model)
+    walltime = estimate_walltime(n_atoms, model, stage)
     if n_atoms:
         cores, nodes = estimate_cores_nodes(n_atoms)
         say(
@@ -253,11 +285,12 @@ def resolve_single_node_resources(resources):
     return resources._replace(cores=cores, nodes=1, time=walltime, auto=False)
 
 
-def resolve_resources_for_poscar(resources, poscar_path):
+def resolve_resources_for_poscar(resources, poscar_path, stage=None):
     """Auto-size ``resources`` from a POSCAR's atom count when in auto mode.
 
     A no-op (returns ``resources`` unchanged) when not in auto mode, so it is
     safe to call unconditionally right before writing INCAR/job scripts.
+    ``stage`` as for :func:`estimate_walltime`.
     """
     if not getattr(resources, "auto", False):
         return resources
@@ -268,7 +301,7 @@ def resolve_resources_for_poscar(resources, poscar_path):
         n_atoms = vp.count_atoms(poscar_path)
     except Exception:
         n_atoms = None
-    return resolve_resources(resources, n_atoms)
+    return resolve_resources(resources, n_atoms, stage)
 
 
 def detect_python_environment():

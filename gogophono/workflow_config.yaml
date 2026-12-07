@@ -31,6 +31,11 @@ csf3:
     # default walltime used when auto-configuring (set walltime_per_atom_min > 0
     # to scale with system size instead)
     default_walltime: "3-00:00:00"
+    # walltime of one convergence point (each is its own job-array task) when
+    # auto-configuring; never more than the walltime above. Short walltimes
+    # start sooner (backfill); points that run out are resubmitted on their own.
+    # Leave empty to use the walltime above.
+    convergence_walltime: "12:00:00"
 
   software:
     # --bind-to none: on shared nodes OpenMPI plans placement against the whole
@@ -105,6 +110,8 @@ csf4:
     max_nodes: 5
     exclusive_nodes: false
     default_walltime: "3-00:00:00"
+    # one convergence point's walltime (see csf3)
+    convergence_walltime: "12:00:00"
 
   software:
     vasp_std:
@@ -150,6 +157,8 @@ ARCHER:
     exclusive_nodes: true
     # keep within the configured qos limit (e.g. ARCHER2 "short" allows 20 min)
     default_walltime: "1-00:00:00"
+    # one convergence point's walltime (see csf3)
+    convergence_walltime: "12:00:00"
 
   software:
     vasp_std:

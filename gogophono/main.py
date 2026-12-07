@@ -489,7 +489,7 @@ def convergence_menu():
                     else:
                         _convergence_walltime_note([conv_dir])
                         resources = _ask_rewrite_job_scripts(
-                            [Path(conv_dir) / CONV_SCRIPT_NAME]
+                            [Path(conv_dir) / CONV_SCRIPT_NAME], "convergence"
                         )
                     resume_convergence(conv_dir, resources, queue)
                     pause()
@@ -2201,7 +2201,7 @@ def fix_input_layout_menu(parent_dir):
 
 
 ####### workflow sub-menus (high-throughput batch stages) ######
-def _ask_rewrite_job_scripts(scripts):
+def _ask_rewrite_job_scripts(scripts, stage=None):
     """Ask whether to rewrite existing job scripts before resubmitting them.
 
     Shows the walltime the scripts ask for beside what workflow_config.yaml
@@ -2219,7 +2219,7 @@ def _ask_rewrite_job_scripts(scripts):
         asked = ", ".join(f"{wt} ({n})" for wt, n in sorted(times.items()))
     print(f"The existing job script(s) ask for a walltime of {asked}.")
     print(output.wrap(
-        f"workflow_config.yaml now gives {hpc.auto_walltime_text()} when job "
+        f"workflow_config.yaml now gives {hpc.auto_walltime_text(stage)} when job "
         "resources are auto-configured. Kept scripts are resubmitted "
         "unchanged; rewritten ones also take up any other changes to the file "
         "(account, partition, modules)."
@@ -2237,7 +2237,9 @@ def _convergence_walltime_note(conv_dirs=()):
         "Each (cutoff, k-mesh) point of a convergence test runs as its own "
         "job-array task, so the walltime is for one point, not the whole "
         "sweep. A short walltime lets the scheduler fit the tasks into gaps "
-        "(backfill), so they usually start sooner."
+        "(backfill), so they usually start sooner. Auto-configured, each task "
+        f"gets {hpc.auto_walltime_text('convergence')} (convergence_walltime "
+        "in workflow_config.yaml)."
     ))
     serial = [Path(d) for d in conv_dirs if conv_points.read_plan(d) is None]
     if serial:
@@ -2302,7 +2304,7 @@ def _resubmit_convergence_tests(parent_dir, rows, in_queue=(), queue_known=False
     ]
     if scripts:
         _convergence_walltime_note([script.parent for script in scripts])
-        resources = _ask_rewrite_job_scripts(scripts)
+        resources = _ask_rewrite_job_scripts(scripts, "convergence")
     n_setup = sum(r["needs_setup"] for r in chosen)
     if n_setup and resources is None:
         print(f"{n_setup} of these have no job script yet and are set up again.")

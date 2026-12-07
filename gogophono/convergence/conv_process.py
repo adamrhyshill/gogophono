@@ -140,7 +140,7 @@ def write_conv_job(conv_folder_path, resources):
     # size cores/nodes from the structure (no-op unless auto-sizing was
     # requested)
     resources = hpc.resolve_resources_for_poscar(
-        resources, conv_folder_path / "POSCAR"
+        resources, conv_folder_path / "POSCAR", stage="convergence"
     )
     # match NCORE in the copied template INCAR to the resolved cores so
     # it divides the total MPI ranks (cores * nodes), and drop any NPAR

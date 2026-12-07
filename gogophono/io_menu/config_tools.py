@@ -405,6 +405,7 @@ def settings_summary(config, system_name, *, raw_system=None, settings_path=None
             ("max_nodes", "max nodes", ""),
             ("exclusive_nodes", "whole nodes", ""),
             ("default_walltime", "default walltime", ""),
+            ("convergence_walltime", "convergence walltime", ""),
         ):
             if key in resources:
                 value = resources[key]
