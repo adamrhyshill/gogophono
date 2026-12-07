@@ -10,12 +10,22 @@ from gogophono.io_menu.config import get_template_dir
 from gogophono.io_menu.output import say
 from gogophono.io_menu.mode import get_struct_mode
 from gogophono.tools.mode_detect import resolve_auto_mode
+from gogophono.tools import submission
 import pandas as pd
 import subprocess as sp
 from importlib_resources import files
 
+CONV_SCRIPT_NAME = "convergence_python_VASP.sub"
+# where the logs of a failed run are moved when the test is resubmitted, so the
+# progress report judges the new run by its own output
+FAILED_LOGS_DIR_NAME = "failed_logs"
+
 
 def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
+    """Set up and submit a convergence test beside ``poscar_path``.
+
+    Returns True when the job was queued.
+    """
     # every structure is symmetrised before its first calculation; a structure
     # already standardised under its current settings is left as it is. Raises
     # symmetry.SymmetryError when it cannot be standardised.
@@ -49,7 +59,7 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
         incar_path = Path(template_dir / "INCAR_conv_mat")
     else:
         print(f"Unknown struct_mode '{struct_mode}'. Expected 'mol' or 'mat'.")
-        return
+        return False
     shutil.copy(incar_path, conv_folder_path / "INCAR")
     # copy python script
     conv_python_path = Path(python_template_dir / "run_conv.py")
@@ -80,33 +90,10 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
                     conv_folder_path / "INCAR", list(tags), list(tags.values()),
                     add_missing=True,
                 )
-            # size cores/nodes from the structure (no-op unless auto-sizing was
-            # requested)
-            resources = hpc.resolve_resources_for_poscar(resources, new_poscar_path)
-            # match NCORE in the copied template INCAR to the resolved cores so
-            # it divides the total MPI ranks (cores * nodes), and drop any NPAR
-            # (VASP honours only one of the two); otherwise VASP aborts with
-            # "M_divide: can not subdivide N nodes by M".
-            vp.incar_change(
-                conv_folder_path / "INCAR",
-                ["NCORE", "NPAR"],
-                [hpc.compute_ncore(resources.cores, resources.nodes), None],
-            )
-            # define jobscript path
-            sub_job_path = Path(conv_folder_path / "convergence_python_VASP.sub")
-            # create jobscript contents
-            script_contents = hpc.write_job_script(
-                "run_conv.py",
-                "VASP_conv",
-                resources.cores,
-                resources.time,
-                resources.nodes,
-            )
-            # write jobscript
-            with open(sub_job_path, "w") as jobscript:
-                jobscript.write(script_contents)
-            # submit job
-            hpc.submit_job(sub_job_path)
+            sub_job_path = write_conv_job(conv_folder_path, resources)
+            if sub_job_path is None:
+                return False
+            return submit_conv_job(sub_job_path)
         else:
             print("CANNOT CREATE POTCAR. Job not submitted.")
 
@@ -114,6 +101,52 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
         print("OVERLAPPING ATOMS IN POSCAR, CONVERGENCE WILL NOT CONTINUE.")
         print("CLEANING UP DIRECTORY.")
         shutil.rmtree(conv_folder_path)
+    return False
+
+
+def write_conv_job(conv_folder_path, resources):
+    """Write the convergence job script in ``conv_folder_path`` for ``resources``.
+
+    Also sets NCORE in the folder's INCAR to suit the cores, so a script
+    rewritten with new resources (see :func:`resume_convergence`) still runs.
+    Returns the script path, or None when no script could be written.
+    """
+    conv_folder_path = Path(conv_folder_path)
+    # size cores/nodes from the structure (no-op unless auto-sizing was
+    # requested)
+    resources = hpc.resolve_resources_for_poscar(
+        resources, conv_folder_path / "POSCAR"
+    )
+    # match NCORE in the copied template INCAR to the resolved cores so
+    # it divides the total MPI ranks (cores * nodes), and drop any NPAR
+    # (VASP honours only one of the two); otherwise VASP aborts with
+    # "M_divide: can not subdivide N nodes by M".
+    vp.incar_change(
+        conv_folder_path / "INCAR",
+        ["NCORE", "NPAR"],
+        [hpc.compute_ncore(resources.cores, resources.nodes), None],
+    )
+    script_contents = hpc.write_job_script(
+        "run_conv.py",
+        "VASP_conv",
+        resources.cores,
+        resources.time,
+        resources.nodes,
+    )
+    if script_contents is None:
+        return None
+    sub_job_path = conv_folder_path / CONV_SCRIPT_NAME
+    with open(sub_job_path, "w") as jobscript:
+        jobscript.write(script_contents)
+    return sub_job_path
+
+
+def submit_conv_job(sub_job_path):
+    """Submit a convergence job script and record whether it was queued, so a
+    later resubmission can tell a never-queued test from one in the queue."""
+    queued = hpc.submit_job(sub_job_path) is not False
+    submission.record_submission(sub_job_path, queued)
+    return queued
 
 
 def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
@@ -440,38 +473,103 @@ def plot_convergence(conv_path, threshold_k=None, threshold_cut=None):
     return pdf_path
 
 
-def resume_convergence(conv_path):
-    """Resubmit an incomplete convergence test so it picks up where it stopped.
+def set_aside_failure_logs(conv_path):
+    """Move the logs of a failed run into ``failed_logs/<date-time>/``.
+
+    The progress report calls a test FAILED while such a log sits in its folder,
+    so they are moved before a resubmission; the new run is then reported by its
+    own output, and the old logs are kept for reference. Returns the folder they
+    went to, or None when there were none.
+    """
+    import datetime
+    from gogophono.workflow import status_report as sr
+
+    conv_path = Path(conv_path)
+    logs = sr.failure_logs(conv_path)
+    if not logs:
+        return None
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = conv_path / FAILED_LOGS_DIR_NAME / stamp
+    target.mkdir(parents=True, exist_ok=True)
+    for log in logs:
+        log.rename(target / log.name)
+    return target
+
+
+_QUERY_QUEUE = object()
+
+
+def resume_convergence(conv_path, resources=None, queue=_QUERY_QUEUE):
+    """Resubmit an unfinished, failed or never-started convergence test.
 
     ``run_conv.py`` reuses any per-test subfolder whose VASP run already
-    finished, so resubmitting the existing job script resumes the sweep rather
-    than repeating completed points. Uses the progress reporter to decide whether
-    there is anything left to do. Returns True if a job was resubmitted.
+    finished, so resubmitting resumes the sweep rather than repeating completed
+    points. Uses the progress reporter to decide whether there is anything left
+    to do.
+
+    With ``resources`` None the existing job script is submitted as it is;
+    otherwise it is rewritten for ``resources`` first (more walltime after a
+    walltime kill, say). A test whose setup stopped before its job script was
+    written is set up again from the structure's POSCAR, which needs
+    ``resources``.
+
+    A test with a job still in the SLURM queue is left alone. ``queue`` is
+    :func:`hpc.queued_jobs`'s answer, for a caller resubmitting many tests;
+    by default the queue is asked here. Returns True if a job was queued.
     """
     from gogophono.workflow import status_report as sr
 
     conv_path = Path(conv_path)
     text, done, total = sr.convergence_status(conv_path)
-    print(f"Convergence status: {text}")
+    print(f"{conv_path.parent.name}: {text}")
 
     if total is not None and done >= total:
         print("Convergence test already complete - nothing to resubmit.")
         return False
 
-    sub_path = conv_path / "convergence_python_VASP.sub"
-    if not validate_file(sub_path, silent=False):
+    if queue is _QUERY_QUEUE:
+        queue = hpc.queued_jobs()
+    in_queue = hpc.jobs_in(conv_path, queue)
+    if in_queue:
         print(
-            "No convergence job script (convergence_python_VASP.sub) found in "
-            f"{conv_path}. Set up the convergence calculation first."
+            f"Still in the queue (job {', '.join(in_queue)}) - not resubmitted. "
+            "Cancel it first (scancel) to resubmit."
         )
         return False
 
-    print(
-        "Resubmitting - completed test folders are reused, so only the "
-        "outstanding (cutoff, k-mesh) points will run."
-    )
-    hpc.submit_job(sub_path)
-    return True
+    sub_path = conv_path / CONV_SCRIPT_NAME
+    if not sub_path.is_file():
+        poscar = conv_path.parent / "POSCAR"
+        if resources is None:
+            print(
+                f"No convergence job script ({CONV_SCRIPT_NAME}) found in "
+                f"{conv_path}: its setup did not finish. Give job resources to "
+                "set it up again."
+            )
+            return False
+        if not poscar.is_file():
+            print(
+                f"Cannot set up {conv_path} again: no POSCAR in "
+                f"{conv_path.parent} to start from."
+            )
+            return False
+        print("Setup had not finished - setting the convergence test up again.")
+        return conv_setup(poscar, resources)
+
+    if resources is not None:
+        sub_path = write_conv_job(conv_path, resources)
+        if sub_path is None:
+            return False
+
+    moved = set_aside_failure_logs(conv_path)
+    if moved is not None:
+        say(f"Logs of the failed run moved to {moved}")
+    if done:
+        say(
+            "Resubmitting - completed test folders are reused, so only the "
+            "outstanding (cutoff, k-mesh) points will run."
+        )
+    return submit_conv_job(sub_path)
 
 
 def export_convergence_summary(conv_path):

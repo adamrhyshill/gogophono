@@ -187,6 +187,23 @@ def estimate_walltime(n_atoms, model=None):
     return _format_walltime(minutes)
 
 
+def auto_walltime_text():
+    """What auto-configured jobs get as walltime under the current config, in
+    words: the default, or the per-atom rule when one is set."""
+    model = _resource_model()
+    default = model.get("default_walltime", "1-00:00:00")
+    per_atom = float(model.get("walltime_per_atom_min", 0) or 0)
+    if per_atom <= 0:
+        return f"a walltime of {default}"
+    text = (
+        f"a walltime of {model.get('walltime_base_min', 30)} min + "
+        f"{per_atom:g} min per atom"
+    )
+    if model.get("max_walltime"):
+        text += f" (at most {model['max_walltime']})"
+    return text
+
+
 def resolve_resources(resources, n_atoms):
     """Return concrete :class:`JobResources`.
 
@@ -710,6 +727,158 @@ source deactivate
         f"{system_name}; cannot write a job script."
     )
     return None
+
+
+_WALLTIME_DIRECTIVE = re.compile(
+    r"^#(?:SBATCH\s+(?:--time[= ]|-t\s+)|\$\s+-l\s+h_rt=)\s*(\S+)", re.MULTILINE
+)
+
+
+def script_walltime(script_path):
+    """The walltime a job script asks for (as written in it), or None."""
+    try:
+        text = Path(script_path).read_text(errors="replace")
+    except OSError:
+        return None
+    match = _WALLTIME_DIRECTIVE.search(text)
+    return match.group(1) if match else None
+
+
+def _queue_key(folder):
+    """How a job folder is matched against the queue: its real absolute path."""
+    return os.path.normcase(os.path.realpath(os.path.abspath(folder)))
+
+
+def _scheduler():
+    """The configured scheduler type; SLURM when it cannot be read."""
+    try:
+        return (get_config() or {}).get("type", "SLURM")
+    except Exception:
+        return "SLURM"
+
+
+def _user():
+    import getpass
+
+    try:
+        return getpass.getuser()
+    except Exception:
+        return None
+
+
+# squeue fields read by queue_rows, "|"-separated (job names cannot hold "|"
+# in a gogophono script); %Z, the working directory, is not truncated when no
+# width is given
+_SQUEUE_FIELDS = ("id", "name", "state", "elapsed", "limit", "reason", "folder")
+_SQUEUE_FORMAT = "%i|%j|%T|%M|%l|%R|%Z"
+
+
+def queue_rows():
+    """The user's SLURM jobs, as dicts (see ``_SQUEUE_FIELDS``), or None.
+
+    Pending, running and completing jobs are all listed; a pending job array
+    is one row. None means the queue could not be read - another scheduler,
+    or squeue missing or failing - not that it is empty.
+    """
+    user = _user()
+    if _scheduler() != "SLURM" or not user:
+        return None
+    try:
+        result = sp.run(
+            ["squeue", "-h", "-u", user, "-o", _SQUEUE_FORMAT],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, sp.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    rows = []
+    for line in result.stdout.splitlines():
+        parts = line.strip().split("|", len(_SQUEUE_FIELDS) - 1)
+        if len(parts) == len(_SQUEUE_FIELDS) and parts[0]:
+            rows.append(dict(zip(_SQUEUE_FIELDS, (x.strip() for x in parts))))
+    return rows
+
+
+def queued_jobs():
+    """The user's jobs in the queue, as ``{job folder: [job ids]}``.
+
+    A job's folder is the one it was submitted from, which for every gogophono
+    job (see :func:`submit_job`) is the folder holding its job script. Only
+    SLURM can be asked; None means the queue is unknown, not empty (see
+    :func:`queue_rows`).
+    """
+    rows = queue_rows()
+    if rows is None:
+        return None
+    jobs = {}
+    for row in rows:
+        if row["folder"]:
+            jobs.setdefault(_queue_key(row["folder"]), []).append(row["id"])
+    return jobs
+
+
+def jobs_in(folder, queue):
+    """The job ids from :func:`queued_jobs` running from ``folder`` ([] when
+    none, or when the queue is unknown)."""
+    if not queue:
+        return []
+    return queue.get(_queue_key(folder), [])
+
+
+def _short_folder(folder, parts=3):
+    """The last few parts of a job folder - enough to name the structure and
+    stage (``SnSe_pnma/0_convergence_test``) without the long common prefix."""
+    tail = Path(folder).parts[-parts:]
+    return str(Path(*tail)) if tail else folder
+
+
+def show_queue():
+    """Print the user's jobs in the queue, without leaving the program.
+
+    SLURM jobs are shown as a table with each job's folder; on SGE the output
+    of ``qstat -u <user>`` is shown as it is. Returns False when the queue
+    could not be read.
+    """
+    scheduler = _scheduler()
+    if scheduler == "SGE":
+        user = _user()
+        try:
+            result = sp.run(
+                ["qstat", "-u", user or "*"],
+                capture_output=True, text=True, timeout=30,
+            )
+        except (OSError, sp.SubprocessError) as exc:
+            print(f"Could not read the queue ('qstat' failed: {exc}).")
+            return False
+        text = result.stdout.strip()
+        print(text or "No jobs in the queue.")
+        return result.returncode == 0
+
+    rows = queue_rows()
+    if rows is None:
+        print(
+            "Could not read the queue: 'squeue' is not available here (the queue "
+            "can only be read on the cluster's login node)."
+        )
+        return False
+    if not rows:
+        print("No jobs in the queue.")
+        return True
+    heads = {"id": "job", "name": "name", "state": "state", "elapsed": "time",
+             "limit": "limit", "reason": "reason / node", "folder": "folder"}
+    shown = [dict(r, folder=_short_folder(r["folder"])) for r in rows]
+    cols = list(_SQUEUE_FIELDS)
+    widths = {c: max(len(heads[c]), *(len(r[c]) for r in shown)) for c in cols}
+    print("  " + "  ".join(f"{heads[c]:<{widths[c]}}" for c in cols).rstrip())
+    for r in shown:
+        print("  " + "  ".join(f"{r[c]:<{widths[c]}}" for c in cols).rstrip())
+    states = {}
+    for r in rows:
+        states[r["state"].lower()] = states.get(r["state"].lower(), 0) + 1
+    tally = ", ".join(f"{n} {state}" for state, n in sorted(states.items()))
+    print(f"\n  {len(rows)} job(s): {tally}")
+    return True
 
 
 def submit_job(job_path):

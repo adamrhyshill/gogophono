@@ -18,6 +18,7 @@ from gogophono.io_menu.prompts import (
     cancellable,
     undo_created,
     on_cancel,
+    register_global_key,
 )
 from gogophono.tools.vasp_parse import check_incar, check_poscar, check_k_points
 from gogophono.tools.common_file_conversion import (
@@ -44,6 +45,7 @@ from gogophono.convergence.conv_process import (
     plot_convergence,
     resume_convergence,
     export_convergence_summary,
+    CONV_SCRIPT_NAME,
 )
 from gogophono.optimisation.opt_process import (
     opt_setup,
@@ -108,6 +110,7 @@ from gogophono.phonopy_calcs.phonopy_process import (
 )
 import gogophono.workflow.workflow as workflow
 from gogophono.io_menu.hpc_scripts import prompt_job_resources
+import gogophono.io_menu.hpc_scripts as hpc
 
 # asked whenever a soft mode is followed (single structure or batch)
 INHERIT_CONVERGENCE_PROMPT = (
@@ -461,7 +464,30 @@ def convergence_menu():
                     if conv_dir is None:
                         pause()
                         continue
-                    resume_convergence(conv_dir)
+                    text, done, total = status_report.convergence_status(conv_dir)
+                    if total is not None and done >= total:
+                        print(f"Convergence status: {text} - nothing to resubmit.")
+                        pause()
+                        continue
+                    queue = hpc.queued_jobs()
+                    in_queue = hpc.jobs_in(conv_dir, queue)
+                    if in_queue:
+                        print(
+                            f"Still in the queue (job {', '.join(in_queue)}) - "
+                            "not resubmitted. Cancel it first (scancel) to "
+                            "resubmit."
+                        )
+                        pause()
+                        continue
+                    resources = None
+                    if not (Path(conv_dir) / CONV_SCRIPT_NAME).is_file():
+                        print("No job script here yet - it is set up again.")
+                        resources = prompt_job_resources()
+                    else:
+                        resources = _ask_rewrite_job_scripts(
+                            [Path(conv_dir) / CONV_SCRIPT_NAME]
+                        )
+                    resume_convergence(conv_dir, resources, queue)
                     pause()
                 case "8":
                     conv_dir = get_valid_dir("Convergence test folder")
@@ -2171,6 +2197,97 @@ def fix_input_layout_menu(parent_dir):
 
 
 ####### workflow sub-menus (high-throughput batch stages) ######
+def _ask_rewrite_job_scripts(scripts):
+    """Ask whether to rewrite existing job scripts before resubmitting them.
+
+    Shows the walltime the scripts ask for beside what workflow_config.yaml
+    gives now (it is read again if it was edited), since a resubmission sends
+    the scripts as they are unless they are rewritten. Returns the new
+    resources, or None to keep the scripts.
+    """
+    times = {}
+    for script in scripts:
+        wt = hpc.script_walltime(script) or "unknown"
+        times[wt] = times.get(wt, 0) + 1
+    if len(times) == 1:
+        asked = next(iter(times))
+    else:
+        asked = ", ".join(f"{wt} ({n})" for wt, n in sorted(times.items()))
+    print(f"The existing job script(s) ask for a walltime of {asked}.")
+    print(output.wrap(
+        f"workflow_config.yaml now gives {hpc.auto_walltime_text()} when job "
+        "resources are auto-configured. Kept scripts are resubmitted "
+        "unchanged; rewritten ones also take up any other changes to the file "
+        "(account, partition, modules)."
+    ))
+    if get_confirm("Rewrite the job scripts with new resources? (y/n): "):
+        return prompt_job_resources()
+    return None
+
+
+def _unfinished_convergence(parent_dir):
+    """The unfinished convergence tests under ``parent_dir``, split into
+    ``(to_offer, in_queue, queue_known)``: those that can be resubmitted, and
+    those with a job still in the queue (none when the queue is unknown)."""
+    queue = hpc.queued_jobs()
+    rows = workflow.unfinished_convergence_tests(parent_dir, queue)
+    to_offer = [r for r in rows if not r["in_queue"]]
+    in_queue = [r for r in rows if r["in_queue"]]
+    return to_offer, in_queue, queue is not None
+
+
+def _resubmit_convergence_tests(parent_dir, rows, in_queue=(), queue_known=False):
+    """List the unfinished convergence tests in ``rows`` and resubmit the ones
+    picked (see _unfinished_convergence)."""
+    if in_queue:
+        print(output.wrap(
+            "Left alone - still in the queue: "
+            + ", ".join(f"{r['name']} ({r['status']})" for r in in_queue)
+        ))
+        print()
+    if not rows:
+        print("Nothing else to resubmit.")
+        return
+    print(f"Convergence tests under {parent_dir} that have not finished:\n")
+    workflow.print_unfinished_convergence_tests(rows)
+    print()
+    if queue_known:
+        print(output.wrap(
+            "None of these has a job in the queue, so each has stopped or never "
+            "ran. Finished (cutoff, k-mesh) points are reused, so a resubmitted "
+            "test carries on where it stopped."
+        ))
+    else:
+        print(output.wrap(
+            "The queue could not be read here, so check these are not still "
+            "queued or running before resubmitting them - the same test would "
+            "then run twice. A long time since the last output usually means a "
+            "job has stopped. Finished (cutoff, k-mesh) points are reused, so a "
+            "resubmitted test carries on where it stopped."
+        ))
+    picked = _pick_numbered(
+        len(rows),
+        "\nResubmit which? Numbers (e.g. 1,3 or 2-4), 'all', or blank for none: ",
+    )
+    if not picked:
+        print("Nothing resubmitted.")
+        return
+    chosen = [rows[i] for i in picked]
+    resources = setup_resources = None
+    scripts = [
+        r["conv_dir"] / CONV_SCRIPT_NAME for r in chosen if not r["needs_setup"]
+    ]
+    if scripts:
+        resources = _ask_rewrite_job_scripts(scripts)
+    n_setup = sum(r["needs_setup"] for r in chosen)
+    if n_setup and resources is None:
+        print(f"{n_setup} of these have no job script yet and are set up again.")
+        setup_resources = prompt_job_resources()
+    workflow.batch_resubmit_convergence(
+        [r["conv_dir"] for r in chosen], resources, setup_resources
+    )
+
+
 def workflow_convergence_menu():
     # start from the central defaults; the menu can override them per run
     safe_mode = defaults.SAFE_MODE
@@ -2184,6 +2301,9 @@ def workflow_convergence_menu():
         item(
             "3. Magnetic order screen (after 2; finds each magnetic ground state "
             "before optimisation - run again to collect)"
+        )
+        item(
+            "4. Resubmit failed, stopped or never-started convergence tests"
         )
         item("\nq. Back to workflow menu")
         choice = menu_choice("\nChoose an option: ")
@@ -2225,8 +2345,21 @@ def workflow_convergence_menu():
                             f"No structures needing a convergence test under "
                             f"'{parent_dir}' (no readable CIFs, .vasp files or "
                             "POSCARs, or all "
-                            "of them already have one). Nothing to submit."
+                            "of them already have one). Nothing new to set up."
                         )
+                        # tests already set up may have failed or never run;
+                        # offer those rather than stopping here
+                        rows, in_queue, known = _unfinished_convergence(parent_dir)
+                        if in_queue:
+                            print(f"{len(in_queue)} test(s) are still in the queue.")
+                        if rows and get_confirm(
+                            f"{len(rows)} convergence test(s) already set up "
+                            "have not finished"
+                            + (" and are not in the queue" if known else "")
+                            + ". Review them for resubmission? (y/n): "
+                        ):
+                            print()
+                            _resubmit_convergence_tests(parent_dir, rows, (), known)
                         pause()
                         continue
                     resources = prompt_job_resources()
@@ -2274,6 +2407,21 @@ def workflow_convergence_menu():
                     )
                     resources = prompt_job_resources()
                     workflow.batch_magnetic_screen(parent_dir, resources, dry_run)
+                    pause()
+                case "4":
+                    parent_dir = get_valid_dir("Parent dir containing convergence tests")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    rows, in_queue, known = _unfinished_convergence(parent_dir)
+                    if not rows and not in_queue:
+                        print(
+                            f"No unfinished convergence tests under '{parent_dir}': "
+                            "every test set up there has finished or been "
+                            "processed. New structures are set up with option 1."
+                        )
+                    else:
+                        _resubmit_convergence_tests(parent_dir, rows, in_queue, known)
                     pause()
                 case "q":
                     break
@@ -3258,7 +3406,8 @@ def _print_main_menu_items(
         f"v. Output ({output_state})",
         f"c. Cell & +U ({cell_state}, +U {symmetry.get_hubbard()})",
     )
-    print("\n q. Exit")
+    print("\n j. Your jobs in the queue (j works in every menu)")
+    print(" q. Exit")
     # register the options so choosing one clears the menu away (q exits)
     for key, (label, _) in MAIN_MENU_ITEMS.items():
         register(key, label)
@@ -3635,6 +3784,9 @@ def _seed_pot_overrides():
 
 def main():
     try:
+        # j shows the queue from any menu, so checking on jobs never means
+        # leaving the program
+        register_global_key("j", hpc.show_queue)
         _seed_pot_overrides()
         main_menu()
     except KeyboardInterrupt:

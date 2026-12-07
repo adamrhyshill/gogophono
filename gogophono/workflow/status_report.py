@@ -97,8 +97,8 @@ def _file_tail_lower(path, n_bytes=_FAILURE_SCAN_TAIL_BYTES):
     return data.decode("utf-8", errors="ignore").lower()
 
 
-def has_failure_signature(run_dir):
-    """True if any output file directly in ``run_dir`` carries a failure marker.
+def failure_logs(run_dir):
+    """The output files directly in ``run_dir`` that carry a failure marker.
 
     Only the top level of ``run_dir`` is scanned (not sub-run folders), so a
     driver's ``slurm-*.out`` / per-task ``*.out`` logs are inspected without
@@ -106,16 +106,22 @@ def has_failure_signature(run_dir):
     """
     run_dir = Path(run_dir)
     if not run_dir.is_dir():
-        return False
-    seen = set()
+        return []
+    found, seen = [], set()
     for pattern in _FAILURE_SCAN_GLOBS:
         for path in run_dir.glob(pattern):
             if path in seen or not path.is_file():
                 continue
             seen.add(path)
             if any(sig in _file_tail_lower(path) for sig in _FAILURE_SIGNATURES):
-                return True
-    return False
+                found.append(path)
+    return sorted(found)
+
+
+def has_failure_signature(run_dir):
+    """True if any output file directly in ``run_dir`` carries a failure marker
+    (see :func:`failure_logs`)."""
+    return bool(failure_logs(run_dir))
 
 
 def run_state(run_dir):

@@ -166,6 +166,16 @@ def register(key, label):
     _menu["items"][key.strip().lower()] = label.strip()
 
 
+# keys that work in every menu: key -> function run in place, under the menu.
+# Set by the program (see main.py) so this module needs nothing above it.
+_global_keys = {}
+
+
+def register_global_key(key, action):
+    """Make ``key`` run ``action`` from any menu, unless that menu uses it."""
+    _global_keys[key.strip().lower()] = action
+
+
 def menu_choice(message, back="q"):
     """Read a menu choice; once a known option is picked, clear the menu away.
 
@@ -173,11 +183,24 @@ def menu_choice(message, back="q"):
     questions and output start on a clean screen. Esc returns ``back`` (go
     back, like typing it); pass ``back=None`` for the top-level menu, where
     Esc just redraws. Ctrl+C (:class:`Quit`) always propagates, to quit.
+
+    A global key (:func:`register_global_key`) that the menu does not use runs
+    its action below the menu, which stays on screen, and the question is
+    asked again.
     """
-    try:
-        choice = ask(message).strip().lower()
-    except Cancelled:
-        return "" if back is None else back
+    while True:
+        try:
+            choice = ask(message).strip().lower()
+        except Cancelled:
+            return "" if back is None else back
+        action = _global_keys.get(choice)
+        if action is None or choice in _menu["items"] or choice == back:
+            break
+        print()
+        try:
+            action()
+        except Cancelled:
+            pass
     label = _menu["items"].get(choice)
     if label is not None and choice != back:
         clear_screen()

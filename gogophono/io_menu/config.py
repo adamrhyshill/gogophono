@@ -144,19 +144,63 @@ def detect_system(all_configs):
 _all_configs = None
 _system_name = None
 _config = None
+# the config files' state when last read, so an edit made while gogophono is
+# open (a longer walltime before resubmitting, say) is picked up without a
+# restart
+_config_stamp = None
+_bad_stamp = None
+
+
+def _config_files_stamp():
+    """(mtime, size) of the user's and the packaged workflow_config.yaml."""
+    stamp = []
+    for path in (
+        Path.home() / ".config" / "gogophono" / "workflow_config.yaml",
+        Path(__file__).parent.parent / "workflow_config.yaml",
+    ):
+        try:
+            st = path.stat()
+            stamp.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            stamp.append(None)
+    return tuple(stamp)
 
 
 def get_all_configs():
-    global _all_configs
-    if _all_configs is None:
-        _all_configs = load_workflow_config()
+    """Every system's settings, read again whenever a config file changed.
+
+    An edit that does not parse is reported once and the settings read before
+    it are kept, so a typo in the file does not stop a session part way.
+    """
+    global _all_configs, _system_name, _config, _config_stamp, _bad_stamp
+    stamp = _config_files_stamp()
+    if _all_configs is None or (stamp != _config_stamp and stamp != _bad_stamp):
+        try:
+            loaded = load_workflow_config()
+        except Exception as exc:
+            if _all_configs is None:
+                raise
+            _bad_stamp = stamp
+            print(
+                "WARNING: workflow_config.yaml was changed but could not be "
+                f"read ({exc}). Carrying on with the settings read before; fix "
+                "the file and they are read again."
+            )
+            return _all_configs
+        if _all_configs is not None:
+            print("workflow_config.yaml has changed - using the new settings.")
+        # stamped after reading: the first read may create the user's copy
+        _all_configs, _config_stamp, _bad_stamp = loaded, _config_files_stamp(), None
+        # both are derived from the configs, so work them out again
+        _system_name = _config = None
     return _all_configs
 
 
 def get_system_name():
     global _system_name
+    configs = get_all_configs()  # may clear _system_name after an edit
     if _system_name is None:
-        _system_name = detect_system(get_all_configs())
+        _system_name = detect_system(configs)
     return _system_name
 
 
@@ -187,6 +231,7 @@ def apply_profile(system_config, system_name="system"):
 
 def get_config():
     global _config
+    get_all_configs()  # may clear _config after an edit
     if _config is None:
         system_name = get_system_name()
         _config = apply_profile(get_all_configs().get(system_name), system_name)

@@ -13,6 +13,7 @@ from gogophono.io_menu.file_validation import (
     find_opt_final,
 )
 from gogophono.io_menu.output import say, progress, wrap
+import gogophono.io_menu.hpc_scripts as hpc
 from gogophono.tools import housekeeping
 from gogophono.tools import submission
 from gogophono.tools import supersede
@@ -790,6 +791,131 @@ def batch_convergence_param_calc(parent_dir, safe_mode, threshold_cut, threshold
             failed += 1
             print(f"ERROR processing {conv_file_path}: {_describe_exc(exc)}")
     print(f"Convergence processing complete: {success} succeeded, {failed} failed.")
+
+
+def _last_change_age(folder):
+    """Seconds since any file in ``folder`` or its direct subfolders last
+    changed, or None when it holds no files."""
+    import time
+
+    folder = Path(folder)
+    stamps = []
+    for path in [folder, *(p for p in folder.iterdir() if p.is_dir())]:
+        stamps += [p.stat().st_mtime for p in path.iterdir() if p.is_file()]
+    if not stamps:
+        return None
+    return time.time() - max(stamps)
+
+
+def unfinished_convergence_tests(parent_dir, queue=None):
+    """The convergence tests under ``parent_dir`` that could be (re)submitted.
+
+    Every structure folder with a ``0_convergence_test`` whose sweep has not
+    finished and has not been processed: failed ones, ones stopped part way,
+    ones that never started, and ones whose setup stopped before the job
+    script was written.
+
+    ``queue`` is :func:`hpc.queued_jobs`'s answer. A test with a job in it is
+    still returned, with its job ids in ``in_queue``, so the caller can say why
+    it is left alone; the others are then known to have stopped. With the queue
+    unknown (None) that cannot be told from the files, so each row carries the
+    status the progress report gives it and how long ago its output last
+    changed.
+
+    Returns a list of dicts: ``name``, ``conv_dir``, ``status``, ``idle`` (text,
+    or "" when unknown), ``needs_setup`` (no job script yet) and ``in_queue``
+    (job ids, [] when none or unknown).
+    """
+    from gogophono.workflow import status_report as sr
+
+    known = queue is not None
+
+    root = _search_root(parent_dir)
+    rows = []
+    for struct_dir in sorted(_set_up_structures(root)):
+        conv = struct_dir / CONV_DIR_NAME
+        text, done, total = sr.convergence_status(conv)
+        if (total is not None and done >= total) or validate_conv_dir(conv):
+            continue  # finished, inherited or already processed
+        script = conv / conv_process.CONV_SCRIPT_NAME
+        needs_setup = not script.is_file()
+        in_queue = hpc.jobs_in(conv, queue)
+        if in_queue:
+            status = f"in the queue (job {', '.join(in_queue)})"
+        elif needs_setup:
+            status = "not submitted (setup stopped before the job script)"
+        elif known and text.startswith("queued"):
+            state = submission.job_state(conv, conv_process.CONV_SCRIPT_NAME)
+            status = (
+                "never queued (dry run or refused submission)"
+                if state == "prepared"
+                else "not in the queue, no output (never ran)"
+            )
+        elif known and text.startswith("running"):
+            status = "stopped" + text[len("running"):]
+        elif text.startswith("queued"):
+            state = submission.job_state(conv, conv_process.CONV_SCRIPT_NAME)
+            status = {
+                "prepared": "never queued (dry run or refused submission)",
+                "submitted": "submitted, no output yet - may still be queued",
+            }.get(state, "no output yet - may still be queued, or never submitted")
+        elif text.startswith("running"):
+            # the report says "running" for any unfinished sweep without a
+            # failure marker; here that is the open question
+            status = "unfinished" + text[len("running"):]
+        else:
+            status = text
+        age = _last_change_age(conv)
+        rows.append({
+            "name": struct_dir.name if struct_dir == root else _shown(struct_dir, root),
+            "conv_dir": conv,
+            "status": status,
+            "idle": "" if age is None else _ago(age),
+            "needs_setup": needs_setup,
+            "in_queue": in_queue,
+        })
+    return rows
+
+
+def print_unfinished_convergence_tests(rows):
+    """Print the rows of :func:`unfinished_convergence_tests` as a numbered
+    table."""
+    width = max(len("structure"), *(len(r["name"]) for r in rows))
+    print(f"  {'#':>3}  {'structure':<{width}}  {'last output':>11}  status")
+    for i, r in enumerate(rows, 1):
+        idle = f"{r['idle']} ago" if r["idle"] else "?"
+        print(f"  {i:>3}  {r['name']:<{width}}  {idle:>11}  {r['status']}")
+
+
+def batch_resubmit_convergence(conv_dirs, resources=None, setup_resources=None):
+    """Resubmit each convergence test in ``conv_dirs``.
+
+    ``resources`` None keeps each existing job script as it is; otherwise the
+    scripts are rewritten for it. ``setup_resources`` is used for a test whose
+    setup stopped before its job script was written (it is set up again); with
+    neither given such a test is skipped. A test with a job still in the SLURM
+    queue is skipped. Returns the number queued.
+    """
+    # asked once for the batch, just before submitting
+    queue = hpc.queued_jobs() or {}
+    queued, failed = 0, 0
+    for conv_dir in progress(conv_dirs):
+        needs_setup = not (Path(conv_dir) / conv_process.CONV_SCRIPT_NAME).is_file()
+        use = resources or (setup_resources if needs_setup else None)
+        try:
+            ok = conv_process.resume_convergence(conv_dir, use, queue)
+        except Exception as exc:
+            print(f"ERROR processing {conv_dir}: {_describe_exc(exc)}")
+            ok = False
+        if ok:
+            queued += 1
+        else:
+            failed += 1
+    print(
+        f"\nResubmission complete: {queued} queued, {failed} not queued "
+        "(reasons above)."
+    )
+    return queued
 
 
 def batch_optimise_calc(parent_dir, override, conv_values, resources):

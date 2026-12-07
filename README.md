@@ -258,6 +258,29 @@ along with its folder if it has already been converted) and asks before making
 them. Structures that are already set up are never renamed, because their jobs
 use the old paths. A new name that would itself clash is left for you to choose.
 
+A structure that already has a `0_convergence_test` is not set up again, so
+re-running **Set up & submit** only picks up new structures. To restart tests
+that failed, were stopped, were never queued, or whose setup broke before the
+job script was written, use **Batch convergence → Resubmit failed, stopped or
+never-started convergence tests** (Set up & submit also offers it when it finds
+nothing new). It lists each unfinished test with its status and the time since
+its last output, and resubmits the ones you pick. You can keep the existing job
+scripts or rewrite them with new cores, walltime and nodes; it shows the
+walltime the scripts ask for beside the one `workflow_config.yaml` now gives.
+For example, if the queue wait is too long for the default walltime, cancel
+the jobs, lower `default_walltime` in the file, then resubmit, rewrite and
+auto-configure. gogophono reads the file again when it changes, so there is no
+need to restart it. Finished (cutoff, k-mesh) points
+are reused, and the logs of a failed run are moved to `failed_logs/<date-time>/`
+so the progress report judges the new run by its own output. On SLURM the queue
+is read with `squeue`, and a test with a job still pending or running is left
+alone. Elsewhere, or where `squeue` cannot be run, check that a test is not
+still in the queue before you resubmit it.
+
+To see your jobs in the queue without leaving gogophono, type **`j`** in any
+menu. On SLURM it lists each job's id, name, state, run time, time limit,
+reason or node, and the folder it runs in. On SGE it shows `qstat -u <you>`.
+
 ### Symmetry, cell choice and magnetic order
 
 Before its first calculation, every structure is symmetrised with spglib (the
