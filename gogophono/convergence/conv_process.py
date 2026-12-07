@@ -10,12 +10,40 @@ from gogophono.io_menu.config import get_template_dir
 from gogophono.io_menu.output import say
 from gogophono.io_menu.mode import get_struct_mode
 from gogophono.tools.mode_detect import resolve_auto_mode
+from gogophono.tools import submission
+from gogophono.convergence import conv_points
 import pandas as pd
 import subprocess as sp
 from importlib_resources import files
 
+CONV_SCRIPT_NAME = "convergence_python_VASP.sub"
+# where the logs of a failed run are moved when the test is resubmitted, so the
+# progress report judges the new run by its own output
+FAILED_LOGS_DIR_NAME = "failed_logs"
+# Cap on how many of one test's (cutoff, k-mesh) points run at once. Each point
+# gets the test's full core request, so a batch of structures would otherwise
+# put every point of every test in the queue's running set together.
+CONV_ARRAY_MAX_CONCURRENT = 10
+
+# A resubmitted test's walltime is sized from its finished points (see
+# estimate_resubmit_walltime), so it asks for no more than it needs and waits
+# less in the queue: the longest time predicted for a point still to run
+# (scaled by cost from a finished point near it), times WALLTIME_SAFETY, plus
+# the overhead of starting a task; at least WALLTIME_FLOOR_MIN, rounded up to
+# WALLTIME_STEP_MIN.
+WALLTIME_SAFETY = 2.0
+WALLTIME_OVERHEAD_MIN = 10
+WALLTIME_FLOOR_MIN = 30
+WALLTIME_STEP_MIN = 15
+# a point that ran out of time gets at least this many times what it had
+TIMED_OUT_FACTOR = 2.0
+
 
 def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
+    """Set up and submit a convergence test beside ``poscar_path``.
+
+    Returns True when the job was queued.
+    """
     # every structure is symmetrised before its first calculation; a structure
     # already standardised under its current settings is left as it is. Raises
     # symmetry.SymmetryError when it cannot be standardised.
@@ -30,8 +58,6 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
     struct_mode = get_struct_mode()
     # template directory for scripts to copy
     template_dir = get_template_dir()
-    job_template_dir = files("gogophono") / "templates" / "job_scripts"
-    python_template_dir = files("gogophono") / "templates" / "python_jobs"
 
     parent_folder = Path(poscar_path).parent
     # make convergence folder
@@ -49,11 +75,8 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
         incar_path = Path(template_dir / "INCAR_conv_mat")
     else:
         print(f"Unknown struct_mode '{struct_mode}'. Expected 'mol' or 'mat'.")
-        return
+        return False
     shutil.copy(incar_path, conv_folder_path / "INCAR")
-    # copy python script
-    conv_python_path = Path(python_template_dir / "run_conv.py")
-    shutil.copy(conv_python_path, conv_folder_path)
 
     # check if folder contains POSCAR, POTCAR
     if vp.check_poscar(new_poscar_path):
@@ -80,33 +103,10 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
                     conv_folder_path / "INCAR", list(tags), list(tags.values()),
                     add_missing=True,
                 )
-            # size cores/nodes from the structure (no-op unless auto-sizing was
-            # requested)
-            resources = hpc.resolve_resources_for_poscar(resources, new_poscar_path)
-            # match NCORE in the copied template INCAR to the resolved cores so
-            # it divides the total MPI ranks (cores * nodes), and drop any NPAR
-            # (VASP honours only one of the two); otherwise VASP aborts with
-            # "M_divide: can not subdivide N nodes by M".
-            vp.incar_change(
-                conv_folder_path / "INCAR",
-                ["NCORE", "NPAR"],
-                [hpc.compute_ncore(resources.cores, resources.nodes), None],
-            )
-            # define jobscript path
-            sub_job_path = Path(conv_folder_path / "convergence_python_VASP.sub")
-            # create jobscript contents
-            script_contents = hpc.write_job_script(
-                "run_conv.py",
-                "VASP_conv",
-                resources.cores,
-                resources.time,
-                resources.nodes,
-            )
-            # write jobscript
-            with open(sub_job_path, "w") as jobscript:
-                jobscript.write(script_contents)
-            # submit job
-            hpc.submit_job(sub_job_path)
+            sub_job_path = write_conv_job(conv_folder_path, resources)
+            if sub_job_path is None:
+                return False
+            return submit_conv_job(sub_job_path)
         else:
             print("CANNOT CREATE POTCAR. Job not submitted.")
 
@@ -114,6 +114,87 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
         print("OVERLAPPING ATOMS IN POSCAR, CONVERGENCE WILL NOT CONTINUE.")
         print("CLEANING UP DIRECTORY.")
         shutil.rmtree(conv_folder_path)
+    return False
+
+
+def write_conv_job(conv_folder_path, resources):
+    """Write the convergence job script in ``conv_folder_path`` for ``resources``.
+
+    The (cutoff, k-mesh) points are planned here (conv_points) and the script
+    is a job array with one task per point, each asking for ``resources`` -
+    so the walltime is that of one point, not the whole sweep. The current
+    run_conv.py driver is copied in beside it, and points that already
+    finished (a test set up before the points were planned keeps its folders)
+    are recorded so they are not run again.
+
+    Also sets NCORE in the folder's INCAR to suit the cores, so a script
+    rewritten with new resources (see :func:`resume_convergence`) still runs.
+    Returns the script path, or None when no script could be written.
+    """
+    conv_folder_path = Path(conv_folder_path)
+    try:
+        points, skipped = conv_points.write_plan(conv_folder_path)
+    except Exception as exc:
+        print(
+            f"Cannot plan the convergence points in {conv_folder_path}: {exc}. "
+            "Job not written."
+        )
+        return None
+    for n1, n2, n3 in skipped:
+        say(
+            f"Skipping {n1}x{n2}x{n3} k-mesh: fewer than "
+            f"{vp.TETRAHEDRON_MIN_KPOINTS} irreducible k-points, which the "
+            "tetrahedron method (ISMEAR = -5) cannot run."
+        )
+    if conv_points.adopt_finished_runs(conv_folder_path, points):
+        conv_points.write_csv(conv_folder_path, points)
+    driver = files("gogophono") / "templates" / "python_jobs" / "run_conv.py"
+    shutil.copy(driver, conv_folder_path / "run_conv.py")
+    # size cores/nodes from the structure (no-op unless auto-sizing was
+    # requested)
+    resources = hpc.resolve_resources_for_poscar(
+        resources, conv_folder_path / "POSCAR", stage="convergence"
+    )
+    # match NCORE in the copied template INCAR to the resolved cores so
+    # it divides the total MPI ranks (cores * nodes), and drop any NPAR
+    # (VASP honours only one of the two); otherwise VASP aborts with
+    # "M_divide: can not subdivide N nodes by M".
+    vp.incar_change(
+        conv_folder_path / "INCAR",
+        ["NCORE", "NPAR"],
+        [hpc.compute_ncore(resources.cores, resources.nodes), None],
+    )
+    script_contents = hpc.write_job_script(
+        "run_conv.py",
+        "VASP_conv",
+        resources.cores,
+        resources.time,
+        resources.nodes,
+        array_size=len(points),
+        array_throttle=CONV_ARRAY_MAX_CONCURRENT,
+    )
+    if script_contents is None:
+        return None
+    sub_job_path = conv_folder_path / CONV_SCRIPT_NAME
+    with open(sub_job_path, "w") as jobscript:
+        jobscript.write(script_contents)
+    return sub_job_path
+
+
+def submit_conv_job(sub_job_path, indices=None):
+    """Submit a convergence job script and record whether it was queued, so a
+    later resubmission can tell a never-queued test from one in the queue.
+
+    ``indices`` limits a job array to those points (the ones still to run);
+    None runs the whole array.
+    """
+    args = (
+        hpc.array_override_args(indices, CONV_ARRAY_MAX_CONCURRENT)
+        if indices else ()
+    )
+    queued = hpc.submit_job(sub_job_path, args) is not False
+    submission.record_submission(sub_job_path, queued)
+    return queued
 
 
 def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
@@ -186,6 +267,26 @@ def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
     return (chosen_cutoff, chosen_k_points)
 
 
+def _refresh_conv_csv(conv_dir):
+    """Rebuild a planned test's convergence_test.csv from its point results
+    (points finishing together can race to write it), and warn when some
+    points have not finished: the reference values are then taken from the
+    finest point that did run."""
+    points = conv_points.read_plan(conv_dir)
+    if points is None:
+        return
+    conv_points.adopt_finished_runs(conv_dir, points)
+    conv_points.write_csv(conv_dir, points)
+    missing = conv_points.missing_indices(conv_dir, points)
+    if missing:
+        print(
+            f"WARNING: {Path(conv_dir).parent.name}: {len(missing)} of "
+            f"{len(points)} convergence points have not finished (array tasks "
+            f"{hpc.index_ranges(missing)}). The thresholds are judged against "
+            "the finest point that ran; resubmit the rest for a full sweep."
+        )
+
+
 def process_conv(
     poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mode
 ):
@@ -198,6 +299,7 @@ def process_conv(
 
         # Path to convergence output csv
         conv_path = Path(conv_csv_path)
+        _refresh_conv_csv(conv_path.parent)
         conv_df = pd.read_csv(conv_path)
 
         # find max cutoff for cutoff convergence and max k_points
@@ -440,38 +542,263 @@ def plot_convergence(conv_path, threshold_k=None, threshold_cut=None):
     return pdf_path
 
 
-def resume_convergence(conv_path):
-    """Resubmit an incomplete convergence test so it picks up where it stopped.
+def set_aside_failure_logs(conv_path):
+    """Move the logs of a failed run into ``failed_logs/<date-time>/``.
 
-    ``run_conv.py`` reuses any per-test subfolder whose VASP run already
-    finished, so resubmitting the existing job script resumes the sweep rather
-    than repeating completed points. Uses the progress reporter to decide whether
-    there is anything left to do. Returns True if a job was resubmitted.
+    The progress report calls a test FAILED while such a log sits in its folder,
+    so they are moved before a resubmission; the new run is then reported by its
+    own output, and the old logs are kept for reference. Returns the folder they
+    went to, or None when there were none.
+    """
+    import datetime
+    from gogophono.workflow import status_report as sr
+
+    conv_path = Path(conv_path)
+    logs = sr.failure_logs(conv_path)
+    if not logs:
+        return None
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = conv_path / FAILED_LOGS_DIR_NAME / stamp
+    target.mkdir(parents=True, exist_ok=True)
+    for log in logs:
+        log.rename(target / log.name)
+    return target
+
+
+def _point_costs(conv_dir, points):
+    """Relative cost of each point's run, by index: ENCUT^1.5 (plane waves per
+    k-point) times its irreducible k-points (the full mesh when they cannot be
+    counted - for every point alike, so the costs stay comparable)."""
+    poscar = Path(conv_dir) / "POSCAR"
+    counts = {
+        p["index"]: vp.count_irreducible_kpoints(poscar, p["kmesh"]) for p in points
+    }
+    if any(n is None for n in counts.values()):
+        counts = {
+            p["index"]: p["kmesh"][0] * p["kmesh"][1] * p["kmesh"][2] for p in points
+        }
+    return {p["index"]: p["cutoff"] ** 1.5 * counts[p["index"]] for p in points}
+
+
+def timed_out_indices(conv_dir):
+    """The array tasks whose SLURM log (``slurm-<job>_<task>.out``) says they
+    ran out of time."""
+    found = set()
+    for log in Path(conv_dir).glob("slurm-*_*.out"):
+        task = log.stem.rsplit("_", 1)[-1]
+        if task.isdigit() and "due to time limit" in _log_tail(log):
+            found.add(int(task))
+    return found
+
+
+def _log_tail(path, n_bytes=65536):
+    from gogophono.workflow import status_report as sr
+
+    return sr._file_tail_lower(Path(path), n_bytes)
+
+
+def estimate_resubmit_walltime(conv_dir, points, missing, current=None):
+    """The walltime for resubmitting points ``missing`` of a test, from the
+    run times of its finished points; None when none has a run time.
+
+    Each point still to run is scaled from the finished point nearest below it
+    in cost (:func:`_point_costs`), or the cheapest finished one when none is
+    below: a nearby point's time holds the same start-up overhead and SCF
+    behaviour, where the cheapest point's would be blown up by the whole cost
+    range. The longest of these, then WALLTIME_SAFETY, WALLTIME_OVERHEAD_MIN,
+    WALLTIME_FLOOR_MIN and WALLTIME_STEP_MIN. A point that ran out of time
+    under ``current`` (the walltime its task had) gets at least
+    TIMED_OUT_FACTOR times that. Never more than the walltime other jobs get.
+    Returns ``(walltime, reason)``.
+    """
+    conv_dir = Path(conv_dir)
+    timed = [
+        (p, r["t [s]"])
+        for p in points
+        if (r := conv_points.point_result(conv_dir, p)) and r.get("t [s]")
+    ]
+    left = [p for p in points if p["index"] in set(missing)]
+    if not timed or not left:
+        return None
+    costs = _point_costs(conv_dir, points)
+
+    def predict(point):
+        """(seconds, reference point, its time) for a point still to run."""
+        cost = costs[point["index"]]
+        below = [pt for pt in timed if costs[pt[0]["index"]] <= cost]
+        above = [pt for pt in timed if costs[pt[0]["index"]] >= cost]
+        # the nearest finished point above bounds it: a cheaper run should not
+        # take longer than one that already finished
+        nearest_above = (
+            min(above, key=lambda pt: (costs[pt[0]["index"]], -pt[1])) if above else None
+        )
+        if below:
+            ref, ref_time = max(below, key=lambda pt: (costs[pt[0]["index"]], pt[1]))
+            seconds = ref_time * cost / costs[ref["index"]]
+            if nearest_above is not None and nearest_above[1] < seconds:
+                ref, ref_time = nearest_above
+                seconds = ref_time
+            return seconds, ref, ref_time
+        ref, ref_time = nearest_above
+        return ref_time * cost / costs[ref["index"]], ref, ref_time
+
+    (need_s, ref, ref_time), costly = max(
+        ((predict(p), p) for p in left), key=lambda item: item[0][0]
+    )
+    need_min = need_s / 60.0
+    minutes = need_min * WALLTIME_SAFETY + WALLTIME_OVERHEAD_MIN
+    reason = (
+        f"{costly['dir']} should take about {need_min:.0f} min, scaled from "
+        f"{ref['dir']} ({ref_time / 60:.0f} min)"
+    )
+
+    out_of_time = sorted(timed_out_indices(conv_dir) & set(missing))
+    if out_of_time and current:
+        try:
+            floor = TIMED_OUT_FACTOR * hpc.walltime_minutes(current)
+        except (ValueError, AttributeError):
+            floor = 0
+        if floor > minutes:
+            minutes = floor
+            reason += (
+                f"; {len(out_of_time)} ran out of time at {current}, so "
+                f"{TIMED_OUT_FACTOR:g}x that"
+            )
+
+    minutes = max(minutes, WALLTIME_FLOOR_MIN)
+    minutes = WALLTIME_STEP_MIN * -(-minutes // WALLTIME_STEP_MIN)
+    try:
+        n_atoms = vp.count_atoms(conv_dir / "POSCAR")
+    except Exception:
+        n_atoms = None
+    cap = hpc.estimate_walltime(n_atoms)
+    if minutes > hpc.walltime_minutes(cap):
+        return cap, reason + f"; capped at the job walltime {cap}"
+    return hpc.format_walltime(minutes), reason
+
+
+_QUERY_QUEUE = object()
+
+
+def _size_walltime(conv_path, sub_path, points, indices, previous_walltime):
+    """Set the job script's walltime from the finished points, and say so."""
+    estimate = estimate_resubmit_walltime(
+        conv_path, points, indices, previous_walltime
+    )
+    if estimate is None:
+        return
+    walltime, reason = estimate
+    asked = hpc.script_walltime(sub_path)
+    try:
+        same = asked and hpc.walltime_minutes(asked) == hpc.walltime_minutes(walltime)
+    except (ValueError, AttributeError):
+        same = False
+    if same or not hpc.set_script_walltime(sub_path, walltime):
+        return
+    print(f"Walltime {walltime} per point (was {asked}): {reason}.")
+
+
+def resume_convergence(conv_path, resources=None, queue=_QUERY_QUEUE):
+    """Resubmit an unfinished, failed or never-started convergence test.
+
+    Only the (cutoff, k-mesh) points without a result are submitted, as
+    tasks of the test's job array. A test set up before its points were
+    planned (no convergence_points.json) has a serial job script, which reuses
+    any point whose run already finished; submitted as it is, it stays
+    serial, and rewritten with new ``resources`` it becomes an array. Uses the
+    progress reporter to decide whether there is anything left to do.
+
+    With ``resources`` None the existing job script is submitted as it is;
+    otherwise it is rewritten for ``resources`` first (more walltime after a
+    walltime kill, say). A test whose setup stopped before its job script was
+    written is set up again from the structure's POSCAR, which needs
+    ``resources``.
+
+    When some points have finished, the job script's walltime is set from
+    their run times (:func:`estimate_resubmit_walltime`) unless ``resources``
+    were typed in, which are used as given.
+
+    A test with a job still in the SLURM queue is left alone. ``queue`` is
+    :func:`hpc.queued_jobs`'s answer, for a caller resubmitting many tests;
+    by default the queue is asked here. Returns True if a job was queued.
     """
     from gogophono.workflow import status_report as sr
 
     conv_path = Path(conv_path)
     text, done, total = sr.convergence_status(conv_path)
-    print(f"Convergence status: {text}")
+    print(f"{conv_path.parent.name}: {text}")
 
     if total is not None and done >= total:
         print("Convergence test already complete - nothing to resubmit.")
         return False
 
-    sub_path = conv_path / "convergence_python_VASP.sub"
-    if not validate_file(sub_path, silent=False):
+    if queue is _QUERY_QUEUE:
+        queue = hpc.queued_jobs()
+    in_queue = hpc.jobs_in(conv_path, queue)
+    if in_queue:
         print(
-            "No convergence job script (convergence_python_VASP.sub) found in "
-            f"{conv_path}. Set up the convergence calculation first."
+            f"Still in the queue (job {', '.join(in_queue)}) - not resubmitted. "
+            "Cancel it first (scancel) to resubmit."
         )
         return False
 
-    print(
-        "Resubmitting - completed test folders are reused, so only the "
-        "outstanding (cutoff, k-mesh) points will run."
-    )
-    hpc.submit_job(sub_path)
-    return True
+    sub_path = conv_path / CONV_SCRIPT_NAME
+    if not sub_path.is_file():
+        poscar = conv_path.parent / "POSCAR"
+        if resources is None:
+            print(
+                f"No convergence job script ({CONV_SCRIPT_NAME}) found in "
+                f"{conv_path}: its setup did not finish. Give job resources to "
+                "set it up again."
+            )
+            return False
+        if not poscar.is_file():
+            print(
+                f"Cannot set up {conv_path} again: no POSCAR in "
+                f"{conv_path.parent} to start from."
+            )
+            return False
+        print("Setup had not finished - setting the convergence test up again.")
+        return conv_setup(poscar, resources)
+
+    # what the tasks that ran had, before any rewrite
+    previous_walltime = hpc.script_walltime(sub_path)
+    if resources is not None:
+        sub_path = write_conv_job(conv_path, resources)
+        if sub_path is None:
+            return False
+
+    points = conv_points.read_plan(conv_path)
+    indices = None
+    if points is not None:
+        # a run killed after VASP finished but before its result was written
+        # counts as finished
+        if conv_points.adopt_finished_runs(conv_path, points):
+            conv_points.write_csv(conv_path, points)
+        indices = conv_points.missing_indices(conv_path, points)
+        if not indices:
+            print("Every convergence point has finished - nothing to resubmit.")
+            return False
+        # a walltime typed in is used as given; otherwise it is sized from the
+        # finished points (read before their logs are set aside below)
+        if resources is None or getattr(resources, "auto", False):
+            _size_walltime(conv_path, sub_path, points, indices, previous_walltime)
+
+    moved = set_aside_failure_logs(conv_path)
+    if moved is not None:
+        say(f"Logs of the failed run moved to {moved}")
+    if indices is not None and len(indices) < len(points):
+        print(
+            f"Resubmitting {len(indices)} of {len(points)} points (array tasks "
+            f"{hpc.index_ranges(indices)}); the finished ones are kept."
+        )
+        return submit_conv_job(sub_path, indices)
+    if done:
+        say(
+            "Resubmitting - completed test folders are reused, so only the "
+            "outstanding (cutoff, k-mesh) points will run."
+        )
+    return submit_conv_job(sub_path)
 
 
 def export_convergence_summary(conv_path):

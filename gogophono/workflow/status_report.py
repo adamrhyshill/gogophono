@@ -9,8 +9,12 @@ workflow and summarises how far each has progressed through the pipeline:
 Nothing here writes or submits anything; it only inspects the files/folders each
 stage leaves behind:
 
-* ``0_convergence_test/convergence_test.csv`` -- one row per completed
-  ``(cutoff, k-mesh)`` test written by ``templates/python_jobs/run_conv.py``.
+* ``0_convergence_test/convergence_points.json`` -- the ``(cutoff, k-mesh)``
+  points of the test, each run as one array task by
+  ``templates/python_jobs/run_conv.py``; a finished point leaves
+  ``point_result.json`` in its folder (``convergence/conv_points.py``).
+  ``convergence_test.csv`` holds one row per finished point (a test set up
+  before points were planned has only the CSV).
 * ``0_convergence_test/{INCAR_CONV,KPOINTS_CONV}`` -- written once the
   convergence data have been processed and k-points/ENCUT selected.
 * ``1_structure_optimisation/POSCAR.Opt`` -- written by ``run_opt.py`` when the
@@ -28,12 +32,12 @@ entirely (they only provide a baseline energy for lattice-energy calculations)
 and just run an optimisation, living in ``Gas_mols/1_<mol>_optimisation``.
 """
 
-import math
 import os
 from pathlib import Path
 
 import gogophono.tools.vasp_parse as vp
 from gogophono.tools import supersede
+from gogophono.convergence import conv_points
 from gogophono.convergence.conv_process import get_conv_val
 from gogophono.io_menu.file_validation import (
     validate_conv_dir,
@@ -48,13 +52,6 @@ PHON_DIR_NAME = "2_phonopy_calcs"
 PHON3PY_DIR_NAME = "3_phono3py_calcs"
 GAS_DIR_NAME = "Gas_mols"
 CONV_CSV_NAME = "convergence_test.csv"
-
-# Parameter sweep constants mirrored from templates/python_jobs/run_conv.py so we
-# can report convergence as "completed / total tests". Keep in sync with that
-# script; if it can't be reproduced we fall back to "total unknown".
-_CUTOFF_STEP = 50.0
-_CUTOFF_MAX = 1000.0
-_KSPACING_MAX_MIN = (1.250, 0.100)
 
 
 # --- Failure detection -----------------------------------------------------
@@ -97,8 +94,8 @@ def _file_tail_lower(path, n_bytes=_FAILURE_SCAN_TAIL_BYTES):
     return data.decode("utf-8", errors="ignore").lower()
 
 
-def has_failure_signature(run_dir):
-    """True if any output file directly in ``run_dir`` carries a failure marker.
+def failure_logs(run_dir):
+    """The output files directly in ``run_dir`` that carry a failure marker.
 
     Only the top level of ``run_dir`` is scanned (not sub-run folders), so a
     driver's ``slurm-*.out`` / per-task ``*.out`` logs are inspected without
@@ -106,16 +103,22 @@ def has_failure_signature(run_dir):
     """
     run_dir = Path(run_dir)
     if not run_dir.is_dir():
-        return False
-    seen = set()
+        return []
+    found, seen = [], set()
     for pattern in _FAILURE_SCAN_GLOBS:
         for path in run_dir.glob(pattern):
             if path in seen or not path.is_file():
                 continue
             seen.add(path)
             if any(sig in _file_tail_lower(path) for sig in _FAILURE_SIGNATURES):
-                return True
-    return False
+                found.append(path)
+    return sorted(found)
+
+
+def has_failure_signature(run_dir):
+    """True if any output file directly in ``run_dir`` carries a failure marker
+    (see :func:`failure_logs`)."""
+    return bool(failure_logs(run_dir))
 
 
 def run_state(run_dir):
@@ -164,32 +167,17 @@ def _count_csv_rows(csv_path):
 
 def convergence_total(conv_dir):
     """Total number of ``(cutoff, k-mesh)`` tests a full convergence run performs
-    for the structure in ``conv_dir``. Mirrors ``run_conv.py``; returns ``None``
+    for the structure in ``conv_dir``: the planned points, or for a test set up
+    before points were planned, the points it would plan now. Returns ``None``
     if it cannot be determined (missing POSCAR/POTCAR, parse error, ...)."""
     conv_dir = Path(conv_dir)
-    poscar, potcar = conv_dir / "POSCAR", conv_dir / "POTCAR"
-    if not (poscar.is_file() and potcar.is_file()):
+    points = conv_points.read_plan(conv_dir)
+    if points is not None:
+        return len(points) or None
+    if not ((conv_dir / "POSCAR").is_file() and (conv_dir / "POTCAR").is_file()):
         return None
     try:
-        # run_conv.py uses the POTCAR's max ENMAX as the lowest cutoff to test,
-        # rounded up to a whole step, then steps up to _CUTOFF_MAX.
-        _, enmax = vp.get_default_cutoffs_from_potcar(str(potcar))
-        cutoff_min = _CUTOFF_STEP * math.ceil(enmax / _CUTOFF_STEP)
-        n_cutoffs = (
-            int(math.floor((_CUTOFF_MAX + 1.0e-5 - cutoff_min) / _CUTOFF_STEP)) + 1
-        )
-
-        b_v, b_norm = vp.get_reciprocal_lattice_vectors_from_poscar(str(poscar))
-        k_max, k_min = max(_KSPACING_MAX_MIN), min(_KSPACING_MAX_MIN)
-        kpt_meshes = vp.generate_kpoint_meshes(b_v, b_norm, k_max, k_min)
-        # run_conv.py skips meshes too coarse for the tetrahedron method
-        kpt_meshes, _ = vp.drop_tetrahedron_unsafe_meshes(
-            kpt_meshes, poscar, conv_dir / "INCAR"
-        )
-
-        # cutoffs are swept at the first k-mesh, then k-meshes at the first cutoff
-        n_tests = n_cutoffs + len(kpt_meshes) - 1
-        return n_tests if n_tests > 0 else None
+        return len(conv_points.plan_points(conv_dir)[0]) or None
     except Exception:
         return None
 
@@ -205,13 +193,21 @@ def convergence_status(conv_dir):
         # a derived structure reusing its parent's settings: nothing to run, so
         # it counts as done (0 of 0 tests)
         return (inherit.describe_inherited(record), 0, 0)
-    if not csv_path.is_file():
+    points = conv_points.read_plan(conv_dir)
+    if points is not None:
+        # an array of points: count their results (the CSV can lag behind
+        # when points finish together)
+        done = len(conv_points.finished_indices(conv_dir, points))
+    elif csv_path.is_file():
+        done = _count_csv_rows(csv_path)
+    else:
+        done = 0
+    if not done:
         # no results yet: either still queued, or died before writing any row
         if has_failure_signature(conv_dir):
             return ("FAILED (no convergence output written)", 0, None)
         return ("queued / no output yet", 0, None)
 
-    done = _count_csv_rows(csv_path)
     total = convergence_total(conv_dir)
     if total is not None and done >= total:
         return (f"COMPLETE ({done}/{total} tests)", done, total)

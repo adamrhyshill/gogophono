@@ -47,7 +47,14 @@ DEFAULT_RESOURCE_MODEL = {
     "walltime_base_min": 30,
     "walltime_per_atom_min": 0,  # 0 -> use default_walltime (no scaling)
     "max_walltime": None,
+    # each convergence point is its own array task, so it needs far less than a
+    # whole job's walltime; never more than the walltime above. Empty -> that.
+    "convergence_walltime": "12:00:00",
 }
+
+# the stages with a walltime of their own in the resource model: stage ->
+# resource-model key
+_STAGE_WALLTIME_KEYS = {"convergence": "convergence_walltime"}
 
 
 def _resource_model():
@@ -169,11 +176,32 @@ def _format_walltime(total_minutes):
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
-def estimate_walltime(n_atoms, model=None):
+def _stage_walltime(walltime, model, stage):
+    """``walltime`` lowered to ``stage``'s own walltime (e.g.
+    ``convergence_walltime``) when it has one that is shorter."""
+    key = _STAGE_WALLTIME_KEYS.get(stage)
+    own = model.get(key) if key else None
+    if not own:
+        return walltime
+    try:
+        if _walltime_to_minutes(str(own)) < _walltime_to_minutes(walltime):
+            return str(own)
+    except (ValueError, AttributeError):
+        pass
+    return walltime
+
+
+def estimate_walltime(n_atoms, model=None, stage=None):
     """Auto walltime: the configured default, or a linear estimate from the atom
     count (``walltime_base_min + n_atoms * walltime_per_atom_min``, capped at
-    ``max_walltime``) when ``walltime_per_atom_min`` is set."""
+    ``max_walltime``) when ``walltime_per_atom_min`` is set. A ``stage`` with a
+    walltime of its own (``convergence``) gets that when it is shorter."""
     model = model or _resource_model()
+    return _stage_walltime(_job_walltime(n_atoms, model), model, stage)
+
+
+def _job_walltime(n_atoms, model):
+    """:func:`estimate_walltime` for a job of no particular stage."""
     per_atom = float(model.get("walltime_per_atom_min", 0) or 0)
     if per_atom <= 0 or not n_atoms:
         return model.get("default_walltime", "1-00:00:00")
@@ -187,17 +215,38 @@ def estimate_walltime(n_atoms, model=None):
     return _format_walltime(minutes)
 
 
-def resolve_resources(resources, n_atoms):
+def auto_walltime_text(stage=None):
+    """What auto-configured jobs get as walltime under the current config, in
+    words: the default, or the per-atom rule when one is set; for a ``stage``
+    with a walltime of its own, that as the most."""
+    model = _resource_model()
+    default = model.get("default_walltime", "1-00:00:00")
+    per_atom = float(model.get("walltime_per_atom_min", 0) or 0)
+    key = _STAGE_WALLTIME_KEYS.get(stage)
+    own = model.get(key) if key else None
+    if per_atom <= 0:
+        return f"a walltime of {_stage_walltime(default, model, stage)}"
+    text = (
+        f"a walltime of {model.get('walltime_base_min', 30)} min + "
+        f"{per_atom:g} min per atom"
+    )
+    caps = [c for c in (model.get("max_walltime"), own) if c]
+    if caps:
+        text += f" (at most {min(caps, key=lambda c: _walltime_to_minutes(str(c)))})"
+    return text
+
+
+def resolve_resources(resources, n_atoms, stage=None):
     """Return concrete :class:`JobResources`.
 
     If ``resources`` was flagged ``auto``, size cores/nodes and choose a walltime
     from ``n_atoms`` (falling back to the minimum allocation when the count is
-    unknown).
+    unknown); ``stage`` as for :func:`estimate_walltime`.
     """
     if not getattr(resources, "auto", False):
         return resources
     model = _resource_model()
-    walltime = estimate_walltime(n_atoms, model)
+    walltime = estimate_walltime(n_atoms, model, stage)
     if n_atoms:
         cores, nodes = estimate_cores_nodes(n_atoms)
         say(
@@ -236,11 +285,12 @@ def resolve_single_node_resources(resources):
     return resources._replace(cores=cores, nodes=1, time=walltime, auto=False)
 
 
-def resolve_resources_for_poscar(resources, poscar_path):
+def resolve_resources_for_poscar(resources, poscar_path, stage=None):
     """Auto-size ``resources`` from a POSCAR's atom count when in auto mode.
 
     A no-op (returns ``resources`` unchanged) when not in auto mode, so it is
     safe to call unconditionally right before writing INCAR/job scripts.
+    ``stage`` as for :func:`estimate_walltime`.
     """
     if not getattr(resources, "auto", False):
         return resources
@@ -251,7 +301,7 @@ def resolve_resources_for_poscar(resources, poscar_path):
         n_atoms = vp.count_atoms(poscar_path)
     except Exception:
         n_atoms = None
-    return resolve_resources(resources, n_atoms)
+    return resolve_resources(resources, n_atoms, stage)
 
 
 def detect_python_environment():
@@ -712,8 +762,225 @@ source deactivate
     return None
 
 
-def submit_job(job_path):
-    """Submit a job script from its own folder. Returns True when it was queued."""
+_WALLTIME_DIRECTIVE = re.compile(
+    r"^#(?:SBATCH\s+(?:--time[= ]|-t\s+)|\$\s+-l\s+h_rt=)\s*(\S+)", re.MULTILINE
+)
+
+
+def walltime_minutes(walltime):
+    """A ``D-HH:MM:SS`` / ``HH:MM:SS`` walltime in minutes."""
+    return _walltime_to_minutes(str(walltime))
+
+
+def format_walltime(minutes):
+    """Minutes as a walltime: ``HH:MM:SS``, or ``D-HH:MM:SS`` from a day."""
+    return _format_walltime(minutes)
+
+
+def set_script_walltime(script_path, walltime):
+    """Rewrite the walltime directive of a job script in place.
+
+    SGE's ``h_rt`` gets the value as hours (see :func:`walltime_to_hms`).
+    Returns False when the script has no walltime directive to change.
+    """
+    path = Path(script_path)
+    text = path.read_text()
+    match = _WALLTIME_DIRECTIVE.search(text)
+    if match is None:
+        return False
+    value = walltime_to_hms(walltime) if "h_rt" in match.group(0) else walltime
+    path.write_text(text[: match.start(1)] + value + text[match.end(1):])
+    return True
+
+
+def script_walltime(script_path):
+    """The walltime a job script asks for (as written in it), or None."""
+    try:
+        text = Path(script_path).read_text(errors="replace")
+    except OSError:
+        return None
+    match = _WALLTIME_DIRECTIVE.search(text)
+    return match.group(1) if match else None
+
+
+def _queue_key(folder):
+    """How a job folder is matched against the queue: its real absolute path."""
+    return os.path.normcase(os.path.realpath(os.path.abspath(folder)))
+
+
+def _scheduler():
+    """The configured scheduler type; SLURM when it cannot be read."""
+    try:
+        return (get_config() or {}).get("type", "SLURM")
+    except Exception:
+        return "SLURM"
+
+
+def _user():
+    import getpass
+
+    try:
+        return getpass.getuser()
+    except Exception:
+        return None
+
+
+# squeue fields read by queue_rows, "|"-separated (job names cannot hold "|"
+# in a gogophono script); %Z, the working directory, is not truncated when no
+# width is given
+_SQUEUE_FIELDS = ("id", "name", "state", "elapsed", "limit", "reason", "folder")
+_SQUEUE_FORMAT = "%i|%j|%T|%M|%l|%R|%Z"
+
+
+def queue_rows():
+    """The user's SLURM jobs, as dicts (see ``_SQUEUE_FIELDS``), or None.
+
+    Pending, running and completing jobs are all listed; a pending job array
+    is one row. None means the queue could not be read - another scheduler,
+    or squeue missing or failing - not that it is empty.
+    """
+    user = _user()
+    if _scheduler() != "SLURM" or not user:
+        return None
+    try:
+        result = sp.run(
+            ["squeue", "-h", "-u", user, "-o", _SQUEUE_FORMAT],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, sp.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    rows = []
+    for line in result.stdout.splitlines():
+        parts = line.strip().split("|", len(_SQUEUE_FIELDS) - 1)
+        if len(parts) == len(_SQUEUE_FIELDS) and parts[0]:
+            rows.append(dict(zip(_SQUEUE_FIELDS, (x.strip() for x in parts))))
+    return rows
+
+
+def queued_jobs():
+    """The user's jobs in the queue, as ``{job folder: [job ids]}``.
+
+    A job's folder is the one it was submitted from, which for every gogophono
+    job (see :func:`submit_job`) is the folder holding its job script. Only
+    SLURM can be asked; None means the queue is unknown, not empty (see
+    :func:`queue_rows`).
+    """
+    rows = queue_rows()
+    if rows is None:
+        return None
+    jobs = {}
+    for row in rows:
+        if row["folder"]:
+            jobs.setdefault(_queue_key(row["folder"]), []).append(row["id"])
+    return jobs
+
+
+def jobs_in(folder, queue):
+    """The job ids from :func:`queued_jobs` running from ``folder`` ([] when
+    none, or when the queue is unknown)."""
+    if not queue:
+        return []
+    return queue.get(_queue_key(folder), [])
+
+
+def _short_folder(folder, parts=3):
+    """The last few parts of a job folder - enough to name the structure and
+    stage (``SnSe_pnma/0_convergence_test``) without the long common prefix."""
+    tail = Path(folder).parts[-parts:]
+    return str(Path(*tail)) if tail else folder
+
+
+def show_queue():
+    """Print the user's jobs in the queue, without leaving the program.
+
+    SLURM jobs are shown as a table with each job's folder; on SGE the output
+    of ``qstat -u <user>`` is shown as it is. Returns False when the queue
+    could not be read.
+    """
+    scheduler = _scheduler()
+    if scheduler == "SGE":
+        user = _user()
+        try:
+            result = sp.run(
+                ["qstat", "-u", user or "*"],
+                capture_output=True, text=True, timeout=30,
+            )
+        except (OSError, sp.SubprocessError) as exc:
+            print(f"Could not read the queue ('qstat' failed: {exc}).")
+            return False
+        text = result.stdout.strip()
+        print(text or "No jobs in the queue.")
+        return result.returncode == 0
+
+    rows = queue_rows()
+    if rows is None:
+        print(
+            "Could not read the queue: 'squeue' is not available here (the queue "
+            "can only be read on the cluster's login node)."
+        )
+        return False
+    if not rows:
+        print("No jobs in the queue.")
+        return True
+    heads = {"id": "job", "name": "name", "state": "state", "elapsed": "time",
+             "limit": "limit", "reason": "reason / node", "folder": "folder"}
+    shown = [dict(r, folder=_short_folder(r["folder"])) for r in rows]
+    cols = list(_SQUEUE_FIELDS)
+    widths = {c: max(len(heads[c]), *(len(r[c]) for r in shown)) for c in cols}
+    print("  " + "  ".join(f"{heads[c]:<{widths[c]}}" for c in cols).rstrip())
+    for r in shown:
+        print("  " + "  ".join(f"{r[c]:<{widths[c]}}" for c in cols).rstrip())
+    states = {}
+    for r in rows:
+        states[r["state"].lower()] = states.get(r["state"].lower(), 0) + 1
+    tally = ", ".join(f"{n} {state}" for state, n in sorted(states.items()))
+    print(f"\n  {len(rows)} job(s): {tally}")
+    return True
+
+
+def index_ranges(indices):
+    """Sorted array indices as SLURM ranges: [1, 2, 3, 7, 9, 10] -> '1-3,7,9-10'."""
+    parts, run = [], []
+    for i in sorted(set(indices)):
+        if run and i == run[-1] + 1:
+            run.append(i)
+            continue
+        if run:
+            parts.append(str(run[0]) if len(run) == 1 else f"{run[0]}-{run[-1]}")
+        run = [i]
+    if run:
+        parts.append(str(run[0]) if len(run) == 1 else f"{run[0]}-{run[-1]}")
+    return ",".join(parts)
+
+
+def array_override_args(indices, throttle=None):
+    """Submit-command options that run only array tasks ``indices`` of a job
+    array script, overriding the range its header asks for.
+
+    SLURM takes any list (``--array=3,7-9%K``). SGE's ``-t`` takes one range, so
+    there the span from the first to the last index is run; the tasks in it
+    that already finished find their result and stop at once.
+    """
+    indices = sorted(set(int(i) for i in indices))
+    if not indices:
+        return []
+    if _scheduler() == "SGE":
+        return ["-t", f"{indices[0]}-{indices[-1]}"]
+    spec = index_ranges(indices)
+    if throttle and throttle > 0 and len(indices) > throttle:
+        spec += f"%{throttle}"
+    return [f"--array={spec}"]
+
+
+def submit_job(job_path, extra_args=()):
+    """Submit a job script from its own folder. Returns True when it was queued.
+
+    ``extra_args`` are options put before the script name on the submit
+    command line, where they override the script's own directives (e.g.
+    :func:`array_override_args`).
+    """
     # absolute path to job folder
     abs_path = Path(job_path).parent.absolute()
     # sbatch must run from the job folder so relative paths in the SLURM script
@@ -734,7 +1001,8 @@ def submit_job(job_path):
     submit_cmd = "qsub" if scheduler == "SGE" else "sbatch"
     try:
         result = sp.run(
-            [submit_cmd, job_name], check=True, capture_output=True, text=True
+            [submit_cmd, *extra_args, job_name],
+            check=True, capture_output=True, text=True,
         )
         # Always report a queued job (via print, not say) so the user gets
         # confirmation even in the default silent mode. submit_job is the single

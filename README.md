@@ -258,6 +258,55 @@ along with its folder if it has already been converted) and asks before making
 them. Structures that are already set up are never renamed, because their jobs
 use the old paths. A new name that would itself clash is left for you to choose.
 
+Each convergence test is a job array: its (cutoff, k-mesh) points are listed
+in `convergence_points.json` when the test is set up, and each point runs as
+its own array task (at most 10 at once per test). The walltime you give is for
+one point, not the whole sweep. A short walltime lets the scheduler fit the
+tasks into gaps in the queue (backfill), so they usually start sooner than a
+single multi-day job would. Auto-configured, each point gets
+`resources.convergence_walltime` from `workflow_config.yaml` (12 hours unless
+set; never more than the walltime other jobs get, and empty to use that). A finished point writes `point_result.json` in its
+folder, and `convergence_test.csv` is rebuilt from those, in sweep order, as
+points finish. One failed point does not stop the others.
+
+A structure that already has a `0_convergence_test` is not set up again, so
+re-running **Set up & submit** only picks up new structures. To restart tests
+that failed, were stopped, were never queued, or whose setup broke before the
+job script was written, use **Batch convergence → Resubmit failed, stopped or
+never-started convergence tests** (Set up & submit also offers it when it finds
+nothing new). It lists each unfinished test with its status and the time since
+its last output, and resubmits the ones you pick. You can keep the existing job
+scripts or rewrite them with new cores, walltime and nodes; it shows the
+walltime the scripts ask for beside the one `workflow_config.yaml` now gives.
+For example, if the queue wait is too long for the default walltime, cancel
+the jobs, lower `default_walltime` in the file, then resubmit, rewrite and
+auto-configure. gogophono reads the file again when it changes, so there is no
+need to restart it. Only the (cutoff, k-mesh) points that have not finished are
+resubmitted (e.g. `--array=2,5-6`). A test set up before points ran as an array
+still runs every point in one job if its script is kept; rewritten, it becomes
+an array and its finished points are kept.
+
+When some of a test's points have finished, its walltime on resubmission is
+sized from their run times, so it asks for no more than it needs and waits
+less in the queue. Each point still to run is scaled by cost (ENCUT^1.5 ×
+irreducible k-points) from the finished point nearest below it, and never
+predicted longer than a costlier point that already finished. The longest
+prediction is then doubled, 10 minutes are added for start-up, and the result
+is rounded up to 15 minutes, with at least 30. A point whose SLURM log says it
+ran out of time gets at least twice the walltime it had. The walltime is never
+more than other jobs get. This applies to kept and auto-configured scripts; a
+walltime you type in is used as given, and the new walltime is printed with
+the point it was scaled from. The logs of a failed run are moved to `failed_logs/<date-time>/`
+so the progress report judges the new run by its own output. On SLURM the queue
+is read with `squeue`, and a test with a job still pending or running is left
+alone. Elsewhere, or where `squeue` cannot be run, check that a test is not
+still in the queue before you resubmit it.
+
+To see your jobs in the queue without leaving gogophono, type **`j`** in any
+menu. On SLURM it lists each job's id, name, state, run time, time limit,
+reason or node, and the folder it runs in. On SGE it shows `qstat -u <you>`.
+Press Enter to return to the menu, which is drawn again on a clear screen.
+
 ### Symmetry, cell choice and magnetic order
 
 Before its first calculation, every structure is symmetrised with spglib (the
