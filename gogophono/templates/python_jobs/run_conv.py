@@ -1,237 +1,153 @@
-# adapted version of Conv.py
+# Convergence test driver: VASP single points over a (cutoff, k-mesh) sweep.
+#
+# The points are planned when the test is set up and listed in
+# convergence_points.json (gogophono/convergence/conv_points.py). Submitted as a
+# job array, each task runs one point, chosen by its array index; run outside an
+# array (no SLURM_ARRAY_TASK_ID / SGE_TASK_ID) it runs every point in turn.
+#
+#   python run_conv.py [n_cores]
+#
+# n_cores is the MPI rank count for VASP (absent on systems whose launcher works
+# it out, e.g. srun on ARCHER). A point that already has a result is skipped, so
+# resubmitting only repeats the points that did not finish. Every point rewrites
+# convergence_test.csv from the finished points, in plan order.
 import os
-import sys
 import shutil
-import csv
-import math
+import sys
 import time
-import numpy as np
-import gogophono.tools.vasp_parse as vp
+
+from gogophono.convergence import conv_points as cp
 from gogophono.io_menu.config import config
 
-# Default values.
-input_files_dir = None
 
-cutoff_min_max = None
-cutoff_step = None
+def parse_cores(argv):
+    """The core count from the command line, or None."""
+    for arg in argv[1:]:
+        if arg.isdigit():
+            return arg
+    return None
 
-kspacing_max_min = (1.250, 0.100)
 
-if len(sys.argv) > 1:
-    vasp_binaries = {
-        "gam": (
-            f'{config["software"]["vasp_gam"]["executable_cmd"]} {sys.argv[1]} {config["software"]["vasp_gam"]["executable_name"]}'
-        ),
-        "std": (
-            f'{config["software"]["vasp_std"]["executable_cmd"]} {sys.argv[1]} {config["software"]["vasp_std"]["executable_name"]}'
-        ),
-    }
-else:
-    vasp_binaries = {
-        "gam": (
-            f'{config["software"]["vasp_gam"]["executable_cmd"]} {config["software"]["vasp_gam"]["executable_name"]}'
-        ),
-        "std": (
-            f'{config["software"]["vasp_std"]["executable_cmd"]} {config["software"]["vasp_std"]["executable_name"]}'
-        ),
-    }
+def vasp_command(build, cores):
+    software = config["software"][f"vasp_{build}"]
+    parts = [software.get("executable_cmd", ""), cores, software["executable_name"]]
+    return " ".join(p for p in parts if p)
 
-# Default values.
 
-default_cutoff_max = 1000.0
-default_cutoff_step = 50.0
+CORES = parse_cores(sys.argv)
+VASP = {build: vasp_command(build, CORES) for build in ("std", "gam")}
 
-default_kspacing_max = 0.50
-default_kspacing_min = 0.05
+
+def prepare(point):
+    """Write the point's inputs: the test's POSCAR, POTCAR and INCAR plus its
+    ENCUT and KPOINTS. Rewritten on every run, so a job script rewritten with
+    new resources runs with the INCAR's new NCORE."""
+    run = point["dir"]
+    os.makedirs(run, exist_ok=True)
+    for name in "POSCAR", "POTCAR":
+        shutil.copy(name, os.path.join(run, name))
+    with open("INCAR", "r") as source:
+        incar = source.read()
+    with open(os.path.join(run, "INCAR"), "w") as target:
+        target.write(incar.rstrip("\n") + "\n")
+        target.write("! Added by run_conv.py\n\n")
+        target.write("ENCUT = {0:.3f}\n".format(point["cutoff"]))
+    n1, n2, n3 = point["kmesh"]
+    with open(os.path.join(run, "KPOINTS"), "w") as target:
+        target.write("Automatic {0}x{1}x{2}\n0\nGamma\n".format(n1, n2, n3))
+        target.write("  {0} {1} {2}\n".format(n1, n2, n3))
+
+
+def record(point):
+    """The point's result, recorded from its run; None if it has not finished.
+    A finished run that cannot be read counts as not finished, and says why."""
+    try:
+        return cp.record_result(".", point)
+    except Exception as exc:
+        print("{0}: could not read the run ({1}).".format(point["dir"], exc))
+        return None
+
+
+def run_point(point, label):
+    """Run one point. Returns True when it has a result."""
+    run = point["dir"]
+    if cp.point_result(".", point) is not None:
+        print("{0} {1}: already finished - skipped.".format(label, run))
+        return True
+    # a run that finished but was stopped before its result was written
+    if record(point) is not None:
+        print("{0} {1}: finished earlier - result recorded.".format(label, run))
+        cp.write_csv(".")
+        return True
+
+    prepare(point)
+    command = VASP["gam" if point["kmesh"] == [1, 1, 1] else "std"]
+    os.chdir(run)
+    # 2>&1: MPI launch errors go to stderr; keep them in the .out file so a
+    # failure report quotes the real reason
+    os.system('{0} > "../{1}.out" 2>&1'.format(command, run))
+    time.sleep(10)
+    os.chdir("..")
+
+    result = record(point)
+    if result is None:
+        # quote the end of VASP's own output: that is where the real reason
+        # (e.g. "Tetrahedron method fails for NKPT<4") is printed
+        tail = ""
+        out_path = "{0}.out".format(run)
+        if os.path.isfile(out_path):
+            with open(out_path, "r", errors="replace") as reader:
+                tail = "".join(reader.readlines()[-15:])
+        print(
+            "Error: job failed - VASP run {0} did not finish (no complete "
+            "OUTCAR). Last lines of {1}:\n{2}".format(run, out_path, tail)
+        )
+        return False
+
+    cp.write_csv(".")
+    print("{0} {1}: completed in {2:.2f} s".format(label, run, result["t [s]"]))
+    return True
+
 
 if __name__ == "__main__":
-    if input_files_dir == None:
-        input_files_dir = "./"
-
-    k_spacing_max, k_spacing_min = None, None
-
-    if kspacing_max_min != None:
-        k_spacing_max, k_spacing_min = max(kspacing_max_min), min(kspacing_max_min)
-    else:
-        k_spacing_max = default_kspacing_max
-        k_spacing_min = default_kspacing_min
-
-    cutoff_step = cutoff_step if cutoff_step is not None else default_cutoff_step
-
-    cutoff_min, cutoff_max = None, None
-
-    if cutoff_min_max != None:
-        cutoff_min, cutoff_max = min(cutoff_min_max), max(cutoff_min_max)
-    else:
-        _, cutoff_min = vp.get_default_cutoffs_from_potcar(
-            os.path.join(input_files_dir, r"POTCAR")
-        )
-
-        cutoff_min = cutoff_step * math.ceil(cutoff_min / cutoff_step)
-
-        cutoff_max = default_cutoff_max
-
-    # Obtain range of plane-wave cutoffs to test.
-
-    cutoffs = np.arange(cutoff_min, cutoff_max + 1.0e-5, cutoff_step)
-
-    # Obtain list of k-point meshes to test.
-
-    b_v, b_norm = vp.get_reciprocal_lattice_vectors_from_poscar(
-        os.path.join(input_files_dir, r"POSCAR")
-    )
-
-    kpt_meshes = vp.generate_kpoint_meshes(b_v, b_norm, k_spacing_max, k_spacing_min)
-
-    # With ISMEAR = -5 VASP aborts on meshes with fewer than 4 irreducible
-    # k-points, so skip those; the cutoff sweep then runs on the first usable one.
-    kpt_meshes, too_coarse = vp.drop_tetrahedron_unsafe_meshes(
-        kpt_meshes,
-        os.path.join(input_files_dir, r"POSCAR"),
-        os.path.join(input_files_dir, r"INCAR"),
-    )
-    for n1, n2, n3, _ in too_coarse:
+    for name in "INCAR", "POSCAR", "POTCAR":
+        if not os.path.isfile(name):
+            print("Error: job failed - required file '{0}' not found.".format(name))
+            sys.exit(1)
+    points = cp.read_plan(".")
+    if not points:
         print(
-            f"Skipping {n1}x{n2}x{n3} k-mesh: fewer than "
-            f"{vp.TETRAHEDRON_MIN_KPOINTS} irreducible k-points, which the "
-            "tetrahedron method (ISMEAR = -5) cannot run."
+            "Error: job failed - no {0} here. Set the convergence test up "
+            "again.".format(cp.PLAN_NAME)
         )
-    if not kpt_meshes:
-        raise Exception("Error: no k-point mesh to test after filtering.")
+        sys.exit(1)
+    total = len(points)
 
-    # Prepare and run tests.
-
-    n1, n2, n3, rho = kpt_meshes[0]
-
-    tests = [(cutoff, (n1, n2, n3), rho) for cutoff in cutoffs]
-
-    for n1, n2, n3, rho in kpt_meshes[1:]:
-        tests.append((cutoffs[0], (n1, n2, n3), rho))
-
-    with open(r"convergence_test.csv", "w") as output_writer:
-        output_writer_csv = csv.writer(
-            output_writer, delimiter=",", quotechar='"', quoting=csv.QUOTE_ALL
-        )
-
-        output_writer_csv.writerow(
-            [
-                "Cutoff [eV]",
-                "nk_1",
-                "nk_2",
-                "nk_3",
-                "n_k,red",
-                "n_k",
-                r"\rho_k [A^-3]",
-                "E_0 [eV]",
-                "p_ext [kbar]",
-                "# SCF",
-                "t [s]",
-            ]
-        )
-
-    for i, (cutoff, (n1, n2, n3), rho) in enumerate(tests):
-        dir_name = r"{0:0>7.2f}eV_{1:0>2}x{2:0>2}x{3:0>2}".format(cutoff, n1, n2, n3)
-
-        if not os.path.isdir(dir_name):
-            os.mkdir(dir_name)
-
-            for input_file in r"POSCAR", r"POTCAR":
-                shutil.copy(
-                    os.path.join(input_files_dir, input_file),
-                    os.path.join(dir_name, input_file),
-                )
-
-            with open(os.path.join(dir_name, "INCAR"), "w") as output_writer:
-                with open(os.path.join(input_files_dir, r"INCAR"), "r") as input_reader:
-                    for line in input_reader:
-                        output_writer.write(line)
-
-                output_writer.write("! Added by run_conv.py\n")
-                output_writer.write("\n")
-
-                output_writer.write("ENCUT = {0:.3f}\n".format(cutoff))
-
-            with open(os.path.join(dir_name, "KPOINTS"), "w") as output_writer:
-                output_writer.write("Automatic {0}x{1}x{2}\n".format(n1, n2, n3))
-
-                output_writer.write("0\n")
-                output_writer.write("Gamma\n")
-
-                output_writer.write("  {0} {1} {2}\n".format(n1, n2, n3))
-
-        result = None
-
-        os.chdir(dir_name)
-
-        if os.path.isfile(r"OUTCAR"):
-            result = vp.read_outcar(r"OUTCAR")
-
-        if result is None:
-            vasp_command = vasp_binaries["std"]
-
-            if n1 == n2 == n3 == 1:
-                vasp_command = vasp_binaries["gam"]
-
-            # 2>&1: MPI launch errors go to stderr; keep them in the .out file
-            # so a failure report quotes the real reason
-            os.system('{0} > "../{1}.out" 2>&1'.format(vasp_command, dir_name))
-            time.sleep(10)
-
-            result = vp.read_outcar(r"OUTCAR")
-
-        os.chdir("..")
-
-        # Hack for MKL bug on Thomas.
-
-        if result is None:
-            # quote the end of VASP's own output: that is where the real reason
-            # (e.g. "Tetrahedron method fails for NKPT<4") is printed
-            out_path = f"{dir_name}.out"
-            tail = ""
-            if os.path.isfile(out_path):
-                with open(out_path, "r", errors="replace") as out_reader:
-                    tail = "".join(out_reader.readlines()[-15:])
-            raise Exception(
-                f"Error: VASP run {dir_name} did not finish (no complete OUTCAR). "
-                f"Last lines of {out_path}:\n{tail}"
-            )
-
-        if result is not None:
-            n_kpt_red, n_kpt, _ = vp.read_ibzkpt(os.path.join(dir_name, r"IBZKPT"))
-
-            assert n_kpt == n1 * n2 * n3
-
-            p_ext, t_elapsed = result
-
-            total_energies, scf_step_counts = vp.read_oszicar(
-                os.path.join(dir_name, r"OSZICAR")
-            )
-
-            with open(r"convergence_test.csv", "a") as output_writer:
-                output_writer_csv = csv.writer(
-                    output_writer, delimiter=",", quotechar='"', quoting=csv.QUOTE_ALL
-                )
-
-                output_writer_csv.writerow(
-                    [
-                        cutoff,
-                        n1,
-                        n2,
-                        n3,
-                        n_kpt_red,
-                        n_kpt,
-                        rho,
-                        total_energies[-1],
-                        p_ext,
-                        scf_step_counts[-1],
-                        t_elapsed,
-                    ]
-                )
-
+    task_id = os.environ.get("SLURM_ARRAY_TASK_ID") or os.environ.get("SGE_TASK_ID")
+    if task_id is not None and task_id.isdigit():
+        index = int(task_id)
+        point = next((p for p in points if p["index"] == index), None)
+        if point is None:
             print(
-                "[{0:0>2}/{1:0>2}] {2}: Completed in {3:.2f} s".format(
-                    i + 1, len(tests), dir_name, t_elapsed
-                )
+                "Error: job failed - array task {0} is not one of the {1} "
+                "points.".format(index, total)
             )
-        else:
-            print("[{0:0>2}/{1:0>2}] {2}: Failed!".format(i + 1, len(tests), dir_name))
+            sys.exit(1)
+        sys.exit(0 if run_point(point, "[{0}/{1}]".format(index, total)) else 1)
+
+    # not an array task: every point in turn. The points are independent, so a
+    # failed one does not stop the rest.
+    failed = [
+        p["dir"]
+        for p in points
+        if not run_point(p, "[{0}/{1}]".format(p["index"], total))
+    ]
+    if failed:
+        print(
+            "Error: job failed - {0} of {1} points did not finish: {2}".format(
+                len(failed), total, ", ".join(failed)
+            )
+        )
+        sys.exit(1)
+    print("All {0} convergence points complete.".format(total))
+    sys.exit(0)

@@ -91,6 +91,9 @@ def ask(message="", completer=None):
     ``completer`` is a prompt_toolkit completer (e.g. for file paths).
     """
     global _use_toolkit
+    # a question ends the screen clear_screen started recording, and the
+    # prompt must see the real stdout
+    _stop_recording()
     if _toolkit_available():
         from prompt_toolkit import PromptSession
 
@@ -126,9 +129,68 @@ def pause():
 
 # ----------------------------------------------------------------- menu screens
 
-def clear_screen():
+def _clear():
     # "cls" on Windows, "clear" on macOS/Linux
     os.system("cls" if os.name == "nt" else "clear")
+
+
+class _ScreenRecorder:
+    """Passes writes to the real stdout and keeps a copy of them."""
+
+    # a screen longer than this is no menu; stop keeping it
+    LIMIT = 50000
+
+    def __init__(self, real):
+        self.real = real
+        self.parts = []
+        self.size = 0
+
+    def write(self, text):
+        if self.size <= self.LIMIT:
+            self.parts.append(text)
+            self.size += len(text)
+        return self.real.write(text)
+
+    def flush(self):
+        return self.real.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+# what clear_screen recorded of the last screen, kept once the next question
+# ends the recording, with the title of the menu drawn on it: the menu
+# menu_choice redraws after a global key
+_recorder = None
+_last_screen = None
+
+
+def _stop_recording():
+    """Stop recording the screen; keep what was recorded for a redraw."""
+    global _recorder, _last_screen
+    if _recorder is None:
+        return
+    if sys.stdout is _recorder:
+        sys.stdout = _recorder.real
+    if _recorder.size <= _ScreenRecorder.LIMIT:
+        _last_screen = (_menu["title"], "".join(_recorder.parts))
+    _recorder = None
+
+
+def clear_screen(record=True):
+    """Clear the terminal and print the banner.
+
+    What is printed from here to the next question (a menu, drawn by its loop)
+    is recorded, so :func:`menu_choice` can draw the menu again after a global
+    key's output.
+    """
+    global _recorder, _last_screen
+    _stop_recording()
+    _last_screen = None
+    _clear()
+    if record:
+        _recorder = _ScreenRecorder(sys.stdout)
+        sys.stdout = _recorder
     tprint("GoGoPhono", font="small")
 
 
@@ -185,25 +247,37 @@ def menu_choice(message, back="q"):
     Esc just redraws. Ctrl+C (:class:`Quit`) always propagates, to quit.
 
     A global key (:func:`register_global_key`) that the menu does not use runs
-    its action below the menu, which stays on screen, and the question is
-    asked again.
+    its action below the menu; once its output is read (Enter), the menu is
+    drawn again on a clear screen and the question asked again, so repeated
+    uses never pile up below it.
     """
     while True:
         try:
             choice = ask(message).strip().lower()
         except Cancelled:
             return "" if back is None else back
+        # the menu as drawn, recorded by clear_screen and kept by ask (only
+        # if it is this menu's screen)
+        screen = None
+        if _last_screen is not None and _last_screen[0] == _menu["title"]:
+            screen = _last_screen[1]
         action = _global_keys.get(choice)
         if action is None or choice in _menu["items"] or choice == back:
             break
         print()
         try:
             action()
+            print()
+            ask("Press Enter to return to the menu...")
         except Cancelled:
             pass
+        if screen is not None:
+            _clear()
+            sys.stdout.write(screen)
+            sys.stdout.flush()
     label = _menu["items"].get(choice)
     if label is not None and choice != back:
-        clear_screen()
+        clear_screen(record=False)
         print(f"\n--- {_menu['title']} > {label} ---")
         print(f"({CANCEL_HINT})\n")
     return choice

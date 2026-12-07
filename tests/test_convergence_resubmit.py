@@ -1,6 +1,7 @@
 """Tests for resubmitting convergence tests that failed, stopped or never ran."""
 
 import json
+import sys
 import shutil
 import tempfile
 import unittest
@@ -106,7 +107,8 @@ class ResubmitConvergenceTests(unittest.TestCase):
         with mock.patch("builtins.print"):
             self.assertTrue(conv_process.resume_convergence(conv))
 
-        self.submit.assert_called_once_with(conv / SCRIPT)
+        # a test set up before points were planned: its script is sent whole
+        self.submit.assert_called_once_with(conv / SCRIPT, ())
         self.assertFalse((conv / "slurm-1.out").exists())
         moved = list((conv / conv_process.FAILED_LOGS_DIR_NAME).glob("*/slurm-1.out"))
         self.assertEqual(len(moved), 1)
@@ -119,13 +121,25 @@ class ResubmitConvergenceTests(unittest.TestCase):
     def test_new_resources_rewrite_the_job_script(self):
         conv = self._conv("stopped")
         resources = hpc.JobResources(8, "2-0", 2, auto=False)
+        points = [
+            {"index": i, "dir": f"p{i}", "cutoff": 400.0 + 50 * i,
+             "kmesh": [2, 2, 2], "rho": 1.0}
+            for i in (1, 2, 3)
+        ]
 
         with mock.patch.object(
             hpc, "write_job_script", return_value="new script"
-        ) as write, mock.patch("builtins.print"):
+        ) as write, mock.patch.object(
+            conv_process.conv_points, "plan_points", return_value=(points, [])
+        ), mock.patch("builtins.print"):
             self.assertTrue(conv_process.resume_convergence(conv, resources))
 
-        write.assert_called_once_with("run_conv.py", "VASP_conv", 8, "2-0", 2)
+        # rewritten as an array, one task per point
+        write.assert_called_once_with(
+            "run_conv.py", "VASP_conv", 8, "2-0", 2,
+            array_size=3, array_throttle=conv_process.CONV_ARRAY_MAX_CONCURRENT,
+        )
+        self.assertTrue((conv / "run_conv.py").is_file())
         self.assertEqual((conv / SCRIPT).read_text(), "new script")
         self.submit.assert_called_once()
 
@@ -340,8 +354,51 @@ class GlobalKeyTests(unittest.TestCase):
         action = mock.Mock()
         self.prompts.register_global_key("j", action)
 
-        self.assertEqual(self._choose(["j", "1"]), "1")
+        # j, Enter once its output is read, then the menu's own option
+        self.assertEqual(self._choose(["j", "", "1"]), "1")
         action.assert_called_once()
+
+    def test_menu_is_drawn_again_after_each_use_of_the_key(self):
+        import io
+
+        prompts = self.prompts
+        prompts.register_global_key("j", lambda: print("QUEUE TABLE"))
+        answers = iter(["j", "", "j", "", "1"])
+        clears = []
+
+        def ask(message=""):
+            prompts._stop_recording()  # as the real ask does
+            return next(answers)
+
+        out = io.StringIO()
+        with mock.patch.object(prompts, "ask", side_effect=ask),                 mock.patch.object(prompts, "_clear", side_effect=lambda: clears.append(out.tell())),                 mock.patch.object(prompts, "tprint", lambda *a, **k: print("BANNER")),                 mock.patch.object(sys, "stdout", out):
+            # a menu loop: clear, draw, ask
+            prompts.clear_screen()
+            prompts.menu_title("Test menu")
+            prompts.item("1. First")
+            self.assertEqual(prompts.menu_choice("Choose: "), "1")
+        text = out.getvalue()
+
+        # cleared before the first draw, after each queue display, and once
+        # the option is chosen
+        self.assertEqual(len(clears), 4)
+        # each redraw is the whole menu, banner included, and nothing else
+        after_second = text[clears[2]:clears[3]]
+        first_draw = text[:text.index("\nQUEUE TABLE")]
+        self.assertEqual(after_second, first_draw)
+        self.assertIn("1. First", after_second)
+        self.assertNotIn("QUEUE TABLE", after_second)
+        self.assertEqual(text.count("QUEUE TABLE"), 2)
+        # recording stopped: stdout is the real one again
+        self.assertNotIsInstance(sys.stdout, prompts._ScreenRecorder)
+
+    def test_another_menus_screen_is_never_redrawn(self):
+        prompts = self.prompts
+        prompts._last_screen = ("Some other menu", "OTHER MENU")
+        prompts.register_global_key("j", mock.Mock())
+        with mock.patch.object(prompts, "ask", side_effect=["j", "", "1"]),                 mock.patch.object(prompts, "_clear") as clear,                 mock.patch.object(prompts, "clear_screen"),                 mock.patch("builtins.print"):
+            self.assertEqual(prompts.menu_choice("Choose: "), "1")
+        clear.assert_not_called()
 
     def test_a_menu_that_uses_the_key_keeps_it(self):
         action = mock.Mock()

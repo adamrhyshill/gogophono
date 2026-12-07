@@ -11,6 +11,7 @@ from gogophono.io_menu.output import say
 from gogophono.io_menu.mode import get_struct_mode
 from gogophono.tools.mode_detect import resolve_auto_mode
 from gogophono.tools import submission
+from gogophono.convergence import conv_points
 import pandas as pd
 import subprocess as sp
 from importlib_resources import files
@@ -19,6 +20,10 @@ CONV_SCRIPT_NAME = "convergence_python_VASP.sub"
 # where the logs of a failed run are moved when the test is resubmitted, so the
 # progress report judges the new run by its own output
 FAILED_LOGS_DIR_NAME = "failed_logs"
+# Cap on how many of one test's (cutoff, k-mesh) points run at once. Each point
+# gets the test's full core request, so a batch of structures would otherwise
+# put every point of every test in the queue's running set together.
+CONV_ARRAY_MAX_CONCURRENT = 10
 
 
 def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
@@ -40,8 +45,6 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
     struct_mode = get_struct_mode()
     # template directory for scripts to copy
     template_dir = get_template_dir()
-    job_template_dir = files("gogophono") / "templates" / "job_scripts"
-    python_template_dir = files("gogophono") / "templates" / "python_jobs"
 
     parent_folder = Path(poscar_path).parent
     # make convergence folder
@@ -61,9 +64,6 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
         print(f"Unknown struct_mode '{struct_mode}'. Expected 'mol' or 'mat'.")
         return False
     shutil.copy(incar_path, conv_folder_path / "INCAR")
-    # copy python script
-    conv_python_path = Path(python_template_dir / "run_conv.py")
-    shutil.copy(conv_python_path, conv_folder_path)
 
     # check if folder contains POSCAR, POTCAR
     if vp.check_poscar(new_poscar_path):
@@ -107,11 +107,36 @@ def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
 def write_conv_job(conv_folder_path, resources):
     """Write the convergence job script in ``conv_folder_path`` for ``resources``.
 
+    The (cutoff, k-mesh) points are planned here (conv_points) and the script
+    is a job array with one task per point, each asking for ``resources`` -
+    so the walltime is that of one point, not the whole sweep. The current
+    run_conv.py driver is copied in beside it, and points that already
+    finished (a test set up before the points were planned keeps its folders)
+    are recorded so they are not run again.
+
     Also sets NCORE in the folder's INCAR to suit the cores, so a script
     rewritten with new resources (see :func:`resume_convergence`) still runs.
     Returns the script path, or None when no script could be written.
     """
     conv_folder_path = Path(conv_folder_path)
+    try:
+        points, skipped = conv_points.write_plan(conv_folder_path)
+    except Exception as exc:
+        print(
+            f"Cannot plan the convergence points in {conv_folder_path}: {exc}. "
+            "Job not written."
+        )
+        return None
+    for n1, n2, n3 in skipped:
+        say(
+            f"Skipping {n1}x{n2}x{n3} k-mesh: fewer than "
+            f"{vp.TETRAHEDRON_MIN_KPOINTS} irreducible k-points, which the "
+            "tetrahedron method (ISMEAR = -5) cannot run."
+        )
+    if conv_points.adopt_finished_runs(conv_folder_path, points):
+        conv_points.write_csv(conv_folder_path, points)
+    driver = files("gogophono") / "templates" / "python_jobs" / "run_conv.py"
+    shutil.copy(driver, conv_folder_path / "run_conv.py")
     # size cores/nodes from the structure (no-op unless auto-sizing was
     # requested)
     resources = hpc.resolve_resources_for_poscar(
@@ -132,6 +157,8 @@ def write_conv_job(conv_folder_path, resources):
         resources.cores,
         resources.time,
         resources.nodes,
+        array_size=len(points),
+        array_throttle=CONV_ARRAY_MAX_CONCURRENT,
     )
     if script_contents is None:
         return None
@@ -141,10 +168,18 @@ def write_conv_job(conv_folder_path, resources):
     return sub_job_path
 
 
-def submit_conv_job(sub_job_path):
+def submit_conv_job(sub_job_path, indices=None):
     """Submit a convergence job script and record whether it was queued, so a
-    later resubmission can tell a never-queued test from one in the queue."""
-    queued = hpc.submit_job(sub_job_path) is not False
+    later resubmission can tell a never-queued test from one in the queue.
+
+    ``indices`` limits a job array to those points (the ones still to run);
+    None runs the whole array.
+    """
+    args = (
+        hpc.array_override_args(indices, CONV_ARRAY_MAX_CONCURRENT)
+        if indices else ()
+    )
+    queued = hpc.submit_job(sub_job_path, args) is not False
     submission.record_submission(sub_job_path, queued)
     return queued
 
@@ -219,6 +254,26 @@ def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
     return (chosen_cutoff, chosen_k_points)
 
 
+def _refresh_conv_csv(conv_dir):
+    """Rebuild a planned test's convergence_test.csv from its point results
+    (points finishing together can race to write it), and warn when some
+    points have not finished: the reference values are then taken from the
+    finest point that did run."""
+    points = conv_points.read_plan(conv_dir)
+    if points is None:
+        return
+    conv_points.adopt_finished_runs(conv_dir, points)
+    conv_points.write_csv(conv_dir, points)
+    missing = conv_points.missing_indices(conv_dir, points)
+    if missing:
+        print(
+            f"WARNING: {Path(conv_dir).parent.name}: {len(missing)} of "
+            f"{len(points)} convergence points have not finished (array tasks "
+            f"{hpc.index_ranges(missing)}). The thresholds are judged against "
+            "the finest point that ran; resubmit the rest for a full sweep."
+        )
+
+
 def process_conv(
     poscar_path, conv_csv_path, threshold_k, threshold_cut, safe_mode
 ):
@@ -231,6 +286,7 @@ def process_conv(
 
         # Path to convergence output csv
         conv_path = Path(conv_csv_path)
+        _refresh_conv_csv(conv_path.parent)
         conv_df = pd.read_csv(conv_path)
 
         # find max cutoff for cutoff convergence and max k_points
@@ -502,10 +558,12 @@ _QUERY_QUEUE = object()
 def resume_convergence(conv_path, resources=None, queue=_QUERY_QUEUE):
     """Resubmit an unfinished, failed or never-started convergence test.
 
-    ``run_conv.py`` reuses any per-test subfolder whose VASP run already
-    finished, so resubmitting resumes the sweep rather than repeating completed
-    points. Uses the progress reporter to decide whether there is anything left
-    to do.
+    Only the (cutoff, k-mesh) points without a result are submitted, as
+    tasks of the test's job array. A test set up before its points were
+    planned (no convergence_points.json) has a serial job script, which reuses
+    any point whose run already finished; submitted as it is, it stays
+    serial, and rewritten with new ``resources`` it becomes an array. Uses the
+    progress reporter to decide whether there is anything left to do.
 
     With ``resources`` None the existing job script is submitted as it is;
     otherwise it is rewritten for ``resources`` first (more walltime after a
@@ -561,9 +619,27 @@ def resume_convergence(conv_path, resources=None, queue=_QUERY_QUEUE):
         if sub_path is None:
             return False
 
+    points = conv_points.read_plan(conv_path)
+    indices = None
+    if points is not None:
+        # a run killed after VASP finished but before its result was written
+        # counts as finished
+        if conv_points.adopt_finished_runs(conv_path, points):
+            conv_points.write_csv(conv_path, points)
+        indices = conv_points.missing_indices(conv_path, points)
+        if not indices:
+            print("Every convergence point has finished - nothing to resubmit.")
+            return False
+
     moved = set_aside_failure_logs(conv_path)
     if moved is not None:
         say(f"Logs of the failed run moved to {moved}")
+    if indices is not None and len(indices) < len(points):
+        print(
+            f"Resubmitting {len(indices)} of {len(points)} points (array tasks "
+            f"{hpc.index_ranges(indices)}); the finished ones are kept."
+        )
+        return submit_conv_job(sub_path, indices)
     if done:
         say(
             "Resubmitting - completed test folders are reused, so only the "

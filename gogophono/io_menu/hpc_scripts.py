@@ -881,8 +881,47 @@ def show_queue():
     return True
 
 
-def submit_job(job_path):
-    """Submit a job script from its own folder. Returns True when it was queued."""
+def index_ranges(indices):
+    """Sorted array indices as SLURM ranges: [1, 2, 3, 7, 9, 10] -> '1-3,7,9-10'."""
+    parts, run = [], []
+    for i in sorted(set(indices)):
+        if run and i == run[-1] + 1:
+            run.append(i)
+            continue
+        if run:
+            parts.append(str(run[0]) if len(run) == 1 else f"{run[0]}-{run[-1]}")
+        run = [i]
+    if run:
+        parts.append(str(run[0]) if len(run) == 1 else f"{run[0]}-{run[-1]}")
+    return ",".join(parts)
+
+
+def array_override_args(indices, throttle=None):
+    """Submit-command options that run only array tasks ``indices`` of a job
+    array script, overriding the range its header asks for.
+
+    SLURM takes any list (``--array=3,7-9%K``). SGE's ``-t`` takes one range, so
+    there the span from the first to the last index is run; the tasks in it
+    that already finished find their result and stop at once.
+    """
+    indices = sorted(set(int(i) for i in indices))
+    if not indices:
+        return []
+    if _scheduler() == "SGE":
+        return ["-t", f"{indices[0]}-{indices[-1]}"]
+    spec = index_ranges(indices)
+    if throttle and throttle > 0 and len(indices) > throttle:
+        spec += f"%{throttle}"
+    return [f"--array={spec}"]
+
+
+def submit_job(job_path, extra_args=()):
+    """Submit a job script from its own folder. Returns True when it was queued.
+
+    ``extra_args`` are options put before the script name on the submit
+    command line, where they override the script's own directives (e.g.
+    :func:`array_override_args`).
+    """
     # absolute path to job folder
     abs_path = Path(job_path).parent.absolute()
     # sbatch must run from the job folder so relative paths in the SLURM script
@@ -903,7 +942,8 @@ def submit_job(job_path):
     submit_cmd = "qsub" if scheduler == "SGE" else "sbatch"
     try:
         result = sp.run(
-            [submit_cmd, job_name], check=True, capture_output=True, text=True
+            [submit_cmd, *extra_args, job_name],
+            check=True, capture_output=True, text=True,
         )
         # Always report a queued job (via print, not say) so the user gets
         # confirmation even in the default silent mode. submit_job is the single

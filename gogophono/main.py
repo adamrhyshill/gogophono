@@ -47,6 +47,7 @@ from gogophono.convergence.conv_process import (
     export_convergence_summary,
     CONV_SCRIPT_NAME,
 )
+from gogophono.convergence import conv_points
 from gogophono.optimisation.opt_process import (
     opt_setup,
     reopt_setup,
@@ -398,6 +399,7 @@ def convergence_menu():
                     # flag whether this structure looks molecular or extended
                     # before its INCARs are written (a preview; reads only)
                     check_mode_recommendation(struct_path)
+                    _convergence_walltime_note()
                     resources = prompt_job_resources()
                     # the structure is symmetrised before anything is run
                     # (a CIF on conversion, a POSCAR by conv_setup)
@@ -482,8 +484,10 @@ def convergence_menu():
                     resources = None
                     if not (Path(conv_dir) / CONV_SCRIPT_NAME).is_file():
                         print("No job script here yet - it is set up again.")
+                        _convergence_walltime_note()
                         resources = prompt_job_resources()
                     else:
+                        _convergence_walltime_note([conv_dir])
                         resources = _ask_rewrite_job_scripts(
                             [Path(conv_dir) / CONV_SCRIPT_NAME]
                         )
@@ -2225,6 +2229,25 @@ def _ask_rewrite_job_scripts(scripts):
     return None
 
 
+def _convergence_walltime_note(conv_dirs=()):
+    """Before convergence job resources are asked for: each point is its own
+    array task, so the walltime is one point's. Tests set up before points
+    were planned are named: kept as they are, they still run serially."""
+    print(output.wrap(
+        "Each (cutoff, k-mesh) point of a convergence test runs as its own "
+        "job-array task, so the walltime is for one point, not the whole "
+        "sweep. A short walltime lets the scheduler fit the tasks into gaps "
+        "(backfill), so they usually start sooner."
+    ))
+    serial = [Path(d) for d in conv_dirs if conv_points.read_plan(d) is None]
+    if serial:
+        print(output.wrap(
+            f"{len(serial)} of these test(s) were set up before points ran as "
+            "an array: kept, their job scripts run every point in one job; "
+            "rewritten, they become arrays (finished points are kept)."
+        ))
+
+
 def _unfinished_convergence(parent_dir):
     """The unfinished convergence tests under ``parent_dir``, split into
     ``(to_offer, in_queue, queue_known)``: those that can be resubmitted, and
@@ -2254,16 +2277,16 @@ def _resubmit_convergence_tests(parent_dir, rows, in_queue=(), queue_known=False
     if queue_known:
         print(output.wrap(
             "None of these has a job in the queue, so each has stopped or never "
-            "ran. Finished (cutoff, k-mesh) points are reused, so a resubmitted "
-            "test carries on where it stopped."
+            "ran. Only the (cutoff, k-mesh) points that have not finished are "
+            "resubmitted, so a test carries on where it stopped."
         ))
     else:
         print(output.wrap(
             "The queue could not be read here, so check these are not still "
             "queued or running before resubmitting them - the same test would "
             "then run twice. A long time since the last output usually means a "
-            "job has stopped. Finished (cutoff, k-mesh) points are reused, so a "
-            "resubmitted test carries on where it stopped."
+            "job has stopped. Only the (cutoff, k-mesh) points that have not "
+            "finished are resubmitted, so a test carries on where it stopped."
         ))
     picked = _pick_numbered(
         len(rows),
@@ -2278,10 +2301,13 @@ def _resubmit_convergence_tests(parent_dir, rows, in_queue=(), queue_known=False
         r["conv_dir"] / CONV_SCRIPT_NAME for r in chosen if not r["needs_setup"]
     ]
     if scripts:
+        _convergence_walltime_note([script.parent for script in scripts])
         resources = _ask_rewrite_job_scripts(scripts)
     n_setup = sum(r["needs_setup"] for r in chosen)
     if n_setup and resources is None:
         print(f"{n_setup} of these have no job script yet and are set up again.")
+        if not scripts:
+            _convergence_walltime_note()
         setup_resources = prompt_job_resources()
     workflow.batch_resubmit_convergence(
         [r["conv_dir"] for r in chosen], resources, setup_resources
@@ -2362,6 +2388,7 @@ def workflow_convergence_menu():
                             _resubmit_convergence_tests(parent_dir, rows, (), known)
                         pause()
                         continue
+                    _convergence_walltime_note()
                     resources = prompt_job_resources()
                     workflow.POSCAR_convert_batch(parent_dir, resources, poscars)
                     pause()
