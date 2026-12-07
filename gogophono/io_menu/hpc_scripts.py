@@ -767,6 +767,32 @@ _WALLTIME_DIRECTIVE = re.compile(
 )
 
 
+def walltime_minutes(walltime):
+    """A ``D-HH:MM:SS`` / ``HH:MM:SS`` walltime in minutes."""
+    return _walltime_to_minutes(str(walltime))
+
+
+def format_walltime(minutes):
+    """Minutes as a walltime: ``HH:MM:SS``, or ``D-HH:MM:SS`` from a day."""
+    return _format_walltime(minutes)
+
+
+def set_script_walltime(script_path, walltime):
+    """Rewrite the walltime directive of a job script in place.
+
+    SGE's ``h_rt`` gets the value as hours (see :func:`walltime_to_hms`).
+    Returns False when the script has no walltime directive to change.
+    """
+    path = Path(script_path)
+    text = path.read_text()
+    match = _WALLTIME_DIRECTIVE.search(text)
+    if match is None:
+        return False
+    value = walltime_to_hms(walltime) if "h_rt" in match.group(0) else walltime
+    path.write_text(text[: match.start(1)] + value + text[match.end(1):])
+    return True
+
+
 def script_walltime(script_path):
     """The walltime a job script asks for (as written in it), or None."""
     try:

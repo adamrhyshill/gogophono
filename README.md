@@ -284,7 +284,19 @@ auto-configure. gogophono reads the file again when it changes, so there is no
 need to restart it. Only the (cutoff, k-mesh) points that have not finished are
 resubmitted (e.g. `--array=2,5-6`). A test set up before points ran as an array
 still runs every point in one job if its script is kept; rewritten, it becomes
-an array and its finished points are kept. The logs of a failed run are moved to `failed_logs/<date-time>/`
+an array and its finished points are kept.
+
+When some of a test's points have finished, its walltime on resubmission is
+sized from their run times, so it asks for no more than it needs and waits
+less in the queue. Each point still to run is scaled by cost (ENCUT^1.5 ×
+irreducible k-points) from the finished point nearest below it, and never
+predicted longer than a costlier point that already finished. The longest
+prediction is then doubled, 10 minutes are added for start-up, and the result
+is rounded up to 15 minutes, with at least 30. A point whose SLURM log says it
+ran out of time gets at least twice the walltime it had. The walltime is never
+more than other jobs get. This applies to kept and auto-configured scripts; a
+walltime you type in is used as given, and the new walltime is printed with
+the point it was scaled from. The logs of a failed run are moved to `failed_logs/<date-time>/`
 so the progress report judges the new run by its own output. On SLURM the queue
 is read with `squeue`, and a test with a job still pending or running is left
 alone. Elsewhere, or where `squeue` cannot be run, check that a test is not

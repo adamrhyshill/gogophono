@@ -2239,7 +2239,9 @@ def _convergence_walltime_note(conv_dirs=()):
         "sweep. A short walltime lets the scheduler fit the tasks into gaps "
         "(backfill), so they usually start sooner. Auto-configured, each task "
         f"gets {hpc.auto_walltime_text('convergence')} (convergence_walltime "
-        "in workflow_config.yaml)."
+        "in workflow_config.yaml). A test with finished points is resubmitted "
+        "with a walltime sized from their run times, whether its script is "
+        "kept or auto-configured; a walltime you type in is used as given."
     ))
     serial = [Path(d) for d in conv_dirs if conv_points.read_plan(d) is None]
     if serial:

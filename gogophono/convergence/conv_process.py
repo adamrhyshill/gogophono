@@ -25,6 +25,19 @@ FAILED_LOGS_DIR_NAME = "failed_logs"
 # put every point of every test in the queue's running set together.
 CONV_ARRAY_MAX_CONCURRENT = 10
 
+# A resubmitted test's walltime is sized from its finished points (see
+# estimate_resubmit_walltime), so it asks for no more than it needs and waits
+# less in the queue: the longest time predicted for a point still to run
+# (scaled by cost from a finished point near it), times WALLTIME_SAFETY, plus
+# the overhead of starting a task; at least WALLTIME_FLOOR_MIN, rounded up to
+# WALLTIME_STEP_MIN.
+WALLTIME_SAFETY = 2.0
+WALLTIME_OVERHEAD_MIN = 10
+WALLTIME_FLOOR_MIN = 30
+WALLTIME_STEP_MIN = 15
+# a point that ran out of time gets at least this many times what it had
+TIMED_OUT_FACTOR = 2.0
+
 
 def conv_setup(poscar_path, resources=hpc.JobResources(12, "1-0", 1)):
     """Set up and submit a convergence test beside ``poscar_path``.
@@ -552,7 +565,137 @@ def set_aside_failure_logs(conv_path):
     return target
 
 
+def _point_costs(conv_dir, points):
+    """Relative cost of each point's run, by index: ENCUT^1.5 (plane waves per
+    k-point) times its irreducible k-points (the full mesh when they cannot be
+    counted - for every point alike, so the costs stay comparable)."""
+    poscar = Path(conv_dir) / "POSCAR"
+    counts = {
+        p["index"]: vp.count_irreducible_kpoints(poscar, p["kmesh"]) for p in points
+    }
+    if any(n is None for n in counts.values()):
+        counts = {
+            p["index"]: p["kmesh"][0] * p["kmesh"][1] * p["kmesh"][2] for p in points
+        }
+    return {p["index"]: p["cutoff"] ** 1.5 * counts[p["index"]] for p in points}
+
+
+def timed_out_indices(conv_dir):
+    """The array tasks whose SLURM log (``slurm-<job>_<task>.out``) says they
+    ran out of time."""
+    found = set()
+    for log in Path(conv_dir).glob("slurm-*_*.out"):
+        task = log.stem.rsplit("_", 1)[-1]
+        if task.isdigit() and "due to time limit" in _log_tail(log):
+            found.add(int(task))
+    return found
+
+
+def _log_tail(path, n_bytes=65536):
+    from gogophono.workflow import status_report as sr
+
+    return sr._file_tail_lower(Path(path), n_bytes)
+
+
+def estimate_resubmit_walltime(conv_dir, points, missing, current=None):
+    """The walltime for resubmitting points ``missing`` of a test, from the
+    run times of its finished points; None when none has a run time.
+
+    Each point still to run is scaled from the finished point nearest below it
+    in cost (:func:`_point_costs`), or the cheapest finished one when none is
+    below: a nearby point's time holds the same start-up overhead and SCF
+    behaviour, where the cheapest point's would be blown up by the whole cost
+    range. The longest of these, then WALLTIME_SAFETY, WALLTIME_OVERHEAD_MIN,
+    WALLTIME_FLOOR_MIN and WALLTIME_STEP_MIN. A point that ran out of time
+    under ``current`` (the walltime its task had) gets at least
+    TIMED_OUT_FACTOR times that. Never more than the walltime other jobs get.
+    Returns ``(walltime, reason)``.
+    """
+    conv_dir = Path(conv_dir)
+    timed = [
+        (p, r["t [s]"])
+        for p in points
+        if (r := conv_points.point_result(conv_dir, p)) and r.get("t [s]")
+    ]
+    left = [p for p in points if p["index"] in set(missing)]
+    if not timed or not left:
+        return None
+    costs = _point_costs(conv_dir, points)
+
+    def predict(point):
+        """(seconds, reference point, its time) for a point still to run."""
+        cost = costs[point["index"]]
+        below = [pt for pt in timed if costs[pt[0]["index"]] <= cost]
+        above = [pt for pt in timed if costs[pt[0]["index"]] >= cost]
+        # the nearest finished point above bounds it: a cheaper run should not
+        # take longer than one that already finished
+        nearest_above = (
+            min(above, key=lambda pt: (costs[pt[0]["index"]], -pt[1])) if above else None
+        )
+        if below:
+            ref, ref_time = max(below, key=lambda pt: (costs[pt[0]["index"]], pt[1]))
+            seconds = ref_time * cost / costs[ref["index"]]
+            if nearest_above is not None and nearest_above[1] < seconds:
+                ref, ref_time = nearest_above
+                seconds = ref_time
+            return seconds, ref, ref_time
+        ref, ref_time = nearest_above
+        return ref_time * cost / costs[ref["index"]], ref, ref_time
+
+    (need_s, ref, ref_time), costly = max(
+        ((predict(p), p) for p in left), key=lambda item: item[0][0]
+    )
+    need_min = need_s / 60.0
+    minutes = need_min * WALLTIME_SAFETY + WALLTIME_OVERHEAD_MIN
+    reason = (
+        f"{costly['dir']} should take about {need_min:.0f} min, scaled from "
+        f"{ref['dir']} ({ref_time / 60:.0f} min)"
+    )
+
+    out_of_time = sorted(timed_out_indices(conv_dir) & set(missing))
+    if out_of_time and current:
+        try:
+            floor = TIMED_OUT_FACTOR * hpc.walltime_minutes(current)
+        except (ValueError, AttributeError):
+            floor = 0
+        if floor > minutes:
+            minutes = floor
+            reason += (
+                f"; {len(out_of_time)} ran out of time at {current}, so "
+                f"{TIMED_OUT_FACTOR:g}x that"
+            )
+
+    minutes = max(minutes, WALLTIME_FLOOR_MIN)
+    minutes = WALLTIME_STEP_MIN * -(-minutes // WALLTIME_STEP_MIN)
+    try:
+        n_atoms = vp.count_atoms(conv_dir / "POSCAR")
+    except Exception:
+        n_atoms = None
+    cap = hpc.estimate_walltime(n_atoms)
+    if minutes > hpc.walltime_minutes(cap):
+        return cap, reason + f"; capped at the job walltime {cap}"
+    return hpc.format_walltime(minutes), reason
+
+
 _QUERY_QUEUE = object()
+
+
+def _size_walltime(conv_path, sub_path, points, indices, previous_walltime):
+    """Set the job script's walltime from the finished points, and say so."""
+    estimate = estimate_resubmit_walltime(
+        conv_path, points, indices, previous_walltime
+    )
+    if estimate is None:
+        return
+    walltime, reason = estimate
+    asked = hpc.script_walltime(sub_path)
+    try:
+        same = asked and hpc.walltime_minutes(asked) == hpc.walltime_minutes(walltime)
+    except (ValueError, AttributeError):
+        same = False
+    if same or not hpc.set_script_walltime(sub_path, walltime):
+        return
+    print(f"Walltime {walltime} per point (was {asked}): {reason}.")
 
 
 def resume_convergence(conv_path, resources=None, queue=_QUERY_QUEUE):
@@ -570,6 +713,10 @@ def resume_convergence(conv_path, resources=None, queue=_QUERY_QUEUE):
     walltime kill, say). A test whose setup stopped before its job script was
     written is set up again from the structure's POSCAR, which needs
     ``resources``.
+
+    When some points have finished, the job script's walltime is set from
+    their run times (:func:`estimate_resubmit_walltime`) unless ``resources``
+    were typed in, which are used as given.
 
     A test with a job still in the SLURM queue is left alone. ``queue`` is
     :func:`hpc.queued_jobs`'s answer, for a caller resubmitting many tests;
@@ -614,6 +761,8 @@ def resume_convergence(conv_path, resources=None, queue=_QUERY_QUEUE):
         print("Setup had not finished - setting the convergence test up again.")
         return conv_setup(poscar, resources)
 
+    # what the tasks that ran had, before any rewrite
+    previous_walltime = hpc.script_walltime(sub_path)
     if resources is not None:
         sub_path = write_conv_job(conv_path, resources)
         if sub_path is None:
@@ -630,6 +779,10 @@ def resume_convergence(conv_path, resources=None, queue=_QUERY_QUEUE):
         if not indices:
             print("Every convergence point has finished - nothing to resubmit.")
             return False
+        # a walltime typed in is used as given; otherwise it is sized from the
+        # finished points (read before their logs are set aside below)
+        if resources is None or getattr(resources, "auto", False):
+            _size_walltime(conv_path, sub_path, points, indices, previous_walltime)
 
     moved = set_aside_failure_logs(conv_path)
     if moved is not None:

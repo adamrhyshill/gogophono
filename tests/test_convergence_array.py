@@ -31,13 +31,13 @@ POTCAR = "PAW_PBE Si\n   ENMAX  =  400.000; ENMIN  =  300.000 eV\n"
 INCAR = "PREC = Accurate\nISMEAR = 0\n"
 
 
-def fake_run(folder, kmesh, energy=-10.5, pressure=1.25):
+def fake_run(folder, kmesh, energy=-10.5, pressure=1.25, elapsed=12.345):
     """The OUTCAR, IBZKPT and OSZICAR of a finished single point."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "OUTCAR").write_text(
         f"  external pressure =      {pressure:.2f} kB  Pullay stress =  0.00 kB\n"
-        "  Elapsed time (sec):       12.345\n"
+        f"  Elapsed time (sec):       {elapsed:.3f}\n"
         "  Voluntary context switches:     1\n"
     )
     n = kmesh[0] * kmesh[1] * kmesh[2]
@@ -280,6 +280,161 @@ class AutoConvergenceJobTests(ConvArrayCase):
                 mock.patch("builtins.print"):
             conv_process.write_conv_job(self.conv, resources)
         self.assertEqual(write.call_args[0][3], "12:00:00")
+
+
+class ResubmitWalltimeTests(ConvArrayCase):
+    """A resubmitted test's walltime is sized from its finished points."""
+
+    MODEL = dict(hpc.DEFAULT_RESOURCE_MODEL, default_walltime="3-00:00:00")
+
+    def setUp(self):
+        super().setUp()
+        self.points = self.plan()
+        # costs from the full mesh, so the expected numbers are easy to follow
+        for patcher in (
+            mock.patch.object(conv_process.vp, "count_irreducible_kpoints", return_value=None),
+            mock.patch.object(hpc, "_resource_model", return_value=dict(self.MODEL)),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def cost(self, point):
+        n1, n2, n3 = point["kmesh"]
+        return point["cutoff"] ** 1.5 * n1 * n2 * n3
+
+    def finish(self, point, seconds):
+        fake_run(self.conv / point["dir"], point["kmesh"], elapsed=seconds)
+        cp.record_result(self.conv, point)
+
+    def estimate(self, current=None):
+        missing = cp.missing_indices(self.conv, self.points)
+        return conv_process.estimate_resubmit_walltime(
+            self.conv, self.points, missing, current
+        )
+
+    def test_scaled_from_the_nearest_finished_point_below(self):
+        # the cheapest point (start-up dominated) and a k-mesh point further up
+        cheap, near = self.points[0], self.points[-3]
+        self.finish(cheap, 30)
+        self.finish(near, 300)
+        costliest = max(
+            (p for p in self.points if p["index"] not in (cheap["index"], near["index"])),
+            key=self.cost,
+        )
+        self.assertGreater(self.cost(costliest), self.cost(near))
+        need = 300 * self.cost(costliest) / self.cost(near) / 60
+        expected = need * conv_process.WALLTIME_SAFETY + conv_process.WALLTIME_OVERHEAD_MIN
+        expected = 15 * -(-max(expected, conv_process.WALLTIME_FLOOR_MIN) // 15)
+
+        walltime, reason = self.estimate()
+
+        self.assertEqual(walltime, hpc.format_walltime(expected))
+        self.assertIn(f"{costliest['dir']} should take", reason)
+        self.assertIn(f"scaled from {near['dir']}", reason)
+
+    def test_a_finished_costlier_point_bounds_the_ones_below_it(self):
+        # everything but a middle k-mesh point finished. The mesh below took
+        # 10 min and the one above 5 min (fewer SCF steps): scaled up from
+        # below it would get more than the costlier run needed
+        middle, below, above = self.points[-3], self.points[-4], self.points[-2]
+        times = {below["index"]: 600, above["index"]: 300}
+        for p in self.points:
+            if p is not middle:
+                self.finish(p, times.get(p["index"], 1))
+        walltime, reason = self.estimate()
+        self.assertIn(f"scaled from {above['dir']}", reason)
+        # 5 min x 2 + 10 min overhead, below the floor
+        self.assertEqual(walltime, "00:30:00")
+
+    def test_a_point_below_every_finished_one_scales_from_the_cheapest(self):
+        # only an expensive point finished: the rest scale down from it
+        self.finish(self.points[-1], 3600)
+        walltime, reason = self.estimate()
+        self.assertIn(f"scaled from {self.points[-1]['dir']}", reason)
+        self.assertLessEqual(hpc.walltime_minutes(walltime), 2 * 60 + 15)
+
+    def test_quick_points_get_the_floor(self):
+        self.finish(self.points[0], 1)
+        self.assertEqual(self.estimate()[0], "00:30:00")
+
+    def test_never_more_than_the_job_walltime(self):
+        self.finish(self.points[0], 86400)
+        walltime, reason = self.estimate()
+        self.assertEqual(walltime, "3-00:00:00")
+        self.assertIn("capped", reason)
+
+    def test_points_that_ran_out_of_time_get_twice_what_they_had(self):
+        self.finish(self.points[0], 1)
+        (self.conv / "slurm-55_4.out").write_text(
+            "slurmstepd: error: *** JOB 56 CANCELLED AT 2026-12-07 ***"
+            " DUE TO TIME LIMIT ***\n"
+        )
+        self.assertEqual(conv_process.timed_out_indices(self.conv), {4})
+        walltime, reason = self.estimate(current="02:00:00")
+        self.assertEqual(walltime, "04:00:00")
+        self.assertIn("ran out of time", reason)
+        # a finished point's old timeout does not count
+        self.finish(self.points[3], 1)
+        self.assertEqual(self.estimate(current="02:00:00")[0], "00:30:00")
+
+    def test_no_run_times_no_estimate(self):
+        self.assertIsNone(self.estimate())
+
+    def resume(self, resources=None, script_walltime="12:00:00"):
+        (self.conv / conv_process.CONV_SCRIPT_NAME).write_text(
+            f"#!/bin/bash\n#SBATCH -t {script_walltime}\n#SBATCH --array=1-30%10\n"
+        )
+        with mock.patch.object(hpc, "submit_job", return_value=True), \
+                mock.patch.object(hpc, "queued_jobs", return_value=None), \
+                mock.patch.object(hpc, "_scheduler", return_value="SLURM"), \
+                mock.patch.object(
+                    conv_process, "write_conv_job",
+                    return_value=self.conv / conv_process.CONV_SCRIPT_NAME,
+                ), mock.patch("builtins.print"):
+            self.assertTrue(conv_process.resume_convergence(self.conv, resources))
+        return hpc.script_walltime(self.conv / conv_process.CONV_SCRIPT_NAME)
+
+    def test_a_kept_script_is_resubmitted_with_the_sized_walltime(self):
+        self.finish(self.points[0], 1)
+        self.assertEqual(self.resume(), "00:30:00")
+
+    def test_auto_resources_are_sized_too(self):
+        self.finish(self.points[0], 1)
+        auto = hpc.JobResources(0, "3-00:00:00", 0, auto=True)
+        self.assertEqual(self.resume(auto), "00:30:00")
+
+    def test_a_typed_walltime_is_used_as_given(self):
+        self.finish(self.points[0], 1)
+        typed = hpc.JobResources(8, "05:00:00", 1, auto=False)
+        self.assertEqual(self.resume(typed, script_walltime="05:00:00"), "05:00:00")
+
+
+class ScriptWalltimeEditTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def edit(self, text, walltime):
+        path = self.tmp / "job.sub"
+        path.write_text(text)
+        changed = hpc.set_script_walltime(path, walltime)
+        return changed, path.read_text()
+
+    def test_each_directive_form(self):
+        self.assertEqual(
+            self.edit("#SBATCH -N 1\n#SBATCH -t 3-00:00:00\n#SBATCH -p x\n", "01:30:00"),
+            (True, "#SBATCH -N 1\n#SBATCH -t 01:30:00\n#SBATCH -p x\n"),
+        )
+        self.assertEqual(
+            self.edit("#SBATCH --time=1-00:00:00\n", "02:00:00"),
+            (True, "#SBATCH --time=02:00:00\n"),
+        )
+        # SGE takes hours only
+        self.assertEqual(
+            self.edit("#$ -l h_rt=72:00:00\n", "1-06:00:00"),
+            (True, "#$ -l h_rt=30:00:00\n"),
+        )
+        self.assertEqual(self.edit("#!/bin/bash\n", "01:00:00"), (False, "#!/bin/bash\n"))
 
 
 def _load_driver(argv):
