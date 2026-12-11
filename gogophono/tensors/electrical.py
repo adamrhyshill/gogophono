@@ -61,7 +61,6 @@ Layout::
 
 import csv
 import math
-import os
 import re
 import shutil
 import subprocess as sp
@@ -76,7 +75,7 @@ from gogophono.io_menu.file_validation import validate_opt_dir
 from gogophono.io_menu.output import say
 from gogophono.phonopy_calcs import phonopy_process as pp
 from gogophono.tensors import vasp_tensors as vt
-from gogophono.tools import submission, symmetry, tensor_frames
+from gogophono.tools import amset_cli, submission, symmetry, tensor_frames
 
 ELEC_DIR_NAME = pp.ELEC_DIR_NAME
 WAVEFUNCTION_DIR = "wavefunction"
@@ -298,6 +297,7 @@ def report_status(opt_path):
     settings = analysis_folder(opt_path) / SETTINGS_NAME
     if settings.is_file():
         print(f"  AMSET settings: {settings}")
+    print(f"  AMSET command: {amset_cli.describe()}")
     return states
 
 
@@ -494,7 +494,7 @@ def read_band_gap(opt_path, run):
         ["plot", "band", "vasprun.xml", "--stats", "--directory", str(out_dir),
          "--prefix", run],
         f"interpolate the {run} band structure",
-        env={**os.environ, "MPLBACKEND": "Agg"},
+        extra_env={"MPLBACKEND": "Agg"},
         quiet_missing=True,
     )
     stats = parse_band_stats(result.stdout) if result is not None else None
@@ -716,25 +716,25 @@ def _write_matrix_csv(path, matrix):
 # deformation potentials
 
 
-def _amset(folder, args, action, env=None, quiet_missing=False):
-    """Run an ``amset`` command in ``folder``; the CompletedProcess or None.
+def _amset(folder, args, action, extra_env=None, quiet_missing=False):
+    """Run an AMSET command in ``folder``; the CompletedProcess or None.
 
+    The command comes from workflow_config.yaml (``software: amset``), so AMSET
+    can sit in an environment of its own - see :mod:`gogophono.tools.amset_cli`.
     ``quiet_missing`` is for callers with a fallback: a missing amset is then
     a one-line note rather than an error.
     """
+    shown = " ".join(amset_cli.command())
     try:
-        return sp.run(
-            ["amset", *args], cwd=folder, check=True, capture_output=True,
-            text=True, env=env,
-        )
-    except FileNotFoundError:
+        return amset_cli.run(args, cwd=folder, extra_env=extra_env)
+    except (FileNotFoundError, PermissionError) as exc:
+        problem = "is not executable" if isinstance(exc, PermissionError) else "was not found"
         if quiet_missing:
-            print(f"NOTE: 'amset' not found, so could not {action}.")
+            print(f"NOTE: the AMSET command '{shown}' {problem}, so could not {action}.")
             return None
         print(
-            f"ERROR: could not {action}: the 'amset' command was not found. "
-            "Install AMSET (pip install amset) in the environment gogophono runs "
-            "in, or load the module that provides it."
+            f"ERROR: could not {action}: the AMSET command '{shown}' {problem}. "
+            + amset_cli.HOW_TO_CONFIGURE
         )
     except sp.CalledProcessError as exc:
         print(f"ERROR: could not {action}: amset failed.")

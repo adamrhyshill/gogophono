@@ -514,8 +514,8 @@ The stages run in this order:
        1.3x ENMAX, since it uses the stress);
      - deformation potentials: `amset deform create`, a static ICORELEVEL = 1
        run on the bulk cell and each strained cell (one job array), then
-       `amset deform read` for `deformation.h5`. AMSET must be installed where
-       gogophono runs;
+       `amset deform read` for `deformation.h5`. AMSET can be in its own
+       environment (see [AMSET in its own environment](#amset-in-its-own-environment));
      - dielectric: the BORN run repeated on 2x and 3x its k-mesh. The
        coarsest mesh within 2% of the next denser one is used. In the SrTiO3
        reference run the static dielectric was 287 on the optimisation's
@@ -647,6 +647,41 @@ Reoptimisation is the exception, on purpose: each run makes a new stage (1A, 1B,
 structure's phonons were computed, batch phonopy setup names it, so you can
 remove its `2_phonopy_calcs` and redo them on the new geometry.
 
+## AMSET in its own environment
+
+AMSET and phonopy often cannot be installed in the same environment: they
+need incompatible versions of shared libraries. gogophono never imports
+AMSET. Every AMSET step runs the `amset` command as a separate process, and
+the results come back as files. So AMSET can live in an environment of its
+own:
+
+```bash
+conda create -n amset python      # a Python version AMSET installs under
+conda activate amset
+pip install amset
+```
+
+Then point gogophono at that environment's `amset` in
+`~/.config/gogophono/workflow_config.yaml`, under your system:
+
+```yaml
+  software:
+    amset:
+      executable_name: "~/.conda/envs/amset/bin/amset"
+```
+
+- Use the full path to the environment's `amset` script. It names that
+  environment's own Python, so no `conda activate` is needed, and
+  activation does not work from a subprocess or a non-interactive job.
+  A command with arguments, such as `conda run -n amset amset`, also works.
+- With an `amset` entry set, the command runs with `PYTHONPATH`, `PYTHONHOME`
+  and the user site-packages (`~/.local`) switched off, so nothing from
+  gogophono's environment leaks into AMSET's.
+- Without the entry, `amset` is taken from the `PATH`. That is fine when
+  one environment holds everything.
+- **Tools → Show my current settings** shows the AMSET command and checks
+  that `amset --help` runs.
+
 ## phonopy / phono3py versions
 
 Both v3-era and newer installs are supported. gogophono picks the right
@@ -678,7 +713,7 @@ v4. Older versions use the built-in `--wigner` option.
 | ------------------------------------------------------ | -------------------------- |
 | Convergence, optimisation, phonopy, QHA, BORN/POP, phono3py | working                |
 | Batch versions of all of the above                     | working                    |
-| Electrical properties (band structure, band gap, elastic, deformation, dielectric), single and batch | working; `amset` needed on the cluster |
+| Electrical properties (band structure, band gap, elastic, deformation, dielectric), single and batch | working; `amset` needed on the cluster (its own environment is fine) |
 | AMSET stage                                            | placeholder, being built   |
 | zT plots                                               | not yet implemented        |
 | Phono3py lifetime / JDOS options                       | placeholders               |

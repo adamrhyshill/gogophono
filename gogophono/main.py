@@ -1926,7 +1926,7 @@ def tools_menu():
         section("Settings file (workflow_config.yaml)")
         item("7. Add new options to my config, keeping my settings")
         item("8. Restore my config to the defaults")
-        item("9. Show my current settings (system, VASP, POTCARs)")
+        item("9. Show my current settings (system, VASP, AMSET, POTCARs)")
         section("VASP input templates (INCAR_*)")
         item("10. Refresh my templates from the packaged versions")
         item("\nq. Return to main menu")
@@ -2095,6 +2095,12 @@ def show_settings_menu():
         other_systems=[name for name in all_configs if name != system_name],
     )
     print("\n".join(lines))
+    # AMSET often lives in an environment of its own; say now if its command
+    # does not run, rather than half-way through a batch
+    from gogophono.tools import amset_cli
+
+    ok, message = amset_cli.check(config)
+    print(f"\nAMSET check: {message}" if ok else f"\nAMSET check: WARNING - {message}")
     print(
         "\nThese are the settings this session started with: your file laid over "
         "the packaged defaults. Edits to the file apply when gogophono restarts."

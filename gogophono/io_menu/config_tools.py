@@ -369,6 +369,12 @@ def settings_summary(config, system_name, *, raw_system=None, settings_path=None
         if key != "anaconda":
             lines.append(_row("  launched with", _or_unset(entry.get("executable_cmd"))))
 
+    from gogophono.tools import amset_cli
+
+    lines.append(_row("AMSET", amset_cli.describe(config)))
+    if amset_cli.configured_command(config) is not None:
+        lines.append(_row("  runs in", "its own environment (PYTHONPATH and user site off)"))
+
     environment = config.get("environment") or {}
     if environment:
         lines += ["", "Job environment"]
