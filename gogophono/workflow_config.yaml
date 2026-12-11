@@ -57,7 +57,8 @@ csf3:
       modules: ["apps/binapps/anaconda3/2023.03"]
     # optional: AMSET in an environment of its own (AMSET and phonopy often
     # clash in one). The full path to that environment's amset command - no
-    # 'conda activate' needed. Left out, 'amset' is taken from the PATH.
+    # 'conda activate' needed. Left out, Tools -> Set up AMSET finds or
+    # installs one and saves it (or 'amset' on the PATH is used).
     # amset:
     #   executable_name: "~/.conda/envs/amset/bin/amset"
 
@@ -132,7 +133,8 @@ csf4:
       modules: ["anaconda3/2022.10"]
     # optional: AMSET in an environment of its own (AMSET and phonopy often
     # clash in one). The full path to that environment's amset command - no
-    # 'conda activate' needed. Left out, 'amset' is taken from the PATH.
+    # 'conda activate' needed. Left out, Tools -> Set up AMSET finds or
+    # installs one and saves it (or 'amset' on the PATH is used).
     # amset:
     #   executable_name: "~/.conda/envs/amset/bin/amset"
   pot_dir: "/opt/software/RI/apps/VASP/5.4.4-iomkl-2020.02/pseudopotentials/potpaw_PBE.54/"
@@ -184,7 +186,8 @@ ARCHER:
       modules: ["PATH"]
     # optional: AMSET in an environment of its own (AMSET and phonopy often
     # clash in one). The full path to that environment's amset command - no
-    # 'conda activate' needed. Left out, 'amset' is taken from the PATH.
+    # 'conda activate' needed. Left out, Tools -> Set up AMSET finds or
+    # installs one and saves it (or 'amset' on the PATH is used).
     # amset:
     #   executable_name: "~/.conda/envs/amset/bin/amset"
   pot_dir: "/mnt/lustre/a2fs-work2/work/e05/e05/shared/ske/VASP/potpaw_PBE.64/"
@@ -233,7 +236,8 @@ GENERIC_SLURM:
       modules: ["PATH"]
     # optional: AMSET in an environment of its own (AMSET and phonopy often
     # clash in one). The full path to that environment's amset command - no
-    # 'conda activate' needed. Left out, 'amset' is taken from the PATH.
+    # 'conda activate' needed. Left out, Tools -> Set up AMSET finds or
+    # installs one and saves it (or 'amset' on the PATH is used).
     # amset:
     #   executable_name: "~/.conda/envs/amset/bin/amset"
   # pot_dir is read as config["pot_dir"], so it belongs at system level - not
@@ -278,7 +282,8 @@ GENERIC_SGE:
       modules: ["PATH"]
     # optional: AMSET in an environment of its own (AMSET and phonopy often
     # clash in one). The full path to that environment's amset command - no
-    # 'conda activate' needed. Left out, 'amset' is taken from the PATH.
+    # 'conda activate' needed. Left out, Tools -> Set up AMSET finds or
+    # installs one and saves it (or 'amset' on the PATH is used).
     # amset:
     #   executable_name: "~/.conda/envs/amset/bin/amset"
   # pot_dir is read as config["pot_dir"], so it belongs at system level - not

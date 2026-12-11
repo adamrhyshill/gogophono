@@ -1609,10 +1609,12 @@ def electrical_menu():
                     electrical.hybrid_gap_submit(opt_path, resources, dry_run)
                     pause()
                 case "5":
+                    _ensure_amset("read the interpolated band gaps", optional=True)
                     electrical.collect_band_gaps(opt_path)
                     pause()
                 case "6":
-                    electrical.wavefunction_collect(opt_path)
+                    if _ensure_amset("build wavefunction.h5"):
+                        electrical.wavefunction_collect(opt_path)
                     pause()
                 case "7":
                     resources = prompt_job_resources()
@@ -1622,11 +1624,15 @@ def electrical_menu():
                     electrical.elastic_collect(opt_path)
                     pause()
                 case "9":
+                    if not _ensure_amset("create the strained cells"):
+                        pause()
+                        continue
                     resources = prompt_job_resources()
                     electrical.deformation_submit(opt_path, resources, dry_run)
                     pause()
                 case "10":
-                    electrical.deformation_collect(opt_path)
+                    if _ensure_amset("build deformation.h5"):
+                        electrical.deformation_collect(opt_path)
                     pause()
                 case "11":
                     # starts from the BORN run (Phonopy -> BORN, option 2): same
@@ -1929,6 +1935,8 @@ def tools_menu():
         item("9. Show my current settings (system, VASP, AMSET, POTCARs)")
         section("VASP input templates (INCAR_*)")
         item("10. Refresh my templates from the packaged versions")
+        section("Programs")
+        item("12. Set up AMSET (find it, or install it in its own environment)")
         item("\nq. Return to main menu")
         choice = menu_choice("\nChoose a tools menu option: ")
 
@@ -2001,6 +2009,9 @@ def tools_menu():
                     if template_dir:
                         workflow.write_structure_settings_template(template_dir)
                     pause()
+                case "12":
+                    amset_setup_menu()
+                    pause()
                 case "q":
                     break
                 case _:
@@ -2055,6 +2066,113 @@ def update_config_menu():
         return
     backup = config_tools.apply_update(plan)
     print(f"Updated. The previous file is saved as {backup}")
+
+
+def amset_setup_menu():
+    """Get a working AMSET with as little as possible asked of the user.
+
+    Finds an existing install first; otherwise offers to make one in an
+    environment of its own (so it cannot clash with phonopy), or takes a path.
+    The result is saved by gogophono - no config file to edit. Returns True
+    when AMSET is ready.
+    """
+    from gogophono.tools import amset_cli
+
+    print(f"AMSET now: {amset_cli.describe()}")
+    ok, message = amset_cli.check()
+    if ok:
+        print(f"AMSET is ready - {message}")
+        if not get_confirm("Set up a different AMSET anyway? (y/n): "):
+            return True
+    else:
+        print("AMSET is not working yet.")
+
+    print("\nLooking for an AMSET that is already installed...")
+    found = amset_cli.detect(verbose=True)
+    if found is None:
+        print("  none found.")
+    elif get_confirm(f"Use the AMSET at {found}? (y/n): "):
+        amset_cli.save(found, "chosen from the installs found")
+        print(f"AMSET is ready: {found}")
+        return True
+
+    route, _ = amset_cli.install_plan(amset_cli.managed_env_path())
+    how = (
+        "with conda, from prebuilt packages (conda-forge)"
+        if route == "conda"
+        else "with pip in a new virtual environment - one package (BoltzTraP2) "
+        "is compiled, which needs a C++ compiler (load one first, e.g. "
+        "'module load gcc', if the install stops)"
+    )
+    print(
+        "\ngogophono can install AMSET for you in a separate environment, so it "
+        "cannot clash with phonopy.\n"
+        f"  It would install {how}.\n"
+        f"  It downloads a few GB (keep at least {amset_cli.MIN_FREE_GB:g} GB free) "
+        "and usually takes 5-30 minutes.\n"
+        "  Run it on a login node: compute nodes often have no internet."
+    )
+    print(f"\n  1. Install it in {amset_cli.managed_env_path()}  (recommended)")
+    print("  2. Install it in another folder (e.g. your work or scratch space)")
+    print("  3. I already have AMSET - enter the path to its 'amset' command")
+    print("  [Enter] Cancel")
+    choice = ask("Choose: ").strip()
+
+    if choice == "3":
+        path = Path(os.path.expanduser(ask(
+            "Path to the 'amset' command (e.g. ~/envs/amset/bin/amset): "
+        ).strip()))
+        ok, message = amset_cli.check_command([str(path)])
+        if ok:
+            amset_cli.save(path, "entered by hand")
+            print(f"AMSET is ready: {path}")
+        else:
+            print(f"That AMSET does not run: {message}")
+        return ok
+    if choice not in ("1", "2"):
+        print("Nothing changed.")
+        return False
+
+    prefix = amset_cli.managed_env_path()
+    if choice == "2":
+        prefix = Path(os.path.expanduser(ask(
+            "Folder for the AMSET environment (a new folder): "
+        ).strip())).resolve()
+    free = amset_cli.free_gb(prefix)
+    if free is not None and free < amset_cli.MIN_FREE_GB:
+        print(
+            f"WARNING: only {free:.1f} GB free where {prefix} would go. The install "
+            "may run out of space - option 2 lets you pick a roomier folder."
+        )
+        if not get_confirm("Install there anyway? (y/n): "):
+            return False
+    print(f"\nInstalling AMSET in {prefix} - the installer's messages follow.")
+    ok, message = amset_cli.setup_environment(prefix)
+    print(f"\n{message}")
+    if ok:
+        print("Saved: gogophono will use this AMSET from now on.")
+    return ok
+
+
+def _ensure_amset(purpose, optional=False):
+    """True when an AMSET command is available; otherwise offer the setup.
+
+    ``optional`` steps carry on without AMSET (with a fallback), so declining
+    returns True for them.
+    """
+    from gogophono.tools import amset_cli
+
+    if amset_cli.available():
+        return True
+    amset_cli.command()  # finds and saves an existing install, if there is one
+    if amset_cli.available():
+        return True
+    print(f"AMSET is needed to {purpose}, but it is not set up yet.")
+    if optional:
+        print("(Without it, a fallback is used - see the message that follows.)")
+    if get_confirm("Set up AMSET now? (y/n): ") and amset_setup_menu():
+        return True
+    return optional
 
 
 def show_settings_menu():
@@ -3399,6 +3517,11 @@ def workflow_electrical_menu():
                         tuple(names[p] for p in dict.fromkeys(picked))
                         or electrical.PROPERTIES
                     )
+                    if "deformation" in properties and not _ensure_amset(
+                        "create the strained cells for the deformation runs"
+                    ):
+                        pause()
+                        continue
                     dry_run = get_confirm(
                         "Dry run (prepare inputs but do NOT submit)? (y/n): "
                     )
@@ -3412,6 +3535,11 @@ def workflow_electrical_menu():
                     if parent_dir is None:
                         pause()
                         continue
+                    # wavefunction.h5 and deformation.h5 need AMSET; the
+                    # elastic and dielectric results are read without it
+                    _ensure_amset(
+                        "build wavefunction.h5 and deformation.h5", optional=True
+                    )
                     workflow.batch_electrical_collect(parent_dir)
                     pause()
                 case "3":

@@ -66,6 +66,9 @@ class _Case(unittest.TestCase):
                 electrical.pp, "_submit_or_dry",
                 lambda path, dry: self.submitted.append(Path(path)) or True,
             ),
+            # plain 'amset': never this machine's saved or found install
+            mock.patch.object(electrical.amset_cli, "_saved_name", lambda: None),
+            mock.patch.object(electrical.amset_cli, "detect", lambda verbose=False: None),
         ]
         for p in patches:
             p.start()

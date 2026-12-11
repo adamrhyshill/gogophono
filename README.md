@@ -607,7 +607,7 @@ warning), the working folder is treated as the structure folder:
 | Phono3py     | inheritance status, fc3 force generation, BORN, thermal conductivity  |
 | Electrical properties | band structure and wavefunction, HSE06 band gap, elastic constants, deformation potentials, dielectric k-mesh check, AMSET material settings |
 | Analysis     | band/DOS plots, thermodynamics, irreps, Grueneisen, lattice energies, polymorph comparison |
-| Tools (`t`)  | input-file checks, file conversion, CIF tidying, structure inspection, structure.yaml template, cleanup |
+| Tools (`t`)  | input-file checks, file conversion, CIF tidying, structure inspection, structure.yaml template, cleanup, AMSET setup |
 
 The main menu also sets four options that apply everywhere:
 
@@ -653,16 +653,38 @@ AMSET and phonopy often cannot be installed in the same environment: they
 need incompatible versions of shared libraries. gogophono never imports
 AMSET. Every AMSET step runs the `amset` command as a separate process, and
 the results come back as files. So AMSET can live in an environment of its
-own:
+own, and gogophono can set that up for you.
 
-```bash
-conda create -n amset python      # a Python version AMSET installs under
-conda activate amset
-pip install amset
-```
+**The easy way: Tools → Set up AMSET.** It needs no knowledge of
+environments:
 
-Then point gogophono at that environment's `amset` in
-`~/.config/gogophono/workflow_config.yaml`, under your system:
+1. It looks for an AMSET that is already installed: in gogophono's own
+   environment folder, in your conda environments, and in the usual
+   `~/miniconda3/envs`, `~/miniforge3/envs`, `~/.conda/envs` (and similar)
+   folders. Each one found is tried, and the first that runs is offered.
+2. If none is found, it offers to install AMSET in a new environment of its
+   own. By default this is `~/.local/share/gogophono/amset-env`, or a folder
+   you choose, for example in your work or scratch space if home is small.
+   - With conda, mamba or micromamba available (for example after
+     `module load anaconda`), it installs prebuilt packages from conda-forge.
+   - Without them, it makes a Python virtual environment and installs AMSET
+     with pip. One package (BoltzTraP2) is then compiled, which needs a C++
+     compiler (`module load gcc`) and Python 3.10 or newer.
+
+   The install downloads a few GB and takes 5–30 minutes. Run it on a login
+   node, because compute nodes usually have no internet. If it fails, the
+   message says why in plain terms (no internet, out of space, no compiler,
+   Python too old) and what to do.
+3. You can also give the path to an `amset` you installed yourself.
+
+The choice is saved in `~/.config/gogophono/amset.yaml`; there is nothing to
+edit. You do not have to open the Tools menu first: when an AMSET step finds
+no AMSET, it searches the same places by itself, and offers the setup if
+nothing is found.
+
+**Choosing the command yourself.** An entry in
+`~/.config/gogophono/workflow_config.yaml`, under your system, overrides the
+saved choice:
 
 ```yaml
   software:
@@ -674,13 +696,16 @@ Then point gogophono at that environment's `amset` in
   environment's own Python, so no `conda activate` is needed, and
   activation does not work from a subprocess or a non-interactive job.
   A command with arguments, such as `conda run -n amset amset`, also works.
-- With an `amset` entry set, the command runs with `PYTHONPATH`, `PYTHONHOME`
+
+**How the command is chosen:** the `workflow_config.yaml` entry, then the
+saved choice, then `amset` on the `PATH` (fine when one environment holds
+everything), then the search above.
+
+- An AMSET from its own environment runs with `PYTHONPATH`, `PYTHONHOME`
   and the user site-packages (`~/.local`) switched off, so nothing from
   gogophono's environment leaks into AMSET's.
-- Without the entry, `amset` is taken from the `PATH`. That is fine when
-  one environment holds everything.
-- **Tools → Show my current settings** shows the AMSET command and checks
-  that `amset --help` runs.
+- **Tools → Show my current settings** shows the AMSET command, where it was
+  set, and checks that `amset --help` runs.
 
 ## phonopy / phono3py versions
 
