@@ -134,6 +134,7 @@ from gogophono.io_menu import magnetism
 from gogophono.io_menu import accuracy
 from gogophono.io_menu import defaults
 from gogophono.workflow import status_report
+from gogophono.tensors import electrical
 from gogophono.tools import lattice_energy
 from gogophono.tools import housekeeping
 from gogophono.tools import struct_inspect
@@ -1534,53 +1535,109 @@ def phono3py_menu():
                     pause()
 
 
-def amset_menu():
+def electrical_menu():
+    # Branch B of the zT workflow for one structure: the material tensors AMSET
+    # needs, each computed on the optimised cell in 3_electrical_calcs
+    # (elastic, deformation, dielectric). The POP frequency is the one AMSET
+    # input that is NOT made here - it is a phonon property (FORCE_SETS + BORN),
+    # computed from the Phonopy menu's BORN sub-menu.
+    dry_run = False
+    parent_folder = Path("./").resolve()
+    last_opt_path = find_opt_final(parent_folder)
     while True:
         clear_screen()
-        menu_title("Amset Menu (WIP)")
-        section("Input calculations")
-        item("1. Wavefunction calculation.")
-        item("2. Deformation calculation.")
-        item("3. Elastic calculation.")
-        item("4. Dielectric calculation.")
-        section("AMSET runs")
-        item("5. Convergence run.")
-        item("6. Production run.")
+        opt_path = last_opt_path
+        menu_title("Electrical Property Calculations")
+        section("Setup")
+        item("1. Update path (optimised calc folder, or a working folder)")
+        item("2. Status of the electrical calculations (and BORN / POP)")
+        section("Elastic constants  -> elastic_constant")
+        item("3. Submit elastic run (IBRION 6, ISIF 3)")
+        item("4. Read elastic tensor")
+        section("Deformation potentials  -> deformation_potential")
+        item("5. Create strained cells (amset deform create) + submit")
+        item("6. Build deformation.h5 (amset deform read)")
+        section("Dielectric  -> static / high-frequency dielectric, piezo")
+        item("7. Submit k-mesh check (2x, 3x the BORN run's mesh)")
+        item("8. Compare meshes and pick the converged tensors")
+        section("AMSET inputs")
+        item("9. Write AMSET material settings (needs the POP frequency too)")
+        print(
+            "   POP frequency: from the PHONON branch, not here - Phonopy -> "
+            "BORN / dielectric -> Compute POP frequency (needs FORCE_SETS + BORN)."
+        )
+        section("Not built yet")
+        item("w. Wavefunction / band gap (WIP)")
+        item("a. AMSET convergence and production runs (WIP)")
+        section("Settings")
+        item(f"d. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
         item("\nq. Return to main menu")
-        choice = menu_choice("\nChoose an amset menu option: ")
+        if dry_run:
+            print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
+        if validate_opt_dir(opt_path):
+            print(f"\n{_path_line(opt_path)}")
+        else:
+            print(
+                f"\nNO OPTIMISED STRUCTURE FOUND IN {parent_folder}. The "
+                "electrical properties are computed on the optimised cell - "
+                "select one with option 1."
+            )
+        choice = menu_choice("\nChoose an electrical property option: ")
 
         with cancellable():
             match choice:
                 case "1":
-                    print("Calculate wavefunction: ")
-                    # one calc for pbesol
-                    # one hybrid
-                    # h5 file and band gap
+                    chosen = prompt_working_path("electrical calculation folders")
+                    if chosen:
+                        last_opt_path, parent_folder = chosen
+                    pause()
                 case "2":
-                    print("Deformation calculation: ")
-                    # Create deform files
-                    # Extract h5 file and bands
+                    electrical.report_status(opt_path)
+                    pause()
                 case "3":
-                    print("Elastic calculation: ")
-                    # Run and write matrix section from elastic
+                    resources = prompt_job_resources()
+                    electrical.elastic_submit(opt_path, resources, dry_run)
+                    pause()
                 case "4":
-                    print("Dielectric calculation: ")
-                    # Calculations with single, double and triple KPOINTS
-                    # Need BORN file here
+                    electrical.elastic_collect(opt_path)
+                    pause()
                 case "5":
-                    print("Convergence run.")
-                    # check all files are present
-                    # need POP file if not generated yet.
-                    # sort out csv files and where things will be loaded
-                    # check convergence from amset files
+                    resources = prompt_job_resources()
+                    electrical.deformation_submit(opt_path, resources, dry_run)
+                    pause()
                 case "6":
-                    print("Production run.")
-                    # rerun with converged choice
-                    # also use tighter spacing
+                    electrical.deformation_collect(opt_path)
+                    pause()
+                case "7":
+                    # starts from the BORN run (Phonopy -> BORN, option 2): same
+                    # method and inputs, denser k-meshes
+                    resources = prompt_job_resources()
+                    electrical.dielectric_submit(opt_path, resources, dry_run)
+                    pause()
+                case "8":
+                    electrical.dielectric_collect(opt_path)
+                    pause()
+                case "9":
+                    electrical.write_amset_settings(opt_path)
+                    pause()
+                case "w":
+                    # reference: 3B/1_WFN - hybrid band gap (scissor) and a dense
+                    # PBEsol run for amset wave -> wavefunction.h5
+                    print("Wavefunction / band gap stage - not implemented yet.")
+                    pause()
+                case "a":
+                    # reference: 4_Amset_calc_stage - interpolation convergence
+                    # (10/20/30), then production over T and doping
+                    print("AMSET runs - not implemented yet.")
+                    pause()
+                case "d":
+                    dry_run = not dry_run
+                    print(f"Dry-run mode {'ON' if dry_run else 'OFF'}.")
+                    pause()
                 case "q":
                     break
                 case _:
-                    print("\nERROR: Invalid choice in amset menu.")
+                    print("\nERROR: Invalid choice in electrical property menu.")
                     pause()
 
 
@@ -3275,13 +3332,86 @@ def workflow_phono3py_menu():
                     pause()
 
 
+def workflow_electrical_menu():
+    # Branch B: batch counterpart of the electrical property menu. The three
+    # tensor calculations run on each optimised cell, in parallel with phono3py;
+    # the dielectric check starts from the BORN run (4).
+    while True:
+        clear_screen()
+        menu_title("Workflow: Batch Electrical Properties (Branch B)")
+        section("Calculations (each skips structures already done or queued)")
+        item("1. Batch submit (elastic, deformation potentials, dielectric k-mesh check)")
+        section("Results")
+        item("2. Batch collect + write AMSET material settings")
+        item("3. Status per structure")
+        print(
+            "\n The dielectric check needs the BORN run set up (workflow option 4).\n"
+            " ! The POP frequency for AMSET is NOT made here: it needs phonons + "
+            "BORN\n   (workflow 3 + 4), then Batch analysis -> 7. Batch POP "
+            "frequencies.\n   Option 2 picks it up where it exists and flags "
+            "where it is missing."
+        )
+        item("\nq. Back to workflow menu")
+        choice = menu_choice("\nChoose an option: ")
+
+        with cancellable():
+            match choice:
+                case "1":
+                    parent_dir = get_valid_dir("Parent dir containing optimised structures")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    print("Which calculations?  [Enter] all three")
+                    print("  1 elastic   2 deformation potentials   3 dielectric k-mesh check")
+                    picked = ask("Numbers (e.g. 1 3): ").replace(",", " ").split()
+                    names = dict(zip("123", electrical.PROPERTIES))
+                    if any(p not in names for p in picked):
+                        print("ERROR: choose from 1, 2 and 3.")
+                        pause()
+                        continue
+                    properties = (
+                        tuple(names[p] for p in dict.fromkeys(picked))
+                        or electrical.PROPERTIES
+                    )
+                    dry_run = get_confirm(
+                        "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                    )
+                    resources = prompt_job_resources()
+                    workflow.batch_electrical_submit(
+                        parent_dir, resources, dry_run, properties
+                    )
+                    pause()
+                case "2":
+                    parent_dir = get_valid_dir("Parent dir containing calculations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    workflow.batch_electrical_collect(parent_dir)
+                    pause()
+                case "3":
+                    parent_dir = get_valid_dir("Parent dir containing calculations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    for struct_dir in workflow._optimised_structure_dirs(parent_dir):
+                        print(f"\n=== {struct_dir.name}")
+                        electrical.report_status(find_opt_final(struct_dir))
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in workflow electrical menu.")
+                    pause()
+
+
 def workflow_menu():
     # The zT pipeline: convergence -> optimisation -> harmonic phonons must go
     # in series, each waiting on the HPC jobs of the one before. The dielectric
     # run only needs the phonon folder that 3's setup creates, so it is queued
     # alongside the phonon force calcs rather than after them. After that it
-    # branches: phono3py (kappa_lattice) and the tensor stage need nothing from
-    # each other and run in parallel. AMSET then takes the values from both.
+    # branches: phono3py (kappa_lattice) and the electrical property stage need
+    # nothing from each other and run in parallel. AMSET then takes the values
+    # from both, plus the POP frequency, which is a phonon property (3 + 4).
     while True:
         clear_screen()
         menu_title("Workflow Menu (high-throughput)")
@@ -3296,9 +3426,16 @@ def workflow_menu():
         item("4. Batch BORN / dielectric (submit / generate BORN)")
         section("In parallel (after 3 and 4)")
         item("5. Branch A: batch phono3py (lattice thermal conductivity)")
-        item("6. Branch B: batch tensors (band gap, deformation, elastic) (WIP)")
-        section("Final (needs both branches)")
+        item(
+            "6. Branch B: batch electrical properties (elastic, deformation, "
+            "dielectric)"
+        )
+        section("Final (needs both branches, plus the POP frequency)")
         item("7. AMSET transport + zT (WIP)")
+        print(
+            "    ! AMSET's POP frequency comes from 3 + 4 (phonons + BORN), not "
+            "from either branch:\n      9 -> 7. Batch POP frequencies, before 7."
+        )
         section("Extra stages")
         item("8. Batch quasi-harmonic approximation (QHA)")
         item("9. Batch analysis & plotting")
@@ -3322,10 +3459,14 @@ def workflow_menu():
                 case "5":
                     workflow_phono3py_menu()
                 case "6":
-                    print("Batch tensor stage - not implemented yet (next step).")
-                    pause()
+                    workflow_electrical_menu()
                 case "7":
                     print("AMSET stage - not implemented yet.")
+                    print(
+                        "It will need, per structure: amset_material_settings.yaml "
+                        "from 6 (option 2), with the POP frequency from 9 -> 7 "
+                        "(phonons + BORN)."
+                    )
                     pause()
                 case "8":
                     workflow_qha_menu()
@@ -3395,7 +3536,7 @@ MAIN_MENU_ITEMS = {
     "2": ("Optimisation", optimisation_menu),
     "3": ("Phonopy", phonopy_menu),
     "4": ("Phono3py", phono3py_menu),
-    "5": ("Amset", amset_menu),
+    "5": ("Electrical properties", electrical_menu),
     "6": ("Analysis", analysis_menu),
     "t": ("Tools", tools_menu),
 }

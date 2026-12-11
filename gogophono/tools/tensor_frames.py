@@ -153,6 +153,55 @@ def write_voigt_csv_frames(csv_path, poscar_path, columns):
     return written
 
 
+def rotate_elastic_voigt(voigt, rotation):
+    """A 6x6 elastic tensor (GPa, standard Voigt xx yy zz yz xz xy) rotated.
+
+    The rank-4 rotation is pymatgen's, which also handles the Voigt factors;
+    a 3x6 piezoelectric or 3x3 dielectric tensor goes through :func:`rotate`.
+    """
+    from pymatgen.analysis.elasticity import ElasticTensor
+
+    rotated = ElasticTensor.from_voigt(np.asarray(voigt, dtype=float)).rotate(
+        np.asarray(rotation, dtype=float), tol=1e-3
+    )
+    return np.asarray(rotated.voigt, dtype=float)
+
+
+def write_elastic_frames(csv_path, voigt, poscar_path):
+    """Write a 6x6 elastic tensor (GPa, standard Voigt) in every frame.
+
+    ``csv_path`` gets the calculation frame (one row per Voigt row, columns
+    xx yy zz yz xz xy), and ``<stem>_<frame>.csv`` beside it each other frame
+    that can be worked out, with ``tensor_frames.json``. Returns the paths
+    written, the calculation-frame CSV first.
+    """
+    import csv
+
+    labels = ["xx", "yy", "zz", "yz", "xz", "xy"]
+    found = rotations(poscar_path)
+    tables = {"calc": np.asarray(voigt, dtype=float)}
+    for frame, rotation in found.items():
+        try:
+            tables[frame] = rotate_elastic_voigt(voigt, rotation)
+        except Exception:
+            continue
+    written = []
+    for frame, table in tables.items():
+        out = Path(csv_path) if frame == "calc" else frame_path(csv_path, frame)
+        with open(out, "w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["row", *labels])
+            for label, row in zip(labels, table):
+                writer.writerow([label, *np.round(row, 4)])
+        written.append(out)
+    if len(tables) > 1:
+        write_frames_record(
+            Path(csv_path).parent, poscar_path,
+            {k: v for k, v in found.items() if k in tables},
+        )
+    return written
+
+
 def read_born(born_path):
     """``(factor_line, epsilon, born_charges)`` from a phonopy BORN file."""
     lines = [

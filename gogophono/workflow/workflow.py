@@ -7,6 +7,7 @@ from gogophono.convergence import magnetic_screen
 from gogophono.optimisation import opt_process
 from gogophono.phonopy_calcs import phonopy_process
 from gogophono.phono3py_calcs import phono3py_process
+from gogophono.tensors import electrical
 from gogophono.io_menu.file_validation import (
     validate_conv_dir,
     validate_opt_dir,
@@ -46,6 +47,7 @@ _STAGE_DIR_NAMES = {
     phonopy_process.OPT_DIR_NAME,
     PHON_DIR_NAME,
     PHON3PY_DIR_NAME,
+    phonopy_process.ELEC_DIR_NAME,
     phonopy_process.AMSET_DIR_NAME,
     phonopy_process.QHA_DIR_NAME,
     phonopy_process.LEGACY_QHA_DIR_NAME,
@@ -3118,6 +3120,148 @@ def _kappa_at(csv_path, temperature):
         return float(best["k_iso [W/m.K]"])
     except (OSError, ValueError, KeyError):
         return None
+
+
+# ---------------------------------------------------------------------------
+# Batch electrical properties (Branch B: the tensors AMSET needs)
+#
+# Runs alongside the phono3py branch, on the optimised cell: elastic constants,
+# deformation potentials and the dielectric k-mesh check (which starts from the
+# BORN run, stage 4). The POP frequency is NOT part of this branch - it comes
+# from the phonons and BORN (stages 3 and 4, then Batch analysis -> POP).
+# ---------------------------------------------------------------------------
+
+ELECTRICAL_SUBMIT = {
+    "elastic": electrical.elastic_submit,
+    "deformation": electrical.deformation_submit,
+    "dielectric": electrical.dielectric_submit,
+}
+
+
+def batch_electrical_submit(
+    parent_dir, resources, dry_run=False, properties=electrical.PROPERTIES
+):
+    """Set up and submit the chosen electrical calculations for every structure.
+
+    Each property is skipped for a structure where it is already finished or
+    queued (see :func:`electrical.property_states`), so the step can be re-run
+    as structures are added. The dielectric check needs the structure's BORN
+    run set up first (Batch BORN / dielectric).
+    """
+    say("Running batch electrical property submission")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    counts = {p: [0, 0, 0] for p in properties}  # submitted, skipped, failed
+    existing = {p: ([], []) for p in properties}  # done, queued
+    no_born = []
+    for struct_dir in progress(struct_dirs):
+        say(f"Running path {struct_dir}")
+        opt_path = find_opt_final(struct_dir)
+        if not validate_opt_dir(opt_path):
+            for p in properties:
+                counts[p][1] += 1
+            print(f"NO OPTIMISATION DATA FOR {struct_dir}! SKIPPING")
+            continue
+        states = electrical.property_states(struct_dir)
+        for prop in properties:
+            done, queued = existing[prop]
+            if _skip_existing(
+                states[prop], struct_dir.name, prop,
+                struct_dir / electrical.ELEC_DIR_NAME, done, queued,
+            ):
+                counts[prop][1] += 1
+                continue
+            if prop == "dielectric" and not (
+                electrical.born_calc_folder(opt_path) / "INCAR"
+            ).is_file():
+                counts[prop][1] += 1
+                no_born.append(struct_dir.name)
+                continue
+            try:
+                ok = ELECTRICAL_SUBMIT[prop](opt_path, resources, dry_run)
+            except Exception as exc:
+                ok = False
+                print(f"ERROR processing {prop} for {struct_dir}: {_describe_exc(exc)}")
+            counts[prop][0 if ok else 2] += 1
+
+    print("Batch electrical property submission complete:")
+    for prop in properties:
+        sub, skip, fail = counts[prop]
+        print(f"  {prop:<12} {sub} submitted, {skip} skipped, {fail} failed")
+    for prop in properties:
+        done, queued = existing[prop]
+        if done or queued:
+            print(f" {prop}:")
+            _report_existing(done, queued)
+    if no_born:
+        print(
+            "  No BORN/dielectric run set up yet (submit it with Batch BORN / "
+            f"dielectric first) - dielectric check skipped: {', '.join(no_born)}"
+        )
+
+
+def batch_electrical_collect(parent_dir):
+    """Read every finished electrical calculation and write the AMSET settings.
+
+    For each structure: the elastic tensor, deformation.h5 (amset deform read),
+    the dielectric k-mesh comparison, then amset_material_settings.yaml from
+    whatever is available - with the POP frequency taken from the phonon
+    branch where it has been computed, and flagged where it has not. Writes
+    batch_electrical_summary.csv in ``parent_dir``.
+    """
+    say("Running batch electrical property collection")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+
+    rows = []
+    for struct_dir in progress(struct_dirs):
+        opt_path = find_opt_final(struct_dir)
+        if not validate_opt_dir(opt_path):
+            continue
+        print(f"\n=== {struct_dir.name}")
+        states = electrical.property_states(struct_dir)
+        try:
+            if states["elastic"] == "complete":
+                electrical.elastic_collect(opt_path)
+            h5 = struct_dir / electrical.ELEC_DIR_NAME / electrical.DEFORM_DIR / (
+                electrical.DEFORMATION_H5
+            )
+            if states["deformation"] == "complete" and not h5.is_file():
+                electrical.deformation_collect(opt_path)
+            if electrical.dielectric_points(opt_path):
+                electrical.dielectric_collect(opt_path)
+            electrical.write_amset_settings(opt_path)
+            settings, missing, _ = electrical.amset_settings(opt_path)
+        except Exception as exc:
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+            continue
+        row = {"structure": struct_dir.name}
+        for key in electrical.SETTINGS_ORDER:
+            row[key] = "set" if key in settings else "missing"
+        rows.append(row)
+
+    if not rows:
+        print("No optimised structures to collect.")
+        return
+    summary = Path(_search_root(parent_dir)) / "batch_electrical_summary.csv"
+    with open(summary, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    complete = [r["structure"] for r in rows if "missing" not in r.values()]
+    no_pop = [r["structure"] for r in rows if r["pop_frequency"] == "missing"]
+    print(
+        f"\nElectrical collection complete: {len(complete)} of {len(rows)} "
+        f"structure(s) have every AMSET material setting. Summary: {summary}"
+    )
+    if no_pop:
+        print(
+            "  POP frequency still needed (phonons + BORN, then Batch analysis -> "
+            f"Batch POP frequencies): {', '.join(no_pop)}"
+        )
 
 
 def batch_qha_setup(parent_dir, strains, relax, resources, dry_run=False):

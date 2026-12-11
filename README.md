@@ -9,7 +9,9 @@ structure or a folder of many; per-structure menus cover inspection and fixes.
 
 The end goal is the thermoelectric figure of merit, zT: lattice thermal
 conductivity from phono3py, combined with electronic transport from AMSET. The
-AMSET and tensor stages are still being built (see [Status](#status)).
+The electrical property calculations (elastic, deformation and dielectric
+tensors) are in place; the AMSET stage is still being built (see
+[Status](#status)).
 
 ## Installation
 
@@ -200,12 +202,14 @@ inside it:
     2_phonopy_calcs/             harmonic phonons: displacements, FORCE_SETS,
         born_calc/               force constants, BORN
     3_phono3py_calcs/            third-order force constants and kappa runs
+    3_electrical_calcs/          elastic, deformation and dielectric runs for AMSET
     4_amset_calcs/               electronic transport (in progress)
     qha_calcs/                   optional quasi-harmonic volumes
     analysis/
         phonons/                 bands, DOS, thermal properties, POP frequency
         qha/                     E-V curve, QHA summary, Grueneisen
         lattice_thermal/         kappa convergence, kappa_lattice_vs_T*.csv
+        electrical/              elastic and dielectric tensors, AMSET settings
         transport/, zt/          (in progress)
 ```
 
@@ -419,8 +423,9 @@ Each folder gets a `tensor_frames.json` with the rotation from the
 calculation frame to each frame. The isotropic average (`k_iso`) is the same
 in every frame. The `input` frame is available for structures standardised by
 this version, whose `symmetry.yaml` records the rotation from the input.
-Elastic constants and transport tensors from the tensor and AMSET stages will
-follow the same pattern.
+The elastic tensor (`elastic_tensor.csv`) and the dielectric tensors
+(`dielectric_tensors.csv`) from the electrical property stage follow the same
+pattern. Transport tensors from the AMSET stage will too.
 
 #### Carrying the order through
 
@@ -491,9 +496,26 @@ The stages run in this order:
      (`fc2.hdf5` is taken from step 2, not recomputed). Then a q-point
      convergence sweep, mesh selection, and `kappa_lattice` against
      temperature.
-   - **Tensors** (band gap, deformation potentials, elastic constants), for
-     AMSET. In progress.
-5. **AMSET and zT**, combining both branches. In progress.
+   - **Electrical properties**, the material tensors AMSET needs, on the
+     optimised cell in `3_electrical_calcs/`:
+     - elastic constants: one IBRION = 6, ISIF = 3 run (ENCUT at least
+       1.3x ENMAX, since it uses the stress);
+     - deformation potentials: `amset deform create`, a static ICORELEVEL = 1
+       run on the bulk cell and each strained cell (one job array), then
+       `amset deform read` for `deformation.h5`. AMSET must be installed where
+       gogophono runs;
+     - dielectric: the BORN run repeated on 2x and 3x its k-mesh. The
+       coarsest mesh within 2% of the next denser one is used. In the SrTiO3
+       reference run the static dielectric was 287 on the optimisation's
+       6x6x6 mesh and 352 on 12x12x12 and 18x18x18, so the BORN run's mesh
+       alone is not enough.
+
+     Collecting writes `analysis/electrical/amset_material_settings.yaml`.
+5. **AMSET and zT**, combining both branches. In progress. AMSET's
+   `pop_frequency` comes from neither branch: it is a phonon property, built
+   from `FORCE_SETS` (step 2) and `BORN` (step 3) by **Batch analysis → Batch
+   POP frequencies**. The settings file picks it up when it exists and marks
+   it missing when it does not.
 
 Notes on the phono3py branch:
 
@@ -571,6 +593,7 @@ warning), the working folder is treated as the structure folder:
 | Optimisation | set up, check, reoptimise, restart, diagnostics                       |
 | Phonopy      | symmetry, force generation, stability check, BORN/POP, QHA            |
 | Phono3py     | inheritance status, fc3 force generation, BORN, thermal conductivity  |
+| Electrical properties | elastic constants, deformation potentials, dielectric k-mesh check, AMSET material settings |
 | Analysis     | band/DOS plots, thermodynamics, irreps, Grueneisen, lattice energies, polymorph comparison |
 | Tools (`t`)  | input-file checks, file conversion, CIF tidying, structure inspection, structure.yaml template, cleanup |
 
@@ -643,7 +666,8 @@ v4. Older versions use the built-in `--wigner` option.
 | ------------------------------------------------------ | -------------------------- |
 | Convergence, optimisation, phonopy, QHA, BORN/POP, phono3py | working                |
 | Batch versions of all of the above                     | working                    |
-| AMSET menu and the batch tensor and AMSET stages       | placeholders, being built  |
+| Electrical properties (elastic, deformation, dielectric), single and batch | working; deformation needs AMSET on the cluster |
+| Wavefunction / band gap and the AMSET stage            | placeholders, being built  |
 | zT plots                                               | not yet implemented        |
 | Phono3py lifetime / JDOS options                       | placeholders               |
 

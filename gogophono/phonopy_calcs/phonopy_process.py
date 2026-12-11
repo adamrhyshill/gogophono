@@ -38,11 +38,14 @@ PHON_ARRAY_MAX_CONCURRENT = 20
 #               1_structure_optimisation
 #               2_phonopy_calcs          harmonic force constants
 #               3_phono3py_calcs         anharmonic -> lattice thermal conductivity
+#               3_electrical_calcs       elastic, deformation and dielectric
+#                                        tensors for AMSET (parallel to phono3py)
 #               4_amset_calcs            electronic transport
 #               qha_calcs                (optional) thermal expansion
 #               analysis/phonons         bands, DOS, thermal properties, irreps
 #                       /qha             E-V curve, QHA summary, Grueneisen
 #                       /lattice_thermal kappa_lattice
+#                       /electrical      elastic / dielectric tensors, AMSET settings
 #                       /transport       Seebeck, conductivity, kappa_electronic
 #                       /zt              figure of merit
 PHON_DIR_NAME = "2_phonopy_calcs"
@@ -52,6 +55,9 @@ LEGACY_QHA_DIR_NAME = "3_qha_calcs"
 # the anharmonic stage, built by gogophono.phono3py_calcs.phono3py_process - it
 # inherits this folder's structure, VASP inputs and force constants
 PHON3PY_DIR_NAME = "3_phono3py_calcs"
+# the electrical property calculations (gogophono.tensors.electrical), Branch B
+# of the workflow: numbered 3 as it runs in parallel with phono3py
+ELEC_DIR_NAME = "3_electrical_calcs"
 # reserved for the stage still to be built out (amset menu)
 AMSET_DIR_NAME = "4_amset_calcs"
 
@@ -62,6 +68,7 @@ ANALYSIS_SUBDIRS = {
     QHA_DIR_NAME: "qha",
     LEGACY_QHA_DIR_NAME: "qha",
     PHON3PY_DIR_NAME: "lattice_thermal",
+    ELEC_DIR_NAME: "electrical",
     AMSET_DIR_NAME: "transport",
 }
 # the combined figure of merit, which no single calculation folder produces
