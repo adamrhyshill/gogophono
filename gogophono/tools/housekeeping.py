@@ -34,6 +34,21 @@ REMOVABLE_NAMES = (
 )
 
 
+def _still_needed(path):
+    """True for scratch a later step still reads.
+
+    The electrical stage's dense run (3_electrical_calcs/wavefunction) keeps
+    its WAVECAR until ``amset wave`` has turned it into wavefunction.h5.
+    """
+    folder = path.parent
+    return (
+        path.name == "WAVECAR"
+        and folder.name == "wavefunction"
+        and folder.parent.name == "3_electrical_calcs"
+        and not (folder / "wavefunction.h5").exists()
+    )
+
+
 def _human_bytes(n_bytes):
     """Human-readable byte size (GB/MB/KB)."""
     size = float(n_bytes)
@@ -51,7 +66,7 @@ def find_removable(parent_dir):
     total = 0
     for name in REMOVABLE_NAMES:
         for path in parent.rglob(name):
-            if path.is_file():
+            if path.is_file() and not _still_needed(path):
                 try:
                     total += path.stat().st_size
                 except OSError:
@@ -78,7 +93,8 @@ def preview_cleanup(parent_dir):
         print(f"  {name:<12} x {by_name[name]}")
     print(
         f"Total: {len(paths)} file(s), {_human_bytes(total)} reclaimable.\n"
-        "(vasprun.xml, OUTCAR, CONTCAR/POSCAR.Opt and FORCE_SETS are kept.)"
+        "(vasprun.xml, OUTCAR, CONTCAR/POSCAR.Opt and FORCE_SETS are kept, and\n"
+        "so is a dense band-structure WAVECAR until wavefunction.h5 is built.)"
     )
     return paths, total
 

@@ -8,6 +8,14 @@ dielectric run) is set up. Each property follows the SrTiO3 reference run
 =============  ==================================  ===============================
 property       calculation                         AMSET setting
 =============  ==================================  ===============================
+band           one static run on 3x the            wavefunction_coefficients
+structure      optimisation's k-mesh, LWAVE on,    (wavefunction.h5), and the
+               then ``amset wave`` (1_WFN/         vasprun.xml AMSET interpolates
+               PBESol_high_K)
+band gap       one static HSE06 run on the         bandgap (scissor)
+               optimisation's mesh
+               (1_WFN/Hybrid_band_gap); gaps from
+               ``amset plot band --stats``
 elastic        one IBRION = 6, ISIF = 3 run on     elastic_constant (TOTAL, relaxed
                the optimised cell (3_Elastic)      ion, GPa)
 deformation    ``amset deform create``, then a     deformation_potential
@@ -36,12 +44,15 @@ when it exists, and flags it as missing when it does not.
 Layout::
 
     <structure>/3_electrical_calcs/
+        wavefunction/            dense run: vasprun.xml, WAVECAR, wavefunction.h5
+        hybrid_gap/              the HSE06 run
         elastic/                 the IBRION = 6 run
         deformation/             POSCAR (bulk), POSCAR-NN (amset deform create),
                                  disp-00 (bulk), disp-01 ... (static runs),
                                  deformation.h5
         dielectric/k_<mesh>/     the BORN run's inputs on a denser mesh
     <structure>/analysis/electrical/
+        band_gap.yaml            both gaps; bandgap_for_amset (+ band_*.pdf)
         elastic_tensor.csv       (+ _ieee, _input)
         dielectric_convergence.csv
         dielectric_tensors.csv   the chosen mesh's tensors, in every frame
@@ -50,6 +61,8 @@ Layout::
 
 import csv
 import math
+import os
+import re
 import shutil
 import subprocess as sp
 from pathlib import Path
@@ -66,19 +79,59 @@ from gogophono.tensors import vasp_tensors as vt
 from gogophono.tools import submission, symmetry, tensor_frames
 
 ELEC_DIR_NAME = pp.ELEC_DIR_NAME
+WAVEFUNCTION_DIR = "wavefunction"
+HYBRID_DIR = "hybrid_gap"
 ELASTIC_DIR = "elastic"
 DEFORM_DIR = "deformation"
 DIELECTRIC_DIR = "dielectric"
 ANALYSIS_SUBDIR = pp.ANALYSIS_SUBDIRS[ELEC_DIR_NAME]
 
-PROPERTIES = ("elastic", "deformation", "dielectric")
+PROPERTIES = ("wavefunction", "hybrid_gap", "elastic", "deformation", "dielectric")
+PROPERTY_NAMES = {
+    "wavefunction": "dense band structure + wavefunction",
+    "hybrid_gap": "hybrid (HSE06) band gap",
+    "elastic": "elastic constants",
+    "deformation": "deformation potentials",
+    "dielectric": "dielectric k-mesh check",
+}
 
+WAVEFUNCTION_SUB = "wavefunction_VASP.sub"
+HYBRID_SUB = "hybrid_gap_VASP.sub"
 ELASTIC_SUB = "elastic_VASP.sub"
 DEFORM_SUB_STEM = "deformation_VASP"
 DIELECTRIC_SUB = "dielectric_VASP.sub"
 
 SETTINGS_NAME = "amset_material_settings.yaml"
 DEFORMATION_H5 = "deformation.h5"
+WAVEFUNCTION_H5 = "wavefunction.h5"
+BAND_GAP_NAME = "band_gap.yaml"
+
+# The dense band structure AMSET interpolates (its vasprun.xml) and the
+# wavefunction coefficients it takes overlaps from (WAVECAR -> amset wave ->
+# wavefunction.h5), in one static run. AMSET: "a k-point mesh density at least
+# twice that needed to converge the total energy"; the reference used 3x
+# (18x18x18 from the optimisation's 6x6x6). Gamma-centred, so the mesh holds
+# Gamma and, for even meshes, the zone-boundary points where band edges sit.
+WAVEFUNCTION_K_FACTOR = 3
+WAVEFUNCTION_TAGS = {"IBRION": -1, "NSW": 0, "LWAVE": ".TRUE.", "LCHARG": ".FALSE."}
+
+# The band gap AMSET's `bandgap` setting scissors the bands to. Semi-local
+# functionals underestimate it (SrTiO3: PBEsol 1.645 eV, HSE06 2.902 eV), so it
+# comes from a static HSE06 run on the optimisation's mesh: PBE-based
+# (GGA = PE), 25% exact exchange (VASP's default AEXX), screened at 0.2 /A.
+# +U is switched off - the hybrid treats the localised states itself.
+HYBRID_TAGS = {
+    "IBRION": -1, "NSW": 0, "LHFCALC": ".TRUE.", "HFSCREEN": 0.2, "GGA": "PE",
+    "LDAU": ".FALSE.", "LWAVE": ".FALSE.", "LCHARG": ".FALSE.",
+}
+
+# a gap read from the k-mesh alone (no AMSET to interpolate) is only as good as
+# the mesh: SrTiO3's hybrid run on a 6x6x6 Monkhorst-Pack mesh, which misses
+# both band edges, gives 3.47 eV against AMSET's interpolated 2.902 eV
+MESH_GAP_NOTE = (
+    "read from the k-mesh (AMSET not available to interpolate): an overestimate "
+    "when the band edges fall between k-points"
+)
 
 # Elastic constants by finite differences: VASP strains the cell (+-1.5%, six
 # strains) and displaces each ion, both as central differences (NFREE = 2). The
@@ -105,6 +158,8 @@ DIELECTRIC_CONV_TOL = 0.02
 
 # AMSET settings in the order the reference settings.yaml lists them
 SETTINGS_ORDER = (
+    "bandgap",
+    "wavefunction_coefficients",
     "deformation_potential",
     "elastic_constant",
     "static_dielectric",
@@ -175,6 +230,14 @@ def _mesh_size(mesh):
     return math.prod(mesh)
 
 
+def _single_run_state(folder, sub_name):
+    return submission.job_state(
+        folder, sub_name,
+        done=_complete(folder / "OUTCAR"),
+        has_output=(folder / "OUTCAR").is_file(),
+    )
+
+
 def property_states(struct_dir):
     """``{property: state}`` for one structure's electrical calculations.
 
@@ -195,6 +258,8 @@ def property_states(struct_dir):
 
     meshes = _dielectric_mesh_dirs(diel) if diel.is_dir() else []
     return {
+        "wavefunction": _single_run_state(base / WAVEFUNCTION_DIR, WAVEFUNCTION_SUB),
+        "hybrid_gap": _single_run_state(base / HYBRID_DIR, HYBRID_SUB),
         "elastic": submission.job_state(
             elastic, ELASTIC_SUB,
             done=_complete(elastic / "OUTCAR"),
@@ -218,12 +283,16 @@ def report_status(opt_path):
     states = property_states(struct_dir)
     print(f"Electrical property calculations in {elec_folder(opt_path)}:")
     for prop in PROPERTIES:
-        print(f"  {prop:<12} {states[prop]}")
+        print(f"  {PROPERTY_NAMES[prop]:<38} {states[prop]}")
+    record = _read_band_gap_record(opt_path) or {}
+    for run, label in (("wavefunction", "semi-local"), ("hybrid_gap", "HSE06")):
+        if record.get(run):
+            print(f"    {label} gap: {record[run]['gap']:.3f} eV")
     born = "present" if (pp._phon_folder(opt_path) / "BORN").is_file() else "missing"
     pop = _read_pop_frequency(opt_path)
-    print(f"  {'BORN':<12} {born}   (stage 4; the dielectric check starts from it)")
+    print(f"  {'BORN':<38} {born}   (stage 4; the dielectric check starts from it)")
     print(
-        f"  {'POP freq.':<12} "
+        f"  {'POP frequency':<38} "
         + (f"{pop:.4f} THz" if pop is not None else f"missing - {POP_NOTE}")
     )
     settings = analysis_folder(opt_path) / SETTINGS_NAME
@@ -287,6 +356,271 @@ def _write_and_submit(folder, driver, job_name, sub_name, resources, dry_run):
     path = folder / sub_name
     path.write_text(contents)
     return pp._submit_or_dry(path, dry_run)
+
+
+# ---------------------------------------------------------------------------
+# band structure, wavefunction and band gap
+
+
+def _gamma_mesh(kpoints_path, factor=1):
+    """Make an automatic KPOINTS Gamma-centred and scale it; the new mesh or None."""
+    parsed = pp._automatic_mesh(kpoints_path)
+    if parsed is None:
+        return None
+    lines, mesh = parsed
+    mesh = [n if n <= 1 else n * factor for n in mesh]
+    lines[2] = "Gamma\n"
+    lines[3] = "  ".join(str(n) for n in mesh) + "\n"
+    Path(kpoints_path).write_text("".join(lines))
+    return mesh
+
+
+def wavefunction_submit(
+    opt_path,
+    resources=hpc.JobResources(12, "1-0", 1),
+    dry_run=False,
+    factor=WAVEFUNCTION_K_FACTOR,
+):
+    """Set up and submit the dense band-structure run (WAVECAR + vasprun.xml).
+
+    Same functional as every other run (the phonon template), static, on
+    ``factor`` x the optimisation's k-mesh, Gamma-centred, with LWAVE on for
+    ``amset wave``. Its vasprun.xml is the band structure the AMSET run
+    interpolates. Returns True when submitted (or prepared).
+    """
+    if not _require_opt(opt_path):
+        return False
+    folder = elec_folder(opt_path) / WAVEFUNCTION_DIR
+    resources = hpc.resolve_resources_for_poscar(resources, Path(opt_path) / "POSCAR.Opt")
+    if not _prepare_unit_cell(folder, opt_path, resources):
+        return False
+    mesh = _gamma_mesh(folder / "KPOINTS", factor)
+    if mesh is None:
+        print(
+            f"ERROR: {folder / 'KPOINTS'} is not an automatic mesh, so it cannot "
+            "be scaled for the dense band structure."
+        )
+        return False
+    vp.incar_change(
+        folder / "INCAR", list(WAVEFUNCTION_TAGS), list(WAVEFUNCTION_TAGS.values()),
+        add_missing=True,
+    )
+    print(
+        f"Submitting the dense band-structure run on {'x'.join(map(str, mesh))} "
+        f"(Gamma-centred, {factor}x the optimisation's mesh, LWAVE on) in {folder}."
+    )
+    return _write_and_submit(
+        folder, "run_single.py", "VASP_wavefunction", WAVEFUNCTION_SUB,
+        resources, dry_run,
+    )
+
+
+def hybrid_gap_submit(
+    opt_path, resources=hpc.JobResources(12, "1-0", 1), dry_run=False
+):
+    """Set up and submit the static HSE06 run for the band gap.
+
+    On the optimisation's mesh, made Gamma-centred. Returns True when
+    submitted (or prepared).
+    """
+    if not _require_opt(opt_path):
+        return False
+    folder = elec_folder(opt_path) / HYBRID_DIR
+    resources = hpc.resolve_resources_for_poscar(resources, Path(opt_path) / "POSCAR.Opt")
+    if not _prepare_unit_cell(folder, opt_path, resources):
+        return False
+    incar = folder / "INCAR"
+    had_u = vp._is_true(vp.parse_incar(incar).get("LDAU", ".FALSE."))
+    if _gamma_mesh(folder / "KPOINTS") is None:
+        print(
+            f"WARNING: {folder / 'KPOINTS'} is not an automatic mesh - kept as "
+            "it is. Check it holds the band edges, or rely on AMSET's interpolation."
+        )
+    vp.incar_change(incar, ["METAGGA"], [None])
+    vp.incar_change(incar, list(HYBRID_TAGS), list(HYBRID_TAGS.values()), add_missing=True)
+    if had_u:
+        print("+U switched off for the hybrid run (LDAU = .FALSE.).")
+    print(f"Submitting the HSE06 band-gap run (static) in {folder}.")
+    return _write_and_submit(
+        folder, "run_single.py", "VASP_hybrid_gap", HYBRID_SUB, resources, dry_run
+    )
+
+
+_INDIRECT = re.compile(r"Indirect band gap:\s*(-?[\d.]+)\s*eV")
+_DIRECT = re.compile(r"Direct band gap:\s*(-?[\d.]+)\s*eV")
+
+
+def parse_band_stats(text):
+    """The gap from ``amset plot band --stats`` output, or None.
+
+    Returns ``{"gap", "direct_gap", "indirect", "metal"}``. AMSET prints the
+    indirect line only for an indirect gap, so the fundamental gap is the
+    indirect one when it is there and the direct one otherwise.
+    """
+    if "System is metallic" in text:
+        return {"gap": 0.0, "direct_gap": None, "indirect": False, "metal": True}
+    direct = _DIRECT.search(text)
+    indirect = _INDIRECT.search(text)
+    if not direct and not indirect:
+        return None
+    direct_gap = float(direct.group(1)) if direct else None
+    gap = float(indirect.group(1)) if indirect else direct_gap
+    return {
+        "gap": gap, "direct_gap": direct_gap, "indirect": bool(indirect),
+        "metal": False,
+    }
+
+
+def read_band_gap(opt_path, run):
+    """The band gap of a finished ``run`` ("wavefunction" or "hybrid_gap").
+
+    AMSET's interpolated value (``amset plot band --stats``, which also writes
+    band_<run>.pdf beside the results) when AMSET is available, otherwise the
+    gap on the k-mesh from EIGENVAL, marked as such. Returns a dict with "gap",
+    "direct_gap", "indirect", "metal", "source", "mesh", or None.
+    """
+    folder = elec_folder(opt_path) / (
+        WAVEFUNCTION_DIR if run == "wavefunction" else HYBRID_DIR
+    )
+    if not _complete(folder / "OUTCAR") or not (folder / "vasprun.xml").is_file():
+        return None
+    parsed = pp._automatic_mesh(folder / "KPOINTS") if (folder / "KPOINTS").is_file() else None
+    mesh = "x".join(map(str, parsed[1])) if parsed else "?"
+
+    out_dir = analysis_folder(opt_path)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result = _amset(
+        folder,
+        ["plot", "band", "vasprun.xml", "--stats", "--directory", str(out_dir),
+         "--prefix", run],
+        f"interpolate the {run} band structure",
+        env={**os.environ, "MPLBACKEND": "Agg"},
+        quiet_missing=True,
+    )
+    stats = parse_band_stats(result.stdout) if result is not None else None
+    if stats is not None:
+        (out_dir / f"band_stats_{run}.txt").write_text(result.stdout)
+        stats["source"] = "AMSET interpolation (amset plot band --stats)"
+    else:
+        mesh_gap = vp.get_band_gap(folder / "EIGENVAL")
+        if mesh_gap is None:
+            print(f"ERROR: could not read a band gap from {folder}.")
+            return None
+        gap = mesh_gap[0]
+        stats = {
+            "gap": gap, "direct_gap": None, "indirect": None,
+            "metal": gap <= pp.METALLIC_GAP, "source": MESH_GAP_NOTE,
+        }
+    stats["mesh"] = mesh
+    return stats
+
+
+def collect_band_gaps(opt_path):
+    """Read both band gaps and write band_gap.yaml; return ``{run: gap dict}``.
+
+    The value for AMSET's ``bandgap`` is the hybrid gap; with no hybrid run,
+    AMSET is left with the semi-local bands unscissored (and the record says so).
+    """
+    import yaml
+
+    gaps = {}
+    for run in ("wavefunction", "hybrid_gap"):
+        gap = read_band_gap(opt_path, run)
+        if gap is not None:
+            gaps[run] = gap
+    if not gaps:
+        print(
+            "ERROR: neither the dense band-structure run nor the hybrid run has "
+            f"finished in {elec_folder(opt_path)}."
+        )
+        return None
+
+    labels = {"wavefunction": "semi-local (dense mesh)", "hybrid_gap": "HSE06"}
+    print("Band gaps:")
+    for run, g in gaps.items():
+        kind = "metal" if g["metal"] else (
+            "indirect" if g["indirect"] else "direct" if g["indirect"] is False else ""
+        )
+        print(f"  {labels[run]:<24} {g['gap']:.3f} eV  {kind:<9} ({g['mesh']}; {g['source']})")
+
+    hybrid = gaps.get("hybrid_gap")
+    record = {run: dict(g) for run, g in gaps.items()}
+    if hybrid is None:
+        record["bandgap_for_amset"] = None
+        print(
+            "No hybrid gap yet: AMSET would use the semi-local bands without a "
+            "scissor, which underestimates the gap."
+        )
+    elif hybrid["metal"]:
+        record["bandgap_for_amset"] = None
+        print("The hybrid run is metallic, so there is no gap to scissor to.")
+    else:
+        record["bandgap_for_amset"] = hybrid["gap"]
+        semi = gaps.get("wavefunction")
+        if semi is not None and not semi["metal"]:
+            print(
+                f"AMSET bandgap = {hybrid['gap']:.3f} eV (scissor "
+                f"{hybrid['gap'] - semi['gap']:+.3f} eV on the dense bands)."
+            )
+        if hybrid["source"] == MESH_GAP_NOTE:
+            print(
+                "WARNING: the hybrid gap was read from its k-mesh, not "
+                "interpolated - run this again where AMSET is installed."
+            )
+
+    out = analysis_folder(opt_path) / BAND_GAP_NAME
+    out.write_text(
+        "# Band gaps (eV) from the electrical property calculations.\n"
+        "# bandgap_for_amset is the HSE06 gap, AMSET's 'bandgap' setting.\n"
+        + yaml.safe_dump(record, sort_keys=False)
+    )
+    print(f"Written to {out}")
+    return gaps
+
+
+def wavefunction_collect(opt_path):
+    """Build wavefunction.h5 from the dense run with ``amset wave``.
+
+    AMSET's default energy cutoff (1.5 eV) decides which bands are kept, as it
+    does for ``amset deform read``, so the two files hold the same bands as
+    long as neither is given its own cutoff. Returns the path, or None.
+    """
+    folder = elec_folder(opt_path) / WAVEFUNCTION_DIR
+    if not _complete(folder / "OUTCAR"):
+        print(f"ERROR: the dense band-structure run in {folder} has not finished.")
+        return None
+    missing = [n for n in ("WAVECAR", "vasprun.xml") if not (folder / n).is_file()]
+    if missing:
+        print(
+            f"ERROR: {missing} missing in {folder}. WAVECAR needs LWAVE = .TRUE.; "
+            "if it was cleaned up, rerun the dense band-structure calculation."
+        )
+        return None
+    result = _amset(folder, ["wave"], "extract the wavefunction coefficients")
+    if result is None:
+        return None
+    (folder / "amset_wave.txt").write_text(result.stdout)
+    h5 = folder / WAVEFUNCTION_H5
+    if not h5.is_file():
+        print(f"ERROR: amset wave did not write {h5}.")
+        return None
+    print(
+        f"Wavefunction coefficients written to {h5}. The WAVECAR beside it can "
+        "now be cleaned up (Workflow -> c)."
+    )
+    return h5
+
+
+def _read_band_gap_record(opt_path):
+    import yaml
+
+    path = analysis_folder(opt_path) / BAND_GAP_NAME
+    if not path.is_file():
+        return None
+    try:
+        return yaml.safe_load(path.read_text()) or {}
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -382,13 +716,21 @@ def _write_matrix_csv(path, matrix):
 # deformation potentials
 
 
-def _amset(folder, args, action):
-    """Run an ``amset`` command in ``folder``; the CompletedProcess or None."""
+def _amset(folder, args, action, env=None, quiet_missing=False):
+    """Run an ``amset`` command in ``folder``; the CompletedProcess or None.
+
+    ``quiet_missing`` is for callers with a fallback: a missing amset is then
+    a one-line note rather than an error.
+    """
     try:
         return sp.run(
-            ["amset", *args], cwd=folder, check=True, capture_output=True, text=True
+            ["amset", *args], cwd=folder, check=True, capture_output=True,
+            text=True, env=env,
         )
     except FileNotFoundError:
+        if quiet_missing:
+            print(f"NOTE: 'amset' not found, so could not {action}.")
+            return None
         print(
             f"ERROR: could not {action}: the 'amset' command was not found. "
             "Install AMSET (pip install amset) in the environment gogophono runs "
@@ -484,6 +826,7 @@ def deformation_collect(opt_path):
     if result is None:
         return None
     say(result.stdout)
+    (folder / "amset_deform_read.txt").write_text(result.stdout)
     h5 = folder / DEFORMATION_H5
     if not h5.is_file():
         print(f"ERROR: amset deform read did not write {h5}.")
@@ -819,6 +1162,32 @@ def amset_settings(opt_path, tol=DIELECTRIC_CONV_TOL):
             "no finished dielectric run (BORN run, stage 4, or the k-mesh check)"
         )
 
+    record = _read_band_gap_record(opt_path)
+    if record and record.get("bandgap_for_amset") is not None:
+        settings["bandgap"] = float(record["bandgap_for_amset"])
+        hybrid = record.get("hybrid_gap") or {}
+        if hybrid.get("source") == MESH_GAP_NOTE:
+            notes.append(f"bandgap {MESH_GAP_NOTE}")
+    elif record and record.get("hybrid_gap"):
+        missing["bandgap"] = "the hybrid run is metallic - no gap to scissor to"
+    else:
+        missing["bandgap"] = (
+            "no hybrid (HSE06) gap yet - without it AMSET uses the semi-local "
+            "bands unscissored (run the hybrid gap, then 'read band gaps')"
+        )
+
+    wave = folder / WAVEFUNCTION_DIR
+    if (wave / WAVEFUNCTION_H5).is_file():
+        settings["wavefunction_coefficients"] = str((wave / WAVEFUNCTION_H5).resolve())
+        notes.append(
+            f"band structure for AMSET: {(wave / 'vasprun.xml').resolve()}"
+        )
+    else:
+        missing["wavefunction_coefficients"] = (
+            "wavefunction.h5 not built yet (dense band-structure run, then "
+            "'build wavefunction.h5')"
+        )
+
     h5 = folder / DEFORM_DIR / DEFORMATION_H5
     if h5.is_file():
         settings["deformation_potential"] = str(h5.resolve())
@@ -859,7 +1228,8 @@ def write_amset_settings(opt_path, tol=DIELECTRIC_CONV_TOL):
             if isinstance(value, (list, tuple)):
                 parts.append(_yaml_matrix(key, value))
             elif isinstance(value, float):
-                parts.append(f"{key}: {value:.4f}\n")
+                digits = 3 if key == "bandgap" else 4
+                parts.append(f"{key}: {value:.{digits}f}\n")
             else:
                 parts.append(f"{key}: {value}\n")
         elif key in missing:

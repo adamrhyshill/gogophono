@@ -3132,6 +3132,8 @@ def _kappa_at(csv_path, temperature):
 # ---------------------------------------------------------------------------
 
 ELECTRICAL_SUBMIT = {
+    "wavefunction": electrical.wavefunction_submit,
+    "hybrid_gap": electrical.hybrid_gap_submit,
     "elastic": electrical.elastic_submit,
     "deformation": electrical.deformation_submit,
     "dielectric": electrical.dielectric_submit,
@@ -3224,6 +3226,13 @@ def batch_electrical_collect(parent_dir):
         print(f"\n=== {struct_dir.name}")
         states = electrical.property_states(struct_dir)
         try:
+            if "complete" in (states["wavefunction"], states["hybrid_gap"]):
+                electrical.collect_band_gaps(opt_path)
+            wave_h5 = struct_dir / electrical.ELEC_DIR_NAME / (
+                electrical.WAVEFUNCTION_DIR
+            ) / electrical.WAVEFUNCTION_H5
+            if states["wavefunction"] == "complete" and not wave_h5.is_file():
+                electrical.wavefunction_collect(opt_path)
             if states["elastic"] == "complete":
                 electrical.elastic_collect(opt_path)
             h5 = struct_dir / electrical.ELEC_DIR_NAME / electrical.DEFORM_DIR / (

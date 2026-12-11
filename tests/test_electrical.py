@@ -279,7 +279,9 @@ class BatchTests(_Case):
         }
         with mock.patch.dict(workflow.ELECTRICAL_SUBMIT, fake):
             workflow.batch_electrical_submit(self.tmp, RES, dry_run=True)
-        self.assertEqual(called, ["elastic", "deformation"])
+        self.assertEqual(
+            called, ["wavefunction", "hybrid_gap", "elastic", "deformation"]
+        )
 
     def test_finished_property_is_skipped(self):
         from gogophono.workflow import workflow
@@ -295,6 +297,159 @@ class BatchTests(_Case):
                 self.tmp, RES, dry_run=True, properties=("elastic",)
             )
         self.assertEqual(called, [])
+
+
+AMSET_STATS_INDIRECT = """Band structure information
+Indirect band gap: 2.902 eV
+Direct band gap: 3.293 eV
+"""
+
+
+class BandStructureSubmitTests(_Case):
+    def test_dense_run_is_three_times_the_mesh_and_writes_wavecar(self):
+        self.assertTrue(electrical.wavefunction_submit(self.opt, RES, dry_run=True))
+        folder = self.elec / "wavefunction"
+        lines = (folder / "KPOINTS").read_text().splitlines()
+        self.assertEqual(lines[2], "Gamma")
+        self.assertEqual(lines[3].split(), ["18", "18", "18"])
+        incar = vp.parse_incar(folder / "INCAR")
+        self.assertEqual(incar["LWAVE"], ".TRUE.")
+        self.assertEqual(str(incar["NSW"]), "0")
+        self.assertEqual(self.submitted, [folder / electrical.WAVEFUNCTION_SUB])
+
+    def test_hybrid_run_is_hse06_without_u(self):
+        _write(self.opt / "KPOINTS", "auto\n0\nMonkhorst-Pack\n6 6 6\n0 0 0\n")
+        with mock.patch.object(
+            electrical.vp, "write_incar",
+            lambda path, cutoff, name, stage, cores=12, nodes=1: path.with_name(name).write_text(
+                f"ENCUT={cutoff}\nGGA=PS\nLDAU=.TRUE.\nMETAGGA=SCAN\n"
+            ),
+        ):
+            self.assertTrue(electrical.hybrid_gap_submit(self.opt, RES, dry_run=True))
+        folder = self.elec / "hybrid_gap"
+        incar = vp.parse_incar(folder / "INCAR")
+        self.assertEqual(incar["LHFCALC"], ".TRUE.")
+        self.assertEqual(incar["GGA"], "PE")
+        self.assertEqual(float(incar["HFSCREEN"]), 0.2)
+        self.assertEqual(incar["LDAU"], ".FALSE.")
+        self.assertNotIn("METAGGA", incar)
+        lines = (folder / "KPOINTS").read_text().splitlines()
+        self.assertEqual(lines[2], "Gamma")
+        self.assertEqual(lines[3].split(), ["6", "6", "6"])
+
+
+class BandStatsTests(unittest.TestCase):
+    def test_indirect_gap_is_the_fundamental_one(self):
+        stats = electrical.parse_band_stats(AMSET_STATS_INDIRECT)
+        self.assertEqual(stats["gap"], 2.902)
+        self.assertEqual(stats["direct_gap"], 3.293)
+        self.assertTrue(stats["indirect"])
+
+    def test_direct_only(self):
+        stats = electrical.parse_band_stats("Direct band gap: 1.200 eV\n")
+        self.assertEqual(stats["gap"], 1.2)
+        self.assertFalse(stats["indirect"])
+
+    def test_metal(self):
+        stats = electrical.parse_band_stats(
+            "System is metallic, cannot not print band stats\n"
+        )
+        self.assertTrue(stats["metal"])
+
+    @unittest.skipUnless(REFERENCE.is_dir(), "SrTiO3 reference run not present")
+    def test_reference_amset_output(self):
+        # the user's own `amset plot band --stats` output for the two runs
+        hybrid = (REFERENCE / "1_WFN/Hybrid_band_gap/band_gap.txt").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        pbesol = (REFERENCE / "1_WFN/PBESol_high_K/band_gap.txt").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        self.assertEqual(electrical.parse_band_stats(hybrid)["gap"], 2.902)
+        self.assertEqual(electrical.parse_band_stats(pbesol)["gap"], 1.645)
+
+
+def _vasprun_done(folder, eigenval=None):
+    _write(folder / "OUTCAR", DONE)
+    _write(folder / "vasprun.xml", "<modeling/>")
+    _write(folder / "KPOINTS", "auto\n0\nGamma\n6 6 6\n0 0 0\n")
+    if eigenval:
+        _write(folder / "EIGENVAL", eigenval)
+
+
+class BandGapCollectTests(_Case):
+    def _amset(self, outputs, calls):
+        def run(args, cwd=None, **kw):
+            calls.append(list(args))
+            if args[1] == "wave":
+                _write(Path(cwd) / "wavefunction.h5")
+                return mock.Mock(stdout="Writing coefficients to wavefunction.h5")
+            return mock.Mock(stdout=outputs[Path(cwd).name], stderr="")
+        return run
+
+    def test_hybrid_gap_becomes_amset_bandgap(self):
+        _vasprun_done(self.elec / "wavefunction")
+        _vasprun_done(self.elec / "hybrid_gap")
+        _write(self.elec / "wavefunction" / "WAVECAR")
+        outputs = {
+            "wavefunction": "Indirect band gap: 1.645 eV\nDirect band gap: 1.948 eV\n",
+            "hybrid_gap": AMSET_STATS_INDIRECT,
+        }
+        calls = []
+        with mock.patch.object(electrical.sp, "run", self._amset(outputs, calls)):
+            gaps = electrical.collect_band_gaps(self.opt)
+            h5 = electrical.wavefunction_collect(self.opt)
+        self.assertEqual(gaps["hybrid_gap"]["gap"], 2.902)
+        self.assertIn("--stats", calls[0])
+        self.assertEqual(calls[-1], ["amset", "wave"])
+        self.assertTrue(h5.is_file())
+
+        text = electrical.write_amset_settings(self.opt).read_text()
+        self.assertIn("bandgap: 2.902", text)
+        self.assertIn("wavefunction_coefficients:", text)
+        # bandgap leads, as in the reference settings.yaml
+        self.assertLess(text.index("bandgap:"), text.index("wavefunction_coefficients:"))
+
+    def test_without_amset_the_mesh_gap_is_used_and_marked(self):
+        _vasprun_done(self.elec / "hybrid_gap")
+
+        def missing(*a, **k):
+            raise FileNotFoundError
+
+        with mock.patch.object(electrical.sp, "run", missing), mock.patch.object(
+            electrical.vp, "get_band_gap", lambda path: (3.47, 1.46, 4.93)
+        ):
+            gaps = electrical.collect_band_gaps(self.opt)
+        self.assertEqual(gaps["hybrid_gap"]["gap"], 3.47)
+        self.assertEqual(gaps["hybrid_gap"]["source"], electrical.MESH_GAP_NOTE)
+        text = electrical.write_amset_settings(self.opt).read_text()
+        self.assertIn("bandgap: 3.470", text)
+        self.assertIn("read from the k-mesh", text)
+
+    def test_no_hybrid_leaves_bandgap_unset_with_reason(self):
+        text = electrical.write_amset_settings(self.opt).read_text()
+        self.assertIn("# bandgap: NOT SET - no hybrid (HSE06) gap yet", text)
+
+    def test_wave_needs_the_wavecar(self):
+        _vasprun_done(self.elec / "wavefunction")
+        with mock.patch.object(electrical.sp, "run") as run:
+            self.assertIsNone(electrical.wavefunction_collect(self.opt))
+            run.assert_not_called()
+
+
+class CleanupKeepsWavecarTests(unittest.TestCase):
+    def test_wavecar_kept_until_wavefunction_h5(self):
+        from gogophono.tools import housekeeping
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        wave = _write(tmp / "STO" / "3_electrical_calcs" / "wavefunction" / "WAVECAR")
+        other = _write(tmp / "STO" / "3_electrical_calcs" / "elastic" / "WAVECAR")
+        paths, _ = housekeeping.find_removable(tmp)
+        self.assertEqual(paths, [other])
+        _write(wave.parent / "wavefunction.h5")
+        paths, _ = housekeeping.find_removable(tmp)
+        self.assertEqual(sorted(paths), sorted([wave, other]))
 
 
 class ElasticFrameTests(unittest.TestCase):

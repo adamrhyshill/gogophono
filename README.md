@@ -202,14 +202,16 @@ inside it:
     2_phonopy_calcs/             harmonic phonons: displacements, FORCE_SETS,
         born_calc/               force constants, BORN
     3_phono3py_calcs/            third-order force constants and kappa runs
-    3_electrical_calcs/          elastic, deformation and dielectric runs for AMSET
+    3_electrical_calcs/          band structure, HSE06 gap, elastic, deformation
+                                 and dielectric runs for AMSET
     4_amset_calcs/               electronic transport (in progress)
     qha_calcs/                   optional quasi-harmonic volumes
     analysis/
         phonons/                 bands, DOS, thermal properties, POP frequency
         qha/                     E-V curve, QHA summary, Grueneisen
         lattice_thermal/         kappa convergence, kappa_lattice_vs_T*.csv
-        electrical/              elastic and dielectric tensors, AMSET settings
+        electrical/              band gaps, elastic and dielectric tensors,
+                                 AMSET settings
         transport/, zt/          (in progress)
 ```
 
@@ -498,6 +500,16 @@ The stages run in this order:
      temperature.
    - **Electrical properties**, the material tensors AMSET needs, on the
      optimised cell in `3_electrical_calcs/`:
+     - band structure: one static run on 3x the optimisation's k-mesh
+       (Gamma-centred, `LWAVE = .TRUE.`). Its `vasprun.xml` is the band
+       structure AMSET interpolates, and `amset wave` turns its `WAVECAR`
+       into `wavefunction.h5`. Cleanup keeps that `WAVECAR` until then;
+     - band gap: one static HSE06 run on the optimisation's mesh, for
+       AMSET's `bandgap` (scissor). Both gaps are read with `amset plot
+       band --stats`, which interpolates between k-points. Without AMSET
+       the gap on the mesh is used and marked as such: it overestimates
+       when the band edges fall between k-points (SrTiO3 HSE06 on a 6x6x6
+       Monkhorst-Pack mesh: 3.47 eV on the mesh, 2.902 eV interpolated);
      - elastic constants: one IBRION = 6, ISIF = 3 run (ENCUT at least
        1.3x ENMAX, since it uses the stress);
      - deformation potentials: `amset deform create`, a static ICORELEVEL = 1
@@ -593,7 +605,7 @@ warning), the working folder is treated as the structure folder:
 | Optimisation | set up, check, reoptimise, restart, diagnostics                       |
 | Phonopy      | symmetry, force generation, stability check, BORN/POP, QHA            |
 | Phono3py     | inheritance status, fc3 force generation, BORN, thermal conductivity  |
-| Electrical properties | elastic constants, deformation potentials, dielectric k-mesh check, AMSET material settings |
+| Electrical properties | band structure and wavefunction, HSE06 band gap, elastic constants, deformation potentials, dielectric k-mesh check, AMSET material settings |
 | Analysis     | band/DOS plots, thermodynamics, irreps, Grueneisen, lattice energies, polymorph comparison |
 | Tools (`t`)  | input-file checks, file conversion, CIF tidying, structure inspection, structure.yaml template, cleanup |
 
@@ -666,8 +678,8 @@ v4. Older versions use the built-in `--wigner` option.
 | ------------------------------------------------------ | -------------------------- |
 | Convergence, optimisation, phonopy, QHA, BORN/POP, phono3py | working                |
 | Batch versions of all of the above                     | working                    |
-| Electrical properties (elastic, deformation, dielectric), single and batch | working; deformation needs AMSET on the cluster |
-| Wavefunction / band gap and the AMSET stage            | placeholders, being built  |
+| Electrical properties (band structure, band gap, elastic, deformation, dielectric), single and batch | working; `amset` needed on the cluster |
+| AMSET stage                                            | placeholder, being built   |
 | zT plots                                               | not yet implemented        |
 | Phono3py lifetime / JDOS options                       | placeholders               |
 

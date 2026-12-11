@@ -1551,23 +1551,27 @@ def electrical_menu():
         section("Setup")
         item("1. Update path (optimised calc folder, or a working folder)")
         item("2. Status of the electrical calculations (and BORN / POP)")
+        section("Band structure & gap  -> wavefunction_coefficients, bandgap")
+        item("3. Submit dense band-structure run (3x k-mesh, WAVECAR)")
+        item("4. Submit hybrid (HSE06) band-gap run")
+        item("5. Read band gaps (semi-local and HSE06)")
+        item("6. Build wavefunction.h5 (amset wave)")
         section("Elastic constants  -> elastic_constant")
-        item("3. Submit elastic run (IBRION 6, ISIF 3)")
-        item("4. Read elastic tensor")
+        item("7. Submit elastic run (IBRION 6, ISIF 3)")
+        item("8. Read elastic tensor")
         section("Deformation potentials  -> deformation_potential")
-        item("5. Create strained cells (amset deform create) + submit")
-        item("6. Build deformation.h5 (amset deform read)")
+        item("9. Create strained cells (amset deform create) + submit")
+        item("10. Build deformation.h5 (amset deform read)")
         section("Dielectric  -> static / high-frequency dielectric, piezo")
-        item("7. Submit k-mesh check (2x, 3x the BORN run's mesh)")
-        item("8. Compare meshes and pick the converged tensors")
+        item("11. Submit k-mesh check (2x, 3x the BORN run's mesh)")
+        item("12. Compare meshes and pick the converged tensors")
         section("AMSET inputs")
-        item("9. Write AMSET material settings (needs the POP frequency too)")
+        item("13. Write AMSET material settings (needs the POP frequency too)")
         print(
             "   POP frequency: from the PHONON branch, not here - Phonopy -> "
             "BORN / dielectric -> Compute POP frequency (needs FORCE_SETS + BORN)."
         )
         section("Not built yet")
-        item("w. Wavefunction / band gap (WIP)")
         item("a. AMSET convergence and production runs (WIP)")
         section("Settings")
         item(f"d. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
@@ -1595,35 +1599,46 @@ def electrical_menu():
                     electrical.report_status(opt_path)
                     pause()
                 case "3":
+                    # reference: 3B/1_WFN/PBESol_high_K (18^3 from 6^3)
+                    resources = prompt_job_resources()
+                    electrical.wavefunction_submit(opt_path, resources, dry_run)
+                    pause()
+                case "4":
+                    # reference: 3B/1_WFN/Hybrid_band_gap
+                    resources = prompt_job_resources()
+                    electrical.hybrid_gap_submit(opt_path, resources, dry_run)
+                    pause()
+                case "5":
+                    electrical.collect_band_gaps(opt_path)
+                    pause()
+                case "6":
+                    electrical.wavefunction_collect(opt_path)
+                    pause()
+                case "7":
                     resources = prompt_job_resources()
                     electrical.elastic_submit(opt_path, resources, dry_run)
                     pause()
-                case "4":
+                case "8":
                     electrical.elastic_collect(opt_path)
                     pause()
-                case "5":
+                case "9":
                     resources = prompt_job_resources()
                     electrical.deformation_submit(opt_path, resources, dry_run)
                     pause()
-                case "6":
+                case "10":
                     electrical.deformation_collect(opt_path)
                     pause()
-                case "7":
+                case "11":
                     # starts from the BORN run (Phonopy -> BORN, option 2): same
                     # method and inputs, denser k-meshes
                     resources = prompt_job_resources()
                     electrical.dielectric_submit(opt_path, resources, dry_run)
                     pause()
-                case "8":
+                case "12":
                     electrical.dielectric_collect(opt_path)
                     pause()
-                case "9":
+                case "13":
                     electrical.write_amset_settings(opt_path)
-                    pause()
-                case "w":
-                    # reference: 3B/1_WFN - hybrid band gap (scissor) and a dense
-                    # PBEsol run for amset wave -> wavefunction.h5
-                    print("Wavefunction / band gap stage - not implemented yet.")
                     pause()
                 case "a":
                     # reference: 4_Amset_calc_stage - interpolation convergence
@@ -3333,14 +3348,17 @@ def workflow_phono3py_menu():
 
 
 def workflow_electrical_menu():
-    # Branch B: batch counterpart of the electrical property menu. The three
-    # tensor calculations run on each optimised cell, in parallel with phono3py;
-    # the dielectric check starts from the BORN run (4).
+    # Branch B: batch counterpart of the electrical property menu. The band
+    # structure, band gap and tensor calculations run on each optimised cell, in
+    # parallel with phono3py; the dielectric check starts from the BORN run (4).
     while True:
         clear_screen()
         menu_title("Workflow: Batch Electrical Properties (Branch B)")
         section("Calculations (each skips structures already done or queued)")
-        item("1. Batch submit (elastic, deformation potentials, dielectric k-mesh check)")
+        item(
+            "1. Batch submit (band structure, HSE06 gap, elastic, deformation, "
+            "dielectric)"
+        )
         section("Results")
         item("2. Batch collect + write AMSET material settings")
         item("3. Status per structure")
@@ -3361,12 +3379,14 @@ def workflow_electrical_menu():
                     if parent_dir is None:
                         pause()
                         continue
-                    print("Which calculations?  [Enter] all three")
-                    print("  1 elastic   2 deformation potentials   3 dielectric k-mesh check")
+                    keys = [str(n) for n in range(1, len(electrical.PROPERTIES) + 1)]
+                    names = dict(zip(keys, electrical.PROPERTIES))
+                    print("Which calculations?  [Enter] all of them")
+                    for key, prop in names.items():
+                        print(f"  {key} {electrical.PROPERTY_NAMES[prop]}")
                     picked = ask("Numbers (e.g. 1 3): ").replace(",", " ").split()
-                    names = dict(zip("123", electrical.PROPERTIES))
                     if any(p not in names for p in picked):
-                        print("ERROR: choose from 1, 2 and 3.")
+                        print(f"ERROR: choose from {', '.join(keys)}.")
                         pause()
                         continue
                     properties = (
@@ -3427,8 +3447,8 @@ def workflow_menu():
         section("In parallel (after 3 and 4)")
         item("5. Branch A: batch phono3py (lattice thermal conductivity)")
         item(
-            "6. Branch B: batch electrical properties (elastic, deformation, "
-            "dielectric)"
+            "6. Branch B: batch electrical properties (band gap, elastic, "
+            "deformation, dielectric)"
         )
         section("Final (needs both branches, plus the POP frequency)")
         item("7. AMSET transport + zT (WIP)")
