@@ -590,6 +590,164 @@ def phono3py_status(struct_dir):
     }
 
 
+_JOB_STATE_TEXT = {
+    "complete": "COMPLETE",
+    "submitted": "queued / running",
+    "unknown": "queued / running (or stopped)",
+    "prepared": "prepared, NOT submitted",
+    "none": "not started",
+}
+
+
+_ELEC_SHORT = {
+    "wavefunction": "Band structure",
+    "hybrid_gap": "HSE06 gap run",
+    "elastic": "Elastic",
+    "deformation": "Deformation",
+    "dielectric": "Dielectric check",
+}
+
+
+def _print_zt_stages(status):
+    """The stages after the phonons, for an optimised structure: phono3py (if
+    not shown already), Branch B, the POP frequency and AMSET - each saying
+    what it still needs, and the workflow option that makes it."""
+    if not status["phono3py"]["started"]:
+        print("    Phono3py    : not started (Workflow 5, after the phonons, 3)")
+    elec = status["electrical"]
+    if elec.get("error"):
+        print(f"    Electrical  : {elec['text']}")
+    elif not elec["started"]:
+        print("    Electrical  : not started (Branch B: Workflow 6 -> 1)")
+    else:
+        print("    Electrical (Branch B):")
+        for label, text in elec["rows"]:
+            print(f"      {label:<16}: {text}")
+        print(f"      {'Band gaps':<16}: {elec['gaps_text']}")
+        collected = (
+            "written (amset_material_settings.yaml)" if elec["collected"]
+            else "not collected yet (6 -> 2)"
+        )
+        print(f"      {'AMSET settings':<16}: {collected}")
+    print(f"    POP freq.   : {status['pop']['text']}")
+    amset = status["amset"]
+    if amset.get("error"):
+        print(f"    AMSET       : {amset['text']}")
+    elif not amset["started"]:
+        print(
+            "    AMSET       : not started - needs Branch B (6) and the POP "
+            "frequency (9 -> 7)"
+        )
+    elif not amset["ready"]:
+        print("    AMSET       : NOT READY - still needs:")
+        for m in amset["missing"]:
+            print(f"      {m.label:<29} {m.step}")
+    else:
+        line = f"    AMSET       : inputs ready; {amset['progress_text']}"
+        if amset["next_step"]:
+            line += f" - next: {amset['next_step']}"
+        print(line)
+    if amset.get("started") and amset.get("optional"):
+        for m in amset["optional"]:
+            print(f"      optional: {m.label} - {m.step} (else bands unscissored)")
+
+
+def pop_status(struct_dir):
+    """The POP frequency AMSET needs: a phonon property (FORCE_SETS + BORN).
+
+    ``text`` says the value, or what it is still waiting for and the workflow
+    option that makes it.
+    """
+    from gogophono.tensors import electrical
+
+    struct_dir = Path(struct_dir)
+    pop = electrical._read_pop_frequency(find_opt_final(struct_dir))
+    if pop is not None:
+        return {"done": True, "value": pop, "text": f"{pop:.4f} THz"}
+    phon = struct_dir / PHON_DIR_NAME
+    needs = [
+        name for name, ok in (
+            ("FORCE_SETS (3)", (phon / "FORCE_SETS").is_file()),
+            ("BORN (4)", (phon / "BORN").is_file()),
+        ) if not ok
+    ]
+    if needs:
+        text = f"pending - needs {' and '.join(needs)} first, then 9 -> 7"
+    else:
+        text = "pending - FORCE_SETS and BORN are ready: run 9 -> 7"
+    return {"done": False, "value": None, "text": text}
+
+
+def electrical_status(struct_dir):
+    """How far Branch B (the electrical property calculations) has got.
+
+    ``started`` is False when there is no 3_electrical_calcs folder.
+    ``collected`` is True once its results have been read into the AMSET
+    material settings file (workflow 6 -> 2).
+    """
+    from gogophono.tensors import electrical
+
+    struct_dir = Path(struct_dir)
+    if not (struct_dir / electrical.ELEC_DIR_NAME).is_dir():
+        return {"started": False}
+    states = electrical.property_states(struct_dir)
+    opt_dir = find_opt_final(struct_dir)
+    rows = [
+        (_ELEC_SHORT.get(prop, prop), _JOB_STATE_TEXT.get(state, state))
+        for prop, state in states.items()
+    ]
+    record = electrical._read_band_gap_record(opt_dir) or {}
+    gaps = [
+        f"{label} {record[run]['gap']:.3f} eV"
+        for run, label in (("wavefunction", "semi-local"), ("hybrid_gap", "HSE06"))
+        if (record.get(run) or {}).get("gap") is not None
+    ]
+    n_done = sum(state == "complete" for state in states.values())
+    settings = electrical.analysis_folder(opt_dir) / electrical.SETTINGS_NAME
+    return {
+        "started": True,
+        "rows": rows,
+        "gaps_text": ", ".join(gaps) if gaps else "not read yet",
+        "n_done": n_done,
+        "n_total": len(states),
+        "collected": settings.is_file(),
+    }
+
+
+def amset_status(struct_dir):
+    """Whether the AMSET stage can run, and how far it has got.
+
+    ``ready`` is the same check the AMSET submission makes; ``missing`` lists
+    each input still needed with the workflow option that makes it. ``started``
+    is False when nothing AMSET needs exists yet (no Branch B folder, no POP
+    frequency, no AMSET folder): one line covers that case.
+    """
+    from gogophono.tensors import electrical
+    from gogophono.transport import amset_runs
+
+    struct_dir = Path(struct_dir)
+    opt_dir = find_opt_final(struct_dir)
+    started = any((
+        (struct_dir / electrical.ELEC_DIR_NAME).is_dir(),
+        (struct_dir / amset_runs.AMSET_DIR_NAME).is_dir(),
+        electrical._read_pop_frequency(opt_dir) is not None,
+    ))
+    if not started:
+        return {"started": False, "ready": False, "results": False}
+    ready = amset_runs.readiness(opt_dir, "workflow")
+    text, step = amset_runs.stage_progress(opt_dir, "workflow")
+    results = (amset_runs.analysis_folder(opt_dir) / amset_runs.TRANSPORT_CSV).is_file()
+    return {
+        "started": True,
+        "ready": ready.ready,
+        "missing": ready.missing,
+        "optional": ready.optional,
+        "progress_text": text,
+        "next_step": step,
+        "results": results,
+    }
+
+
 def find_gas_optimisations(parent_dir):
     """Return gas-phase optimisation folders (``Gas_mols/1_<mol>_optimisation``)
     under ``parent_dir``, sorted by name. These have no convergence stage."""
@@ -704,6 +862,27 @@ def structure_status(struct_dir):
     opt = optimisation_report(struct_dir)
     phonopy = phonopy_status(struct_dir)
     phono3py = phono3py_status(struct_dir)
+    # the zT stages after the phonons; each runs on the optimised cell, so
+    # they are only looked at once there is one
+    elec = {"started": False}
+    pop = {"done": False, "text": ""}
+    amset = {"started": False, "ready": False, "results": False}
+    if opt["optimised"]:
+        for name, read in (
+            ("electrical", electrical_status), ("pop", pop_status),
+            ("amset", amset_status),
+        ):
+            try:
+                value = read(struct_dir)
+            except Exception as exc:
+                value = {"started": True, "error": str(exc), "done": False,
+                         "ready": False, "results": False, "text": f"unknown ({exc})"}
+            if name == "electrical":
+                elec = value
+            elif name == "pop":
+                pop = value
+            else:
+                amset = value
     return {
         "name": Path(struct_dir).name,
         "conv_text": conv_text,
@@ -717,6 +896,9 @@ def structure_status(struct_dir):
         "opt_failed": opt["failed"],
         "phonopy": phonopy,
         "phono3py": phono3py,
+        "electrical": elec,
+        "pop": pop,
+        "amset": amset,
         "failed": _is_failed_text(conv_text)
         or screen["failed"]
         or opt["failed"]
@@ -729,7 +911,9 @@ def report_progress(parent_dir):
     """Print a progress report for everything under ``parent_dir``.
 
     Crystal structures are reported through the full convergence -> processing
-    -> optimisation -> phonopy pipeline; gas-phase reference molecules are
+    -> optimisation -> phonopy -> phono3py pipeline, then the zT stages (Branch
+    B, the POP frequency, AMSET), each naming what it still needs and the
+    workflow option that makes it; gas-phase reference molecules are
     reported separately with only their optimisation status. Any stage that has
     failed is flagged, and the optimisation line names which optimisation folder
     is selected as the latest.
@@ -752,6 +936,7 @@ def report_progress(parent_dir):
         n_conv = n_proc = n_opt = n_failed = 0
         n_screen_needed = n_screen_done = 0
         n_unstable = n_superseded = n_unreplaced = 0
+        n_elec_collected = n_pop = n_amset_ready = n_amset_results = 0
         for i, struct in enumerate(structures, 1):
             try:
                 status = structure_status(struct)
@@ -824,6 +1009,12 @@ def report_progress(parent_dir):
                 print(f"      Kappa runs      : {phono3py['kappa_text']}")
                 print(f"      Selected mesh   : {phono3py['selection_text']}")
                 print(f"      kappa(T) export : {phono3py['export_text']}")
+            if status["optimised"]:
+                _print_zt_stages(status)
+                n_elec_collected += bool(status["electrical"].get("collected"))
+                n_pop += bool(status["pop"].get("done"))
+                n_amset_ready += bool(status["amset"].get("ready"))
+                n_amset_results += bool(status["amset"].get("results"))
             print()
         total = len(structures)
         screens = (
@@ -835,6 +1026,18 @@ def report_progress(parent_dir):
             f"{n_proc}/{total} processed, {screens}{n_opt}/{total} optimised, "
             f"{n_failed}/{total} with failures."
         )
+        if n_opt:
+            print(
+                f"zT stages: {n_elec_collected}/{n_opt} Branch B collected (6 -> 2), "
+                f"{n_pop}/{n_opt} POP frequencies (9 -> 7), "
+                f"{n_amset_ready}/{n_opt} ready for AMSET (7), "
+                f"{n_amset_results}/{n_opt} with transport results."
+            )
+            if n_amset_ready < n_opt:
+                print(
+                    "  A structure not ready for AMSET lists what it still needs "
+                    "above, with the option that makes it."
+                )
         if n_unstable or n_superseded:
             print(
                 f"Stability: {n_unstable}/{total} unstable (last recorded check), "

@@ -1585,6 +1585,9 @@ def electrical_menu():
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
         if validate_opt_dir(opt_path):
             print(f"\n{_path_line(opt_path)}")
+            # the same check the AMSET submission makes, so the menu says up
+            # front what is still missing and which option makes it
+            print(f"AMSET: {amset_runs.readiness_line(opt_path, 'single')}")
         else:
             print(
                 f"\nNO OPTIMISED STRUCTURE FOUND IN {parent_folder}. The "
@@ -2292,7 +2295,9 @@ def workflow_amset_menu():
         print(
             "\n Each structure needs: Branch B collected (6 -> 2) and its POP "
             "frequency\n (9 -> 7). Structures still missing an input are listed "
-            "and skipped.\n Each AMSET run takes one whole node."
+            "and skipped.\n Each AMSET run takes one whole node.\n"
+            " Option 5 (or the workflow menu's p) shows, per structure, what is "
+            "still missing\n and the option that makes it."
         )
         item("\nq. Back to workflow menu")
         choice = menu_choice("\nChoose an option: ")
@@ -2336,7 +2341,9 @@ def workflow_amset_menu():
                         continue
                     for struct_dir in workflow._optimised_structure_dirs(parent_dir):
                         print(f"\n=== {struct_dir.name}")
-                        amset_runs.report_status(find_opt_final(struct_dir))
+                        amset_runs.report_status(
+                            find_opt_final(struct_dir), route="workflow"
+                        )
                     pause()
                 case "q":
                     break
@@ -3764,9 +3771,12 @@ def workflow_menu():
         item("8. Batch quasi-harmonic approximation (QHA)")
         item("9. Batch analysis & plotting")
         section("Reporting & housekeeping")
-        item("s. Batch results summary (CSV)")
+        item("s. Batch results summary (CSV, incl. the zT stages and AMSET readiness)")
         item("c. Batch cleanup (reclaim disk)")
-        item("p. Check calculation progress")
+        item(
+            "p. Check calculation progress (every stage, and what each next "
+            "stage still needs)"
+        )
         item("\nq. Return to main menu")
         choice = menu_choice("\nChoose a workflow menu option: ")
 

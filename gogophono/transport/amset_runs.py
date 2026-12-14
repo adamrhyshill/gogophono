@@ -279,6 +279,303 @@ def report_problems(name, problems):
         print(f"  {key}: {reason}")
 
 
+# ---------------------------------------------------------------------------
+# readiness: what is still missing, and which menu option makes it
+#
+# The two routes reach the same calculations through different menus: the
+# single-structure menus (Electrical properties, Phonopy) and the batch
+# workflow menu. Each AMSET input names the calculation it comes from, the
+# option that runs it and - where a run's output still has to be read into a
+# file - the option that collects it.
+
+ROUTES = ("single", "workflow")
+
+
+class _Source(NamedTuple):
+    label: str
+    calc: object  # the electrical.PROPERTIES entry it comes from, or None
+    run: tuple  # (single, workflow)
+    collect: object = None  # (single, workflow), or None: read directly
+
+
+_SOURCES = {
+    "wavefunction_coefficients": _Source(
+        "wavefunction.h5", "wavefunction",
+        ("Electrical 3", "Workflow 6 -> 1"), ("Electrical 6", "Workflow 6 -> 2"),
+    ),
+    "band structure": _Source(
+        "band structure (vasprun.xml)", "wavefunction",
+        ("Electrical 3", "Workflow 6 -> 1"),
+    ),
+    "deformation_potential": _Source(
+        "deformation.h5", "deformation",
+        ("Electrical 9", "Workflow 6 -> 1"), ("Electrical 10", "Workflow 6 -> 2"),
+    ),
+    "elastic_constant": _Source(
+        "elastic tensor", "elastic", ("Electrical 7", "Workflow 6 -> 1"),
+    ),
+    "dielectric": _Source(
+        "dielectric tensors", None,
+        ("Phonopy 5 -> 2 (the BORN run)", "Workflow 4 (the BORN run)"),
+    ),
+    "pop_frequency": _Source(
+        "POP frequency", None,
+        ("Phonopy 5 -> 4, needs FORCE_SETS + BORN",
+         "Workflow 9 -> 7, needs phonons (3) + BORN (4)"),
+    ),
+    "bandgap": _Source(
+        "HSE06 band gap", "hybrid_gap",
+        ("Electrical 4", "Workflow 6 -> 1"), ("Electrical 5", "Workflow 6 -> 2"),
+    ),
+}
+
+# the AMSET options themselves, on each route
+_AMSET_STEPS = {
+    "convergence": ("Electrical 14", "Workflow 7 -> 1"),
+    "compare": ("Electrical 15", "Workflow 7 -> 2"),
+    "production": ("Electrical 16", "Workflow 7 -> 3"),
+    "collect": ("Electrical 17", "Workflow 7 -> 4"),
+    "status": ("Electrical 18", "Workflow 7 -> 5"),
+}
+# a one-line summary names each missing input with its option up to this many;
+# past it, only the names, and the status option that lists the rest
+_LINE_DETAIL_MAX = 3
+
+
+class Missing(NamedTuple):
+    """One AMSET input that is not available yet."""
+    label: str  # e.g. "POP frequency"
+    step: str  # what to do next, on the route it was asked for
+    reason: str  # the full reason, from the settings check
+
+
+class Readiness(NamedTuple):
+    ready: bool  # every required input is present
+    missing: list  # [Missing] blocking the runs
+    optional: list  # [Missing] that do not block them (the band gap)
+    settings: dict
+    notes: list
+    states: dict  # electrical.property_states
+
+
+def _route_index(route):
+    if route not in ROUTES:
+        raise ValueError(f"route must be one of {ROUTES}, not {route!r}")
+    return ROUTES.index(route)
+
+
+def _next_step(name, states, route, reason):
+    """What to do about a missing input: run it, wait for it, or collect it."""
+    i = _route_index(route)
+    source = _SOURCES[name]
+    run = source.run[i]
+    if name == "bandgap" and "metallic" in reason:
+        return "the hybrid run found no gap - the bands are used as they are"
+    state = states.get(source.calc) if source.calc else None
+    if state == "complete":
+        if source.collect:
+            return f"run finished - collect it: {source.collect[i]}"
+        return "run finished but its output could not be read - check it (status)"
+    if state in ("submitted", "unknown"):
+        return f"queued or running ({run})"
+    if state == "prepared":
+        return f"prepared but never submitted - submit it: {run}"
+    return run
+
+
+_SIGNATURE_NAMES = {"OUTCAR", "vasprun.xml"}
+_SIGNATURE_SUFFIXES = {".h5", ".sub", submission.RECORD_SUFFIX}
+_READINESS_CACHE = {}
+
+
+def _input_signature(opt_path):
+    """Size and time of every file the readiness check reads.
+
+    Reading the inputs means parsing whole OUTCARs (the elastic and dielectric
+    tensors, and the end-of-run check of each one), too slow to repeat each
+    time a menu is drawn; this tells when the answer can have changed.
+    """
+    opt_path = Path(opt_path)
+    elec = electrical.elec_folder(opt_path)
+    paths = [
+        electrical.born_calc_folder(opt_path) / "OUTCAR",
+        electrical.analysis_folder(opt_path) / electrical.BAND_GAP_NAME,
+        pp._analysis_folder(opt_path, "phonons") / "pop_frequency.yaml",
+    ]
+    if elec.is_dir():
+        paths += [
+            p for p in elec.rglob("*")
+            if p.name in _SIGNATURE_NAMES or p.suffix in _SIGNATURE_SUFFIXES
+        ]
+    signature = []
+    for path in sorted(paths):
+        try:
+            stat = path.stat()
+            signature.append((str(path), stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            signature.append((str(path), None, None))
+    return tuple(signature)
+
+
+def readiness(opt_path, route="workflow"):
+    """Whether one structure has every AMSET input, and what to do if not.
+
+    The same check the submission makes (:func:`material_inputs`), with each
+    missing input given as the option that makes it on ``route`` ("single"
+    for the single-structure menus, "workflow" for the batch menu). Cached
+    until one of the files it reads changes.
+    """
+    _route_index(route)
+    key = (str(Path(opt_path).resolve()), route)
+    signature = _input_signature(opt_path)
+    cached = _READINESS_CACHE.get(key)
+    if cached and cached[0] == signature:
+        return cached[1]
+
+    settings, problems, notes = material_inputs(opt_path)
+    states = electrical.property_states(Path(opt_path).parent)
+    missing = []
+    for key_name, reason in problems.items():
+        name = (
+            "dielectric"
+            if key_name in ("static_dielectric", "high_frequency_dielectric")
+            else key_name
+        )
+        if any(m.label == _SOURCES[name].label for m in missing):
+            continue
+        if (
+            name == "band structure"
+            and "wavefunction_coefficients" in problems
+            and states.get("wavefunction") != "complete"
+        ):
+            continue  # the same run makes both: wavefunction.h5 says it
+
+        missing.append(Missing(
+            _SOURCES[name].label, _next_step(name, states, route, reason), reason
+        ))
+    optional = []
+    if "bandgap" not in settings:
+        reason = next(
+            (n for n in notes if n.startswith("no band gap")), "no band gap yet"
+        )
+        optional.append(Missing(
+            _SOURCES["bandgap"].label,
+            _next_step("bandgap", states, route, reason), reason,
+        ))
+    result = Readiness(not missing, missing, optional, settings, notes, states)
+    _READINESS_CACHE[key] = (signature, result)
+    return result
+
+
+def describe_missing(items):
+    """``label (step)`` for each item, comma separated."""
+    return ", ".join(f"{m.label} ({m.step})" for m in items)
+
+
+def stage_progress(opt_path, route="workflow"):
+    """``(text, next_step)`` for where the AMSET runs themselves stand.
+
+    ``next_step`` is the option to choose next on ``route``, or None when
+    there is nothing to do but wait (or nothing left to do).
+    """
+    i = _route_index(route)
+    struct_dir = Path(opt_path).parent
+    record = read_interpolation_record(opt_path)
+    results = analysis_folder(opt_path) / TRANSPORT_CSV
+
+    def counted(stage):
+        finished, total = run_counts(stage_folder(opt_path, stage))
+        return f"{finished} of {total} runs finished" if total else "no runs"
+
+    conv = stage_state(struct_dir, "convergence")
+    prod = stage_state(struct_dir, "production")
+    if prod == "complete":
+        if results.is_file():
+            return f"transport results written ({results.name})", None
+        return (
+            f"production finished ({counted('production')})",
+            f"collect the results: {_AMSET_STEPS['collect'][i]}",
+        )
+    if prod in ("submitted", "unknown"):
+        return f"production queued or running ({counted('production')})", None
+    if prod == "prepared":
+        return (
+            "production prepared but never submitted",
+            f"submit it: {_AMSET_STEPS['production'][i]}",
+        )
+    if record is not None:
+        state = "converged" if record.get("converged") else "NOT shown converged"
+        return (
+            f"interpolation factor {record['interpolation_factor']} chosen ({state})",
+            f"production runs: {_AMSET_STEPS['production'][i]}",
+        )
+    if conv == "complete":
+        return (
+            f"convergence finished ({counted('convergence')})",
+            f"compare the factors: {_AMSET_STEPS['compare'][i]}",
+        )
+    if conv in ("submitted", "unknown"):
+        return f"convergence queued or running ({counted('convergence')})", None
+    if conv == "prepared":
+        return (
+            "convergence prepared but never submitted",
+            f"submit it: {_AMSET_STEPS['convergence'][i]}",
+        )
+    return (
+        "not started",
+        f"interpolation convergence runs: {_AMSET_STEPS['convergence'][i]}",
+    )
+
+
+def readiness_line(opt_path, route="workflow"):
+    """One line for a menu or report: what AMSET still needs, or what's next."""
+    try:
+        ready = readiness(opt_path, route)
+    except Exception as exc:  # a status line must never stop a menu
+        return f"could not check the inputs ({exc})"
+    if not ready.ready:
+        if len(ready.missing) <= _LINE_DETAIL_MAX:
+            return "NOT READY - still needs: " + describe_missing(ready.missing)
+        status = _AMSET_STEPS["status"][_route_index(route)]
+        return (
+            f"NOT READY - still needs {len(ready.missing)} inputs: "
+            + ", ".join(m.label for m in ready.missing)
+            + f" ({status} says which option makes each)"
+        )
+    text, step = stage_progress(opt_path, route)
+    line = f"inputs ready; {text}" + (f" - next: {step}" if step else "")
+    if ready.optional:
+        line += " [no HSE06 gap: bands unscissored]"
+    return line
+
+
+def best_power_factors(opt_path):
+    """``{carrier: row}`` with the highest power factor in amset_transport.csv,
+    or {} when there are no collected results."""
+    path = analysis_folder(opt_path) / TRANSPORT_CSV
+    if not path.is_file():
+        return {}
+    with open(path, newline="") as handle:
+        rows = []
+        for row in csv.DictReader(handle):
+            try:
+                row[PF] = float(row[PF])
+                row["concentration_cm3"] = float(row["concentration_cm3"])
+                row["temperature_K"] = float(row["temperature_K"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            rows.append(row)
+    return _best_by_carrier(rows)
+
+
+def _best_by_carrier(rows):
+    best = {}
+    for row in rows:
+        if row["carrier"] not in best or row[PF] > best[row["carrier"]][PF]:
+            best[row["carrier"]] = row
+    return best
+
+
 def settings_text(material, factor, temperatures, doping):
     """A run's settings.yaml: the material settings, then the run's own."""
     parts = [
@@ -732,10 +1029,7 @@ def production_collect(opt_path):
     out_dir.mkdir(parents=True, exist_ok=True)
     path = _write_csv(out_dir / TRANSPORT_CSV, rows)
 
-    best = {}
-    for row in rows:
-        if row["carrier"] not in best or row[PF] > best[row["carrier"]][PF]:
-            best[row["carrier"]] = row
+    best = _best_by_carrier(rows)
     print(f"Transport results ({len(rows)} points from {finished} runs) written to {path}")
     for carrier, row in best.items():
         print(
@@ -746,8 +1040,9 @@ def production_collect(opt_path):
     return best
 
 
-def report_status(opt_path):
-    """Print where the AMSET runs stand for one structure."""
+def report_status(opt_path, route="single"):
+    """Print where the AMSET runs stand for one structure, and what they still
+    need (as the options on ``route`` that make it)."""
     struct_dir = Path(opt_path).parent
     print(f"AMSET runs in {amset_folder(opt_path)}:")
     for stage in STAGES:
@@ -761,8 +1056,16 @@ def report_status(opt_path):
     results = analysis_folder(opt_path) / TRANSPORT_CSV
     if results.is_file():
         print(f"  transport results: {results}")
-    _, problems, _ = material_inputs(opt_path)
-    if problems:
-        print("  inputs still missing: " + ", ".join(problems))
+    ready = readiness(opt_path, route)
+    if ready.missing:
+        print("  NOT READY - still needs:")
+        for m in ready.missing:
+            print(f"    {m.label:<30} {m.step}")
     else:
         print("  inputs: all present")
+    for m in ready.optional:
+        print(f"  optional: {m.label:<20} {m.step} (without it the bands are "
+              "used unscissored)")
+    text, step = stage_progress(opt_path, route)
+    if ready.ready:
+        print(f"  next: {step}" if step else f"  now: {text}")

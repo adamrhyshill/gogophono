@@ -554,6 +554,21 @@ The stages run in this order:
    coefficient, electronic thermal conductivity, mobilities and power
    factor, per carrier type, concentration and temperature.
 
+   **What each stage still needs is shown up front.** The progress report
+   (**Workflow → p**) gives each optimised structure an Electrical (Branch B)
+   block, a POP frequency line and an AMSET line. When AMSET cannot run yet,
+   the AMSET line lists every missing input with the workflow option that
+   makes it. That option says whether to run the calculation, wait for one
+   that is queued, or collect one that has finished (for example
+   `deformation.h5  run finished - collect it: Workflow 6 -> 2`). Once the
+   inputs are all there, it names the next AMSET step instead. The Electrical
+   properties menu shows the same check on one line under the folder path,
+   with the single-structure menus' options. The results summary
+   (**Workflow → s**) has the same information as columns: `amset_ready`,
+   `amset_missing`, `amset_stage`, Branch B and POP progress, the
+   interpolation factor and the highest n- and p-type power factors. All of
+   these use the check the AMSET submission makes, so they always agree with it.
+
 Notes on the phono3py branch:
 
 - **Unstable structures are stopped by default.** Structures with imaginary

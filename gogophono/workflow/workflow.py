@@ -3535,14 +3535,85 @@ def any_phonons_computed(parent_dir):
     )
 
 
+ZT_SUMMARY_COLUMNS = (
+    "kappa_lattice_export",
+    "branchB_complete",
+    "branchB_collected",
+    "pop_frequency_THz",
+    "bandgap_for_amset_eV",
+    "amset_ready",
+    "amset_missing",
+    "amset_stage",
+    "interpolation_factor",
+    "n_max_power_factor_W_mK2",
+    "n_max_pf_concentration_cm3",
+    "n_max_pf_temperature_K",
+    "p_max_power_factor_W_mK2",
+    "p_max_pf_concentration_cm3",
+    "p_max_pf_temperature_K",
+)
+
+
+def _zt_summary_columns(struct_dir, opt_path):
+    """The zT-stage columns of the results summary for one structure.
+
+    Every column is always present (blank where it does not apply), so the CSV
+    has the same shape whichever structures have got how far.
+    """
+    from gogophono.workflow import status_report as sr
+
+    row = dict.fromkeys(ZT_SUMMARY_COLUMNS, "")
+    if not validate_opt_dir(opt_path):
+        return row
+    try:
+        export = (
+            Path(struct_dir) / "analysis" / "lattice_thermal" / "kappa_lattice_vs_T.csv"
+        )
+        row["kappa_lattice_export"] = "yes" if export.is_file() else "no"
+
+        elec = sr.electrical_status(struct_dir)
+        if elec["started"]:
+            row["branchB_complete"] = f"{elec['n_done']}/{elec['n_total']}"
+            row["branchB_collected"] = "yes" if elec["collected"] else "no"
+        else:
+            row["branchB_complete"] = "not started"
+            row["branchB_collected"] = "no"
+
+        pop = sr.pop_status(struct_dir)
+        row["pop_frequency_THz"] = round(pop["value"], 4) if pop["done"] else ""
+
+        ready = amset_runs.readiness(opt_path, "workflow")
+        if "bandgap" in ready.settings:
+            row["bandgap_for_amset_eV"] = round(ready.settings["bandgap"], 3)
+        row["amset_ready"] = "yes" if ready.ready else "no"
+        row["amset_missing"] = "; ".join(
+            f"{m.label} ({m.step})" for m in ready.missing
+        )
+        text, step = amset_runs.stage_progress(opt_path, "workflow")
+        row["amset_stage"] = text + (f" - next: {step}" if step else "")
+        record = amset_runs.read_interpolation_record(opt_path)
+        if record:
+            row["interpolation_factor"] = record["interpolation_factor"]
+        for carrier, best in amset_runs.best_power_factors(opt_path).items():
+            row[f"{carrier}_max_power_factor_W_mK2"] = best[amset_runs.PF]
+            row[f"{carrier}_max_pf_concentration_cm3"] = best["concentration_cm3"]
+            row[f"{carrier}_max_pf_temperature_K"] = best["temperature_K"]
+    except Exception as exc:
+        row["amset_stage"] = f"could not read: {_describe_exc(exc)}"
+    return row
+
+
 def batch_results_summary(parent_dir, check_stability=False):
     """Collate a one-row-per-structure results CSV across a whole batch.
 
     Walks every crystal structure under ``parent_dir`` and records, where
     available: the chosen convergence parameters (k-mesh, ENCUT), the relaxed
     cell volume and final energy, whether phonons are ready (FORCE_SETS) and -
-    optionally - the minimum phonon frequency (a dynamic-stability flag), and the
-    molecular-crystal lattice energy. Writes ``batch_results_summary.csv`` in
+    optionally - the minimum phonon frequency (a dynamic-stability flag), the
+    molecular-crystal lattice energy, and how far the zT stages have got
+    (:data:`ZT_SUMMARY_COLUMNS`: the kappa export, Branch B, the POP frequency,
+    whether AMSET can run and what it still needs, and its best power
+    factors). Writes ``batch_results_summary.csv`` in
     ``parent_dir``. The stability check recomputes a phonon mesh per structure, so
     it is off by default. Returns the csv path, or None if nothing was found.
     """
@@ -3606,6 +3677,10 @@ def batch_results_summary(parent_dir, check_stability=False):
             )
         except Exception:
             row["E_lattice_kJ_per_mol"] = ""
+
+        # the zT stages: phono3py, Branch B, POP, AMSET - each column says
+        # whether that stage is done, and amset_missing what AMSET still needs
+        row.update(_zt_summary_columns(struct_dir, opt_path))
 
         # replaced by its soft-mode distortion (the batch stages skip it)
         record = supersede.superseded_by(struct_dir)

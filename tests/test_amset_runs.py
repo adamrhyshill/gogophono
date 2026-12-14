@@ -338,6 +338,216 @@ class CollectTests(_Structure):
         self.assertIsNone(ar.convergence_collect(self.opt))
         self.assertIsNone(ar.production_collect(self.opt))
 
+    def test_stage_progress_names_the_next_option_on_each_route(self):
+        def step(route="single"):
+            return ar.stage_progress(self.opt, route)
+
+        self.assertEqual(step(), ("not started",
+                                  "interpolation convergence runs: Electrical 14"))
+        self.assertIn("Workflow 7 -> 1", step("workflow")[1])
+        ar.convergence_submit(self.opt, RES, factors=(10, 20),
+                              grid=ar.Grid((300, 300, 100), (18, 18, 1), ("n",)))
+        text, nxt = step()
+        self.assertIn("convergence queued or running (0 of 2 runs finished)", text)
+        self.assertIsNone(nxt)
+        for run in ar._run_dirs(self.conv):
+            write_transport(run, [-1e18], [300], 100.0, -300.0)
+        self.assertEqual(step()[1], "compare the factors: Electrical 15")
+        ar.convergence_collect(self.opt)
+        text, nxt = step("workflow")
+        self.assertIn("interpolation factor 10 chosen (converged)", text)
+        self.assertEqual(nxt, "production runs: Workflow 7 -> 3")
+        ar.production_submit(self.opt, RES,
+                             grid=ar.Grid((300, 300, 100), (18, 18, 1), ("n",)))
+        self.assertIsNone(step()[1])
+        write_transport(self.prod / "n_18.00", [-1e18], [300], 50.0, -500.0)
+        self.assertEqual(step()[1], "collect the results: Electrical 17")
+        ar.production_collect(self.opt)
+        self.assertEqual(step(), ("transport results written (amset_transport.csv)",
+                                  None))
+        best = ar.best_power_factors(self.opt)
+        self.assertAlmostEqual(best["n"][ar.PF], 50.0 * 500.0 ** 2 * 1e-12)
+        self.assertEqual(best["n"]["temperature_K"], 300.0)
+
+
+class ReadinessTests(_Structure):
+    """What AMSET still needs, said as the option that makes it."""
+
+    def setUp(self):
+        super().setUp()
+        ar._READINESS_CACHE.clear()
+        self.missing = {}
+        self.states = dict.fromkeys(electrical.PROPERTIES, "none")
+        self.calls = 0
+
+        def settings(opt):
+            self.calls += 1
+            have = {k: v for k, v in MATERIAL.items() if k not in self.missing}
+            return have, dict(self.missing), []
+
+        for p in (
+            mock.patch.object(ar.electrical, "amset_settings", settings),
+            mock.patch.object(ar.electrical, "property_states",
+                              lambda struct: dict(self.states)),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_everything_present(self):
+        ready = ar.readiness(self.opt, "single")
+        self.assertTrue(ready.ready)
+        self.assertEqual(ready.missing, [])
+        self.assertEqual(
+            ar.readiness_line(self.opt, "single"),
+            "inputs ready; not started - next: interpolation convergence runs: "
+            "Electrical 14",
+        )
+
+    def test_missing_inputs_name_the_option_on_each_route(self):
+        self.missing = {
+            "pop_frequency": electrical.POP_NOTE,
+            "static_dielectric": "no finished dielectric run",
+            "high_frequency_dielectric": "no finished dielectric run",
+            "elastic_constant": "the elastic run has not finished",
+            "deformation_potential": "deformation.h5 not built yet",
+        }
+        self.states["deformation"] = "complete"  # run, but h5 not built
+        self.states["elastic"] = "submitted"
+        single = {m.label: m.step for m in ar.readiness(self.opt, "single").missing}
+        self.assertEqual(single, {
+            "POP frequency": "Phonopy 5 -> 4, needs FORCE_SETS + BORN",
+            "dielectric tensors": "Phonopy 5 -> 2 (the BORN run)",
+            "elastic tensor": "queued or running (Electrical 7)",
+            "deformation.h5": "run finished - collect it: Electrical 10",
+        })
+        workflow = ar.readiness(self.opt, "workflow")
+        self.assertFalse(workflow.ready)
+        steps = {m.label: m.step for m in workflow.missing}
+        self.assertEqual(steps["POP frequency"],
+                         "Workflow 9 -> 7, needs phonons (3) + BORN (4)")
+        self.assertEqual(steps["deformation.h5"],
+                         "run finished - collect it: Workflow 6 -> 2")
+        # four missing: the menu line names them, and where the detail is
+        self.assertEqual(
+            ar.readiness_line(self.opt, "workflow"),
+            "NOT READY - still needs 4 inputs: deformation.h5, elastic tensor, "
+            "dielectric tensors, POP frequency (Workflow 7 -> 5 says which "
+            "option makes each)",
+        )
+
+    def test_a_short_list_gives_each_option_in_the_line(self):
+        self.missing = {"pop_frequency": electrical.POP_NOTE}
+        self.assertEqual(
+            ar.readiness_line(self.opt, "single"),
+            "NOT READY - still needs: POP frequency (Phonopy 5 -> 4, needs "
+            "FORCE_SETS + BORN)",
+        )
+
+    def test_one_run_is_named_once(self):
+        ar.vasprun_path(self.opt).unlink()
+        self.missing = {"wavefunction_coefficients": "not built"}
+        labels = [m.label for m in ar.readiness(self.opt, "single").missing]
+        self.assertEqual(labels, ["wavefunction.h5"])
+
+    def test_band_structure_and_optional_gap(self):
+        (ar.vasprun_path(self.opt)).unlink()
+        self.missing = {"bandgap": "no hybrid gap yet"}
+        self.states["hybrid_gap"] = "prepared"
+        ready = ar.readiness(self.opt, "single")
+        self.assertEqual([m.label for m in ready.missing],
+                         ["band structure (vasprun.xml)"])
+        self.assertEqual(ready.missing[0].step, "Electrical 3")
+        self.assertEqual(
+            [(m.label, m.step) for m in ready.optional],
+            [("HSE06 band gap", "prepared but never submitted - submit it: "
+              "Electrical 4")],
+        )
+
+    def test_cached_until_an_input_file_changes(self):
+        ar.readiness(self.opt, "single")
+        ar.readiness(self.opt, "single")
+        self.assertEqual(self.calls, 1)
+        h5 = electrical.elec_folder(self.opt) / electrical.DEFORM_DIR / "deformation.h5"
+        h5.parent.mkdir(parents=True)
+        h5.write_text("x")
+        ar.readiness(self.opt, "single")
+        self.assertEqual(self.calls, 2)
+
+    def _report(self):
+        from gogophono.workflow import status_report
+
+        (self.struct / status_report.CONV_DIR_NAME).mkdir(exist_ok=True)
+        with mock.patch("builtins.print") as printed:
+            status_report.report_progress(self.tmp)
+        return "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+
+    def test_progress_report_says_what_amset_still_needs(self):
+        self.missing = {"pop_frequency": electrical.POP_NOTE}
+        self.states.update(wavefunction="complete", elastic="submitted")
+        text = self._report()
+        self.assertIn("Phono3py    : not started (Workflow 5", text)
+        self.assertIn("Electrical (Branch B):", text)
+        self.assertIn("Band structure  : COMPLETE", text)
+        self.assertIn("Elastic         : queued / running", text)
+        self.assertIn("AMSET settings  : not collected yet (6 -> 2)", text)
+        self.assertIn(
+            "POP freq.   : pending - needs FORCE_SETS (3) and BORN (4) first, "
+            "then 9 -> 7", text,
+        )
+        self.assertIn("AMSET       : NOT READY - still needs:", text)
+        self.assertIn("POP frequency                 Workflow 9 -> 7", text)
+        self.assertIn(
+            "zT stages: 0/1 Branch B collected (6 -> 2), 0/1 POP frequencies "
+            "(9 -> 7), 0/1 ready for AMSET (7), 0/1 with transport results.",
+            text,
+        )
+
+    def test_progress_report_when_ready(self):
+        pop = ar.pp._analysis_folder(self.opt, "phonons") / "pop_frequency.yaml"
+        pop.parent.mkdir(parents=True)
+        pop.write_text("pop_frequency: 4.83\n")
+        text = self._report()
+        self.assertIn("POP freq.   : 4.8300 THz", text)
+        self.assertIn(
+            "AMSET       : inputs ready; not started - next: interpolation "
+            "convergence runs: Workflow 7 -> 1", text,
+        )
+        self.assertIn("1/1 POP frequencies", text)
+        self.assertIn("1/1 ready for AMSET", text)
+
+    def test_nothing_started_is_one_line(self):
+        shutil.rmtree(electrical.elec_folder(self.opt))
+        text = self._report()
+        self.assertIn("Electrical  : not started (Branch B: Workflow 6 -> 1)", text)
+        self.assertIn("AMSET       : not started - needs Branch B (6) and the POP "
+                      "frequency (9 -> 7)", text)
+        self.assertNotIn("NOT READY", text)
+
+    def test_results_summary_columns(self):
+        from gogophono.workflow import status_report, workflow
+
+        (self.struct / status_report.CONV_DIR_NAME).mkdir()
+        self.missing = {"pop_frequency": electrical.POP_NOTE}
+        with mock.patch("builtins.print"):
+            path = workflow.batch_results_summary(self.tmp)
+        import csv as _csv
+
+        with open(path, newline="") as handle:
+            (row,) = list(_csv.DictReader(handle))
+        for column in workflow.ZT_SUMMARY_COLUMNS:
+            self.assertIn(column, row)
+        self.assertEqual(row["amset_ready"], "no")
+        self.assertEqual(row["amset_missing"],
+                         "POP frequency (Workflow 9 -> 7, needs phonons (3) + BORN (4))")
+        self.assertEqual(row["kappa_lattice_export"], "no")
+        self.assertEqual(row["branchB_complete"], "0/5")
+        self.assertEqual(row["bandgap_for_amset_eV"], "2.902")
+
+    def test_status_never_stops_a_menu(self):
+        with mock.patch.object(ar, "material_inputs", side_effect=OSError("disk")):
+            self.assertEqual(ar.readiness_line(self.opt),
+                             "could not check the inputs (disk)")
+
 
 @unittest.skipUnless(REFERENCE.is_dir(), "SrTiO3 reference run not present")
 class SrTiO3ReferenceTests(unittest.TestCase):
