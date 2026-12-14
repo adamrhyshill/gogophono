@@ -1519,6 +1519,12 @@ class PopFrequencyTests(unittest.TestCase):
         patcher = mock.patch.dict(sys.modules, fakes)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # keep a real clone set up on this machine from replacing the fakes
+        from gogophono.tools import spectroscopy_lib
+
+        activate = mock.patch.object(spectroscopy_lib, "activate", return_value=True)
+        activate.start()
+        self.addCleanup(activate.stop)
 
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -1546,6 +1552,32 @@ class PopFrequencyTests(unittest.TestCase):
         )
         # equal IR intensities -> the IR-weighted average is the plain mean
         self.assertAlmostEqual(results["ir"], np.mean(freqs))
+        # every mode has the same dipole, so the quadrature's small error is a
+        # common factor and the Lebedev value equals the exact one
+        if CalcPOP.lebedev_quadrature() is not None:
+            self.assertAlmostEqual(results["amset_lebedev"], results["amset"])
+
+    def test_lebedev_matches_the_exact_spherical_average(self):
+        import numpy as np
+
+        quad = CalcPOP.lebedev_quadrature()
+        if quad is None:
+            self.skipTest("pymatgen's quad_data.json not found")
+        points, weights = quad
+        self.assertAlmostEqual(float(np.sum(weights)), 1.0, places=6)
+        # <|q . V|> over a sphere of radius r is r|V|/2; the grid gets within
+        # a fraction of a percent of it in any direction
+        for dipole in ([0.0, 0.0, 3.0], [1.0, -2.0, 0.5], [0.3, 0.3, 0.3]):
+            dipole = np.array(dipole)
+            exact = CalcPOP.QUAD_RADIUS * np.linalg.norm(dipole) / 2.0
+            ratio = CalcPOP._lebedev_average(dipole, quad) / exact
+            self.assertLess(abs(ratio - 1.0), 2.5e-3)
+
+    def test_lebedev_value_is_none_without_pymatgen_data(self):
+        with mock.patch.object(CalcPOP, "lebedev_quadrature", return_value=None):
+            results = CalcPOP.calculate_pop_frequencies("mesh.yaml", "BORN")
+        self.assertIsNone(results["amset_lebedev"])
+        self.assertIsNotNone(results["amset"])
 
     def test_missing_born_is_reported_without_running_phonopy(self):
         opt_dir, _phon = self._make_phonon_ready(born=False)
@@ -1587,6 +1619,12 @@ class PopFrequencyTests(unittest.TestCase):
         # AMSET's weighting is the headline value, under the key its settings use
         self.assertIn("pop_frequency: 10.0000", text)
         self.assertIn("pop_frequency_ir_weighted: 11.6667", text)
+        # AMSET's own quadrature alongside, for comparison only
+        self.assertIn("pop_frequency_amset_lebedev:", text)
+        # the AMSET settings still pick up the exact value, not the comparison
+        from gogophono.tensors import electrical
+
+        self.assertAlmostEqual(electrical._read_pop_frequency(opt_dir), 10.0)
 
 
 def _phonopy_available():

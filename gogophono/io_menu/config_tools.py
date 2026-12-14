@@ -374,6 +374,9 @@ def settings_summary(config, system_name, *, raw_system=None, settings_path=None
     lines.append(_row("AMSET", amset_cli.describe(config)))
     if amset_cli.configured_command(config) is not None:
         lines.append(_row("  runs in", "its own environment (PYTHONPATH and user site off)"))
+    from gogophono.tools import spectroscopy_lib
+
+    lines.append(_row("Phonopy-Spectroscopy", spectroscopy_lib.describe()))
 
     environment = config.get("environment") or {}
     if environment:

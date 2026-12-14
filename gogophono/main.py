@@ -848,7 +848,8 @@ def phonopy_born_menu(opt_path, dry_run=False, back_to="phonopy menu"):
                 case "4":
                     # effective polar optical phonon frequency, averaged over the
                     # Gamma-point modes; needs FORCE_SETS and the BORN file
-                    phonopy_pop_frequency(opt_path)
+                    if _ensure_spectroscopy():
+                        phonopy_pop_frequency(opt_path)
                     pause()
                 case "q":
                     break
@@ -1568,9 +1569,9 @@ def electrical_menu():
         item("12. Compare meshes and pick the converged tensors")
         section("AMSET inputs")
         item("13. Write AMSET material settings (needs the POP frequency too)")
-        print(
-            "   POP frequency: from the PHONON branch, not here - Phonopy -> "
-            "BORN / dielectric -> Compute POP frequency (needs FORCE_SETS + BORN)."
+        item(
+            "p. Compute POP frequency (a phonon property: needs FORCE_SETS + "
+            "BORN; same as Phonopy -> 5 -> 4)"
         )
         section("AMSET transport runs  (needs every input above, incl. the POP frequency)")
         item("14. Submit interpolation convergence runs (factors 10, 20, 30)")
@@ -1653,6 +1654,10 @@ def electrical_menu():
                     pause()
                 case "13":
                     electrical.write_amset_settings(opt_path)
+                    pause()
+                case "p":
+                    if _ensure_spectroscopy():
+                        phonopy_pop_frequency(opt_path)
                     pause()
                 case "14":
                     # reference: 4_Amset_calc_stage/1_convergence
@@ -1984,6 +1989,7 @@ def tools_menu():
         item("10. Refresh my templates from the packaged versions")
         section("Programs")
         item("12. Set up AMSET (find it, or install it in its own environment)")
+        item("13. Set up Phonopy-Spectroscopy (fetch it; used for the POP frequency)")
         item("\nq. Return to main menu")
         choice = menu_choice("\nChoose a tools menu option: ")
 
@@ -2058,6 +2064,9 @@ def tools_menu():
                     pause()
                 case "12":
                     amset_setup_menu()
+                    pause()
+                case "13":
+                    spectroscopy_setup_menu()
                     pause()
                 case "q":
                     break
@@ -2222,6 +2231,72 @@ def _ensure_amset(purpose, optional=False):
     return optional
 
 
+def spectroscopy_setup_menu():
+    """Fetch Phonopy-Spectroscopy (or point gogophono at a clone) and put it
+    on the import path. Returns True when it imports."""
+    from gogophono.tools import spectroscopy_lib as sl
+
+    print(f"Phonopy-Spectroscopy now: {sl.describe()}")
+    root = sl.configured_root()
+    if sl.available():
+        print("It is ready.")
+        if root is not None and get_confirm(
+            "Update it to the latest version (git pull)? (y/n): "
+        ):
+            ok, message = sl.update(root)
+            print(("Updated: " if ok else "Not updated: ") + message)
+        return True
+
+    print(
+        "\nThe POP frequency for AMSET reads the phonon modes and Born charges "
+        "with\nPhonopy-Spectroscopy "
+        f"({sl.REPO_URL}).\nIt has no installer: gogophono fetches it "
+        "(git clone, or the archive without git)\nand adds it to the import "
+        "path itself. It is small (a few MB) and needs nothing\nnew installed. "
+        "It needs internet access: run this on a login node."
+    )
+    print(f"\n  1. Fetch it into {sl.managed_path()}  (recommended)")
+    print("  2. Fetch it into another folder")
+    print("  3. I already have a clone - enter its folder")
+    print("  [Enter] Cancel")
+    choice = ask("Choose: ").strip()
+    if choice == "1":
+        ok, message = sl.fetch()
+    elif choice == "2":
+        folder = ask("Folder to fetch it into (a new or empty folder): ").strip()
+        if not folder:
+            return False
+        ok, message = sl.fetch(Path(os.path.expanduser(folder)))
+    elif choice == "3":
+        folder = Path(os.path.expanduser(ask(
+            "Folder of the clone (the one holding lib/spectroscopy): "
+        ).strip()))
+        if not sl.is_clone(folder):
+            print(f"{folder} does not hold lib/spectroscopy.")
+            return False
+        sl.save(folder, "chosen by hand")
+        ok = sl.activate()
+        message = f"using {folder}" if ok else (
+            f"{folder} is recorded, but its modules do not import"
+        )
+    else:
+        return False
+    print(("Phonopy-Spectroscopy is ready: " if ok else "ERROR: ") + message)
+    return ok
+
+
+def _ensure_spectroscopy():
+    """True when Phonopy-Spectroscopy imports; otherwise offer to fetch it."""
+    from gogophono.tools import spectroscopy_lib
+
+    if spectroscopy_lib.available():
+        return True
+    print(
+        "The POP frequency needs Phonopy-Spectroscopy, which is not set up yet."
+    )
+    return get_confirm("Fetch it now? (y/n): ") and spectroscopy_setup_menu()
+
+
 def _ask_range(label, default, unit=""):
     """(start, stop, step) from the user; Enter keeps ``default``."""
     shown = " ".join(f"{v:g}" for v in default)
@@ -2284,6 +2359,11 @@ def workflow_amset_menu():
     while True:
         clear_screen()
         menu_title("Workflow: Batch AMSET Transport")
+        section("Inputs")
+        item(
+            "6. Batch POP frequencies (needs phonons 3 + BORN 4; same as "
+            "9 -> 7)"
+        )
         section("Interpolation convergence (factors 10, 20, 30 on a coarse grid)")
         item("1. Batch submit convergence runs")
         item("2. Batch compare factors (records each structure's factor)")
@@ -2294,7 +2374,7 @@ def workflow_amset_menu():
         item("5. Status per structure")
         print(
             "\n Each structure needs: Branch B collected (6 -> 2) and its POP "
-            "frequency\n (9 -> 7). Structures still missing an input are listed "
+            "frequency\n (option 6 here, or 9 -> 7). Structures still missing an input are listed "
             "and skipped.\n Each AMSET run takes one whole node.\n"
             " Option 5 (or the workflow menu's p) shows, per structure, what is "
             "still missing\n and the option that makes it."
@@ -2344,6 +2424,10 @@ def workflow_amset_menu():
                         amset_runs.report_status(
                             find_opt_final(struct_dir), route="workflow"
                         )
+                    pause()
+                case "6":
+                    if _ensure_spectroscopy():
+                        _workflow_batch_analysis(["pop"], need_mesh=False)
                     pause()
                 case "q":
                     break
@@ -3314,7 +3398,8 @@ def workflow_analysis_menu():
                 case "7":
                     # Gamma-only average, so no mesh is needed; structures without a
                     # BORN file are skipped (the batch reports which)
-                    _workflow_batch_analysis(["pop"], need_mesh=False)
+                    if _ensure_spectroscopy():
+                        _workflow_batch_analysis(["pop"], need_mesh=False)
                     pause()
                 case "8":
                     # one shared mesh drives every mesh-based task per structure.

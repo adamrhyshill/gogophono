@@ -530,8 +530,11 @@ The stages run in this order:
    Electrical properties menu, options 14-18). AMSET's `pop_frequency`
    comes from neither branch: it is a phonon property, built from
    `FORCE_SETS` (step 2) and `BORN` (step 3) by **Batch analysis → Batch
-   POP frequencies**. The settings file picks it up when it exists and marks
-   it missing when it does not. AMSET leaves out, without a warning, any
+   POP frequencies** (also **Workflow → 7 → 6**, or **p** in the Electrical
+   properties menu). It is AMSET's own weighting of the Gamma-point modes
+   (see [The POP frequency](#the-pop-frequency-and-phonopy-spectroscopy)).
+   The settings file picks it up when it exists and marks it missing when it
+   does not. AMSET leaves out, without a warning, any
    scattering mechanism whose inputs are missing, so every input is checked
    before a run is set up: a structure still missing one is named and
    skipped. Only the band gap is optional (without it the bands are not
@@ -647,7 +650,7 @@ warning), the working folder is treated as the structure folder:
 | Phono3py     | inheritance status, fc3 force generation, BORN, thermal conductivity  |
 | Electrical properties | band structure and wavefunction, HSE06 band gap, elastic constants, deformation potentials, dielectric k-mesh check, AMSET material settings, AMSET transport runs |
 | Analysis     | band/DOS plots, thermodynamics, irreps, Grueneisen, lattice energies, polymorph comparison |
-| Tools (`t`)  | input-file checks, file conversion, CIF tidying, structure inspection, structure.yaml template, cleanup, AMSET setup |
+| Tools (`t`)  | input-file checks, file conversion, CIF tidying, structure inspection, structure.yaml template, cleanup, AMSET and Phonopy-Spectroscopy setup |
 
 The main menu also sets four options that apply everywhere:
 
@@ -746,6 +749,39 @@ everything), then the search above.
   gogophono's environment leaks into AMSET's.
 - **Tools → Show my current settings** shows the AMSET command, where it was
   set, and checks that `amset --help` runs.
+
+## The POP frequency and Phonopy-Spectroscopy
+
+AMSET treats polar optical phonon scattering with one effective frequency,
+its `pop_frequency` setting. gogophono computes it from the harmonic phonons
+and the Born charges (`FORCE_SETS` + `BORN`): phonopy writes the Gamma-point
+modes, and each optical mode is weighted by how strongly it couples to the
+electric field, `|V| / (2 sqrt(w))`, where `V` is the mode's dipole (the Born
+charges applied to its eigendisplacements). This is AMSET's own procedure
+(method 2 of the `CalcPOP.py` script in the SrTiO3 example). AMSET averages
+over a sphere with Lebedev quadrature (974 fixed directions from pymatgen's
+`quad_data.json`, which nothing in the workflow computes). gogophono uses the
+exact value of that average for `pop_frequency`, so the quadrature is the
+approximation: per mode the grid is off by at most -0.18% to +0.05%. On SrTiO3
+this gives 4.8307 THz, against 4.8308 THz from the quadrature (the reference
+value is 4.83 THz). `analysis/phonons/pop_frequency.yaml` also gives, for
+comparison only, `pop_frequency_amset_lebedev` (the quadrature value, matching
+AMSET's `phonon_frequency.py` tool to the last digit) and
+`pop_frequency_ir_weighted` (method 1). AMSET's settings take `pop_frequency`.
+
+The modes and Born charges are read with
+[Phonopy-Spectroscopy](https://github.com/skelton-group/Phonopy-Spectroscopy).
+It has no installer and is not on PyPI, so **gogophono fetches it for you**:
+the first time a POP step runs, it offers to clone it into
+`~/.local/share/gogophono/Phonopy-Spectroscopy` (it downloads the archive
+instead if git is not available) and adds its `lib` folder to the import path
+itself. There is no `PYTHONPATH` to set. **Tools → Set up
+Phonopy-Spectroscopy** does the same at any time. From there you can also
+choose another folder, point gogophono at a clone you already have, or update
+the clone (`git pull`). The choice is saved in
+`~/.config/gogophono/spectroscopy.yaml`. Fetching needs internet access, so
+run it on a login node. Its dependencies (numpy, PyYAML, h5py, phonopy) are
+already installed with gogophono.
 
 ## phonopy / phono3py versions
 

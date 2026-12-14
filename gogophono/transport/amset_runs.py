@@ -320,7 +320,7 @@ _SOURCES = {
     ),
     "pop_frequency": _Source(
         "POP frequency", None,
-        ("Phonopy 5 -> 4, needs FORCE_SETS + BORN",
+        ("Electrical p, needs FORCE_SETS + BORN",
          "Workflow 9 -> 7, needs phonons (3) + BORN (4)"),
     ),
     "bandgap": _Source(

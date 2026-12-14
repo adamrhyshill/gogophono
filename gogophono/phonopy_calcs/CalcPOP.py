@@ -25,19 +25,41 @@ summed over the atoms of the cell:
              number with no quadrature and no pymatgen data (r is a common factor
              and cancels in the normalised average).
 
+    "amset_lebedev"  the same weighting with the spherical average done exactly
+             as AMSET's tool does it: Lebedev quadrature over pymatgen's
+             quad_data.json (974 fixed directions and weights, shipped with
+             pymatgen; no calculation produces it). The closed form above is the
+             exact average and this is its approximation - per mode the grid is
+             off by -0.18% to +0.05% depending on the dipole's direction - so it
+             is reported only to compare with AMSET's tool digit for digit. It
+             costs milliseconds; None if pymatgen's data file cannot be found.
+
 The POP frequency is then w_po = \\sum_v w_qv * w_v / \\sum_v w_v.
 
+"amset" is method 2 of the original CalcPOP.py script (in the SrTiO3 example's
+phonopy folder) with the quadrature replaced by its exact value, and
+"amset_lebedev" is that method 2 unchanged; "ir" is its method 1. Its method 3,
+a scipy integration over the sphere, gives the same average as the closed form
+and is not repeated. On the SrTiO3 example the closed form gives 4.8307 THz and
+the quadrature 4.8308 THz (the reference value is 4.83 THz).
+
 Reading the modes (mesh.yaml) and the Born charges (BORN, whose entries are
-symmetry-expanded onto the atoms of the cell) is done with phonopy-spectroscopy,
-which is imported lazily so the rest of the package works without it.
+symmetry-expanded onto the atoms of the cell) is done with Phonopy-Spectroscopy,
+which gogophono fetches and puts on the import path itself (see
+:mod:`gogophono.tools.spectroscopy_lib`). It is imported lazily, so the rest of
+the package works without it.
 
 Standalone use, from a phonopy folder holding mesh.yaml and BORN::
 
     python CalcPOP.py
 """
 
+import importlib.util
+import json
+
 import numpy as np
 
+from pathlib import Path
 from types import SimpleNamespace
 
 # phonopy reports imaginary modes as negative frequencies. Modes at or below this
@@ -45,19 +67,61 @@ from types import SimpleNamespace
 # structure is not at a minimum - so they are left out of the averages: they carry
 # no dipole, and the AMSET weighting divides by sqrt(w_qv).
 FREQ_TOLERANCE = 1e-8
+# below this (THz, negative) a mode is reported as imaginary. The acoustic
+# modes at Gamma come out a hair either side of zero (SrTiO3: -1e-6 THz), which
+# is numerical noise, not an instability; the same threshold as the phonon
+# stability check (phonopy_process.IMAGINARY_TOL_THZ)
+IMAGINARY_TOLERANCE = 0.05
+# radius of the sphere of q directions AMSET averages over; a common factor of
+# every weight, so it cancels in the POP frequency, kept to mirror AMSET
+QUAD_RADIUS = 0.01
 
-_SPECTROSCOPY_HINT = (
-    "the phonopy-spectroscopy package ('spectroscopy') is required to read the "
-    "phonon modes and Born charges for the POP frequency. Install it from "
-    "https://github.com/JMSkelton/Phonopy-Spectroscopy."
-)
+
+def lebedev_quadrature():
+    """pymatgen's Lebedev rule: (points (n, 3) unit vectors, weights (n,)).
+
+    The rule AMSET's phonon_frequency.py tool averages over, read straight from
+    pymatgen's quad_data.json (located without importing pymatgen, which is
+    slow). Returns None if pymatgen or the file is not there.
+    """
+    try:
+        spec = importlib.util.find_spec("pymatgen")
+    except (ImportError, ValueError):
+        return None
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    for root in spec.submodule_search_locations:
+        path = Path(root) / "core" / "quad_data.json"
+        if not path.is_file():
+            continue
+        try:
+            with open(path) as quad_file:
+                data = json.load(quad_file)
+            points = np.array(data["points"]["data"], dtype=float)
+            weights = np.array(data["weights"]["data"], dtype=float)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if points.ndim != 2 or points.shape[1] != 3 or len(points) != len(weights):
+            return None
+        return points, weights
+    return None
+
+
+def _lebedev_average(dipole, quad):
+    """< |q . V| > over the sphere of radius QUAD_RADIUS, by the given rule."""
+    points, weights = quad
+    return float(np.sum(weights * np.abs((QUAD_RADIUS * points) @ dipole)))
 
 
 def _spectroscopy():
-    """The phonopy-spectroscopy routines used here, imported lazily.
+    """The Phonopy-Spectroscopy routines used here, imported lazily.
 
-    Raises ImportError with an install hint if the package is not available.
+    Puts gogophono's clone on the import path first. Raises ImportError with
+    the way to set it up if the package is not available.
     """
+    from gogophono.tools import spectroscopy_lib
+
+    spectroscopy_lib.activate()
     try:
         from spectroscopy.interfaces.phonopy_interface import (
             read_mesh_yaml,
@@ -66,7 +130,11 @@ def _spectroscopy():
         from spectroscopy.ir import calculate_ir_intensity
         from spectroscopy.utilities import eigenvectors_to_eigendisplacements
     except ImportError as exc:
-        raise ImportError(_SPECTROSCOPY_HINT) from exc
+        raise ImportError(
+            "Phonopy-Spectroscopy is needed to read the phonon modes and Born "
+            "charges for the POP frequency, and it is not set up. "
+            + spectroscopy_lib.HOW_TO_SET_UP
+        ) from exc
 
     return SimpleNamespace(
         read_mesh_yaml=read_mesh_yaml,
@@ -107,15 +175,18 @@ def _weighted_frequency(freqs, weights):
 def calculate_pop_frequencies(mesh_yaml="mesh.yaml", born_file="BORN"):
     """POP frequency (THz) from both weightings; see the module docstring.
 
-    Returns ``{"amset": w_po, "ir": w_po}`` - "amset" reproduces AMSET's own
-    procedure and is the value to feed to its ``pop_frequency`` setting. A value
-    is None if that weighting has no IR/dipole-active mode to average over.
-    Returns None if there are no optical modes at all.
+    Returns ``{"amset": w_po, "amset_lebedev": w_po, "ir": w_po}`` - "amset" is
+    AMSET's weighting with the spherical average done exactly, and is the value
+    to feed to its ``pop_frequency`` setting; "amset_lebedev" is the same by
+    AMSET's own quadrature, for comparison. A value is None if that weighting
+    has no IR/dipole-active mode to average over ("amset_lebedev" also if
+    pymatgen's quadrature data is not found). Returns None if there are no
+    optical modes at all.
     """
     spec = _spectroscopy()
     freqs, edisps, born_chgs = read_gamma_modes(mesh_yaml, born_file)
 
-    n_imaginary = int(np.sum(freqs < -FREQ_TOLERANCE))
+    n_imaginary = int(np.sum(freqs < -IMAGINARY_TOLERANCE))
     if n_imaginary:
         print(
             f"WARNING: {n_imaginary} imaginary mode(s) at Gamma - the structure "
@@ -142,8 +213,19 @@ def calculate_pop_frequencies(mesh_yaml="mesh.yaml", born_file="BORN"):
         for dipole, freq in zip(dipoles, opt_freqs)
     ]
 
+    # AMSET's tool, literally: the same average by Lebedev quadrature
+    quad = lebedev_quadrature()
+    amset_lebedev = None
+    if quad is not None:
+        lebedev_weights = [
+            _lebedev_average(dipole, quad) / np.sqrt(freq)
+            for dipole, freq in zip(dipoles, opt_freqs)
+        ]
+        amset_lebedev = _weighted_frequency(opt_freqs, lebedev_weights)
+
     return {
         "amset": _weighted_frequency(opt_freqs, amset_weights),
+        "amset_lebedev": amset_lebedev,
         "ir": _weighted_frequency(opt_freqs, ir_weights),
     }
 
@@ -152,7 +234,11 @@ if __name__ == "__main__":
     results = calculate_pop_frequencies(r"mesh.yaml", r"BORN")
 
     if results is not None:
-        for method, label in (("amset", "* AMSET"), ("ir", "  IR-weighted")):
+        for method, label in (
+            ("amset", "* AMSET"),
+            ("amset_lebedev", "  AMSET (Lebedev quadrature)"),
+            ("ir", "  IR-weighted"),
+        ):
             w_po = results[method]
             if w_po is None:
                 print(f"{label}: w_po = n/a (no dipole-active modes)")

@@ -3345,8 +3345,9 @@ def phonopy_pop_frequency(opt_folder_path):
     their frequencies weighted by how strongly each mode couples to the electric
     field - once with AMSET's own weighting and once by IR activity (see
     :mod:`gogophono.phonopy_calcs.CalcPOP`). The AMSET value is what its
-    ``pop_frequency`` setting expects. Both are written to pop_frequency.yaml in
-    the phonopy folder.
+    ``pop_frequency`` setting expects. They are written to pop_frequency.yaml in
+    the structure's analysis/phonons folder, with the same AMSET weighting by
+    AMSET's own Lebedev quadrature alongside for comparison.
 
     Needs the Born effective charges, so the DFPT run and the BORN file must be
     done first. Returns the pop_frequency.yaml path, or None on failure.
@@ -3402,15 +3403,22 @@ def phonopy_pop_frequency(opt_folder_path):
     with open(pop_path, "w") as pop_file:
         pop_file.write(
             "# Effective polar optical phonon frequency (THz), averaged over the\n"
-            "# Gamma-point modes. 'pop_frequency' uses AMSET's own weighting and is\n"
-            "# the value for AMSET's pop_frequency setting; the IR-weighted\n"
-            "# alternative is given for comparison.\n"
+            "# Gamma-point modes. 'pop_frequency' uses AMSET's own weighting, with\n"
+            "# its spherical average done exactly, and is the value for AMSET's\n"
+            "# pop_frequency setting. For comparison only:\n"
+            "#   pop_frequency_amset_lebedev - the same weighting by the Lebedev\n"
+            "#     quadrature AMSET's phonon_frequency.py tool uses (pymatgen's\n"
+            "#     quad_data.json), i.e. AMSET's tool to the last digit\n"
+            "#   pop_frequency_ir_weighted - weighted by IR intensity instead\n"
             f"pop_frequency: {_fmt(results['amset'])}\n"
+            f"pop_frequency_amset_lebedev: {_fmt(results.get('amset_lebedev'))}\n"
             f"pop_frequency_ir_weighted: {_fmt(results['ir'])}\n"
         )
 
     print(
         f"POP frequency (AMSET weighting): {_fmt(results['amset'])} THz\n"
+        f"  AMSET tool (Lebedev quadrature): "
+        f"{_fmt(results.get('amset_lebedev'))} THz\n"
         f"POP frequency (IR-weighted):     {_fmt(results['ir'])} THz\n"
         f"Written to {pop_path}."
     )

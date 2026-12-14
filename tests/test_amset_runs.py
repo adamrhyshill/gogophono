@@ -415,7 +415,7 @@ class ReadinessTests(_Structure):
         self.states["elastic"] = "submitted"
         single = {m.label: m.step for m in ar.readiness(self.opt, "single").missing}
         self.assertEqual(single, {
-            "POP frequency": "Phonopy 5 -> 4, needs FORCE_SETS + BORN",
+            "POP frequency": "Electrical p, needs FORCE_SETS + BORN",
             "dielectric tensors": "Phonopy 5 -> 2 (the BORN run)",
             "elastic tensor": "queued or running (Electrical 7)",
             "deformation.h5": "run finished - collect it: Electrical 10",
@@ -439,7 +439,7 @@ class ReadinessTests(_Structure):
         self.missing = {"pop_frequency": electrical.POP_NOTE}
         self.assertEqual(
             ar.readiness_line(self.opt, "single"),
-            "NOT READY - still needs: POP frequency (Phonopy 5 -> 4, needs "
+            "NOT READY - still needs: POP frequency (Electrical p, needs "
             "FORCE_SETS + BORN)",
         )
 
