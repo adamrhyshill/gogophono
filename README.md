@@ -808,7 +808,16 @@ carrier type with no results gets a hatched "no p-type data" panel, so the
 grid stays regular.
 
 Everything about the figure is in `zt_plot.yaml` in the batch folder, which is
-written the first time, listing the structures found. Edit it and redraw:
+written the first time, listing the structures found. **z** on the main menu
+(or on the workflow menu) opens the **zT figure menu**, which sets every one of
+these settings with the current value shown beside each option. It covers the
+materials (add, remove, reorder, relabel, κ_L per material), carrier types, zT
+direction, layout, width and journal, height, fonts, colour scale, axes,
+labels and markers, and output files. Draw from there (`d`), or turn on
+redrawing after every change (`a`). Workflow → Batch AMSET → 7 and Analysis →
+8 write the zT tables, draw the figure and then open this menu. The menu saves
+each change into `zt_plot.yaml` straight away, keeping its comments, so the
+file can also be edited by hand and redrawn from the command line:
 
 ```bash
 gogophono-zt --init <batch folder>             # write zt_plot.yaml (if not done from the menu)

@@ -226,6 +226,14 @@ class SettingsTests(unittest.TestCase):
         for name in ("materials", "layout", "direction", "figure.formats"):
             self.assertIn(name, message)
 
+    def test_exponents_without_a_decimal_point_are_numbers(self):
+        # PyYAML reads 1e18 as text; a hand-written range must still work
+        path = self.tmp / "zt_plot.yaml"
+        path.write_text("materials: [{path: A}]\naxes: {concentration_range: [1e18, 1e+22]}\n")
+        self.assertEqual(
+            zt_plot.load_settings(path)["axes"]["concentration_range"], [1e18, 1e22]
+        )
+
     def test_init_lists_structures_with_results(self):
         make_structure(self.tmp, "A", grid_rows("n"), kappa_rows([300.0, 600.0, 900.0]))
         make_structure(self.tmp, "B")
@@ -346,3 +354,124 @@ class FigureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MenuTests(unittest.TestCase):
+    """The zT figure menu, driven by scripted answers."""
+
+    def setUp(self):
+        from gogophono.transport import zt_menu
+
+        self.menu = zt_menu
+        self.tmp = Path(tempfile.mkdtemp())
+        kappa = kappa_rows([0.0, 300.0, 600.0, 900.0])
+        make_structure(self.tmp, "A", grid_rows("n") + grid_rows("p", 0.5), kappa)
+        make_structure(self.tmp, "B", grid_rows("n", 1.5), kappa)
+
+    def run_menu(self, choices, answers, **kwargs):
+        from unittest import mock
+
+        choices, answers = iter(choices), iter(answers)
+        with mock.patch.object(self.menu, "menu_choice", lambda *a, **k: next(choices)), \
+                mock.patch.object(self.menu, "ask", lambda *a, **k: next(answers)), \
+                mock.patch.object(self.menu, "pause", lambda: None), \
+                mock.patch.object(self.menu, "clear_screen", lambda *a, **k: None):
+            self.menu.zt_figure_menu(**kwargs)
+        self.assertIsNone(next(answers, None), "unused answers")
+
+    def settings(self):
+        return zt_plot.load_settings(self.tmp / zt_plot.SETTINGS_FILE)
+
+    def test_open_a_batch_and_set_the_width(self):
+        self.run_menu(["1", "7", "q"], [str(self.tmp), "", "3"])
+        text = (self.tmp / zt_plot.SETTINGS_FILE).read_text()
+        self.assertEqual(self.settings()["figure"]["width"], "double")
+        self.assertEqual([m["path"] for m in self.settings()["materials"]], ["A", "B"])
+        self.assertIn("# zT contour figure", text)  # the comments survive
+        self.assertIn("# single | onehalf | double", text)
+
+    def test_custom_width_and_journal(self):
+        journals = list(zt_plot.JOURNAL_WIDTHS_MM)
+        self.run_menu(
+            ["7", "q"], [str(journals.index("nature") + 1), "4", "120"], target=self.tmp
+        )
+        fig = self.settings()["figure"]
+        self.assertEqual((fig["journal"], fig["width"]), ("nature", 120.0))
+
+    def test_layout_fonts_and_colours(self):
+        self.run_menu(
+            ["6", "9", "10", "q"],
+            [
+                "2", "2",                     # columns; concentration on x
+                "2", "Times New Roman", "8", "", "2",   # serif, font, 8 pt, lw, in
+                "2", "", "3", "12", "", "", "",   # viridis, min, max 3, 12 bands
+            ],
+            target=self.tmp,
+        )
+        s = self.settings()
+        self.assertEqual((s["layout"], s["x_axis"]), ("columns", "concentration"))
+        self.assertEqual(s["figure"]["fonts"], ["Times New Roman"])
+        self.assertEqual(s["figure"]["font_size"], 8.0)
+        self.assertEqual(s["figure"]["tick_direction"], "in")
+        self.assertEqual(s["colour"]["cmap"], "viridis")
+        self.assertEqual(s["colour"]["zt_max"], 3.0)
+        self.assertEqual(s["colour"]["levels"], 12)
+
+    def test_materials_relabel_move_remove(self):
+        from unittest import mock
+
+        sub = iter(["l", "m", "r", "q"])
+        answers = iter(["1", "SrTiO$_3$", "2", "1", "2"])
+        with mock.patch.object(self.menu, "menu_choice", lambda *a, **k: next(sub)), \
+                mock.patch.object(self.menu, "ask", lambda *a, **k: next(answers)), \
+                mock.patch.object(self.menu, "pause", lambda: None), \
+                mock.patch.object(self.menu, "clear_screen", lambda *a, **k: None):
+            settings = self.menu.Settings(self.menu.settings_path_for(self.tmp))
+            self.menu._materials_menu(settings)
+        # A relabelled, B moved to the front, then the second (A) removed
+        self.assertEqual(self.settings()["materials"], [{"path": "B", "label": "B"}])
+
+    def test_an_invalid_value_is_put_back(self):
+        settings = self.menu.Settings(self.menu.settings_path_for(self.tmp))
+        before = settings.path.read_text()
+        error = settings.set(["layout"], "diagonal")
+        self.assertIn("layout", error)
+        self.assertEqual(settings.path.read_text(), before)
+        self.assertEqual(settings.get("layout"), "rows")
+
+    def test_menu_writes_numbers_and_nulls_that_read_back(self):
+        settings = self.menu.Settings(self.menu.settings_path_for(self.tmp))
+        self.assertIsNone(settings.set(["axes", "concentration_range"], [1e18, 1e22]))
+        self.assertIsNone(settings.set(["colour", "zt_max"], None))
+        text = settings.path.read_text()
+        self.assertIn("concentration_range: [1.0e+18, 1.0e+22]", text)
+        self.assertIn("zt_max: null", text)
+        raw = yaml.safe_load(text)  # what gogophono-zt and other readers see
+        self.assertEqual(raw["axes"]["concentration_range"], [1e18, 1e22])
+
+    def test_no_materials_while_editing(self):
+        settings = self.menu.Settings(self.menu.settings_path_for(self.tmp))
+        self.assertIsNone(settings.set_materials([]))
+        self.assertIsNone(settings.set(["layout"], "columns"))
+
+    def test_reset_keeps_the_materials(self):
+        settings = self.menu.Settings(self.menu.settings_path_for(self.tmp))
+        settings.set(["figure", "font_size"], 9)
+        settings.set_materials([{"path": "B", "label": "Bee"}])
+        self.assertIsNone(settings.reset_style())
+        s = self.settings()
+        self.assertEqual(s["figure"]["font_size"], zt_plot.DEFAULTS["figure"]["font_size"])
+        self.assertEqual(s["materials"], [{"path": "B", "label": "Bee"}])
+
+    def test_draw_and_auto_redraw(self):
+        self.run_menu(["d", "a", "4", "q"], ["6"], target=self.tmp)  # 6th: max
+        self.assertEqual(self.settings()["direction"], "max")
+        self.assertTrue((self.tmp / "zT_contour.pdf").is_file())
+        self.assertTrue((self.tmp / "zT_contour.png").is_file())
+
+    def test_structure_folder_gets_its_own_settings(self):
+        self.run_menu(["q"], [], target=self.tmp / "A", kappa_lattice="lbte")
+        path = self.tmp / "A" / "analysis" / "zt" / zt_plot.SETTINGS_FILE
+        s = zt_plot.load_settings(path)
+        self.assertEqual(s["materials"], [{"path": "../..", "label": "A"}])
+        self.assertEqual(s["kappa_lattice"], "lbte")

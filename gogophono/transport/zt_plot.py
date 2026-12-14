@@ -26,6 +26,7 @@ A material can instead point at a zT CSV of its own (``path: my_zt.csv``).
 import argparse
 import copy
 import math
+import re
 import string
 import sys
 from pathlib import Path
@@ -211,10 +212,14 @@ def _carrier_label(settings, carrier):
     return settings["carrier_labels"].get(carrier, f"{carrier}-type")
 
 
-def validate(settings):
-    """Raise ValueError naming every setting that cannot be used."""
+def validate(settings, need_materials=True):
+    """Raise ValueError naming every setting that cannot be used.
+
+    ``need_materials`` False allows an empty list, as while a figure is being
+    set up in the menu.
+    """
     problems = []
-    if not settings["materials"]:
+    if need_materials and not settings["materials"]:
         problems.append("materials: list at least one material")
     for i, material in enumerate(settings["materials"]):
         if not isinstance(material, dict) or not material.get("path"):
@@ -249,17 +254,32 @@ def validate(settings):
         raise ValueError("zT figure settings:\n  " + "\n  ".join(problems))
 
 
-def load_settings(path):
+_EXPONENT = re.compile(r"^[-+]?(\d+\.?\d*|\.\d+)[eE][-+]?\d+$")
+
+
+def _numbers(value):
+    """``value`` with strings such as '1e18' made floats: YAML 1.1 (PyYAML)
+    reads a number in exponent form without a decimal point as text."""
+    if isinstance(value, dict):
+        return {k: _numbers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_numbers(v) for v in value]
+    if isinstance(value, str) and _EXPONENT.match(value.strip()):
+        return float(value)
+    return value
+
+
+def load_settings(path, need_materials=True, quiet=False):
     """The settings in ``path`` over :data:`DEFAULTS`."""
     path = Path(path)
-    data = yaml.safe_load(path.read_text()) or {}
+    data = _numbers(yaml.safe_load(path.read_text()) or {})
     if not isinstance(data, dict):
         raise ValueError(f"{path} is not a YAML mapping of settings")
     unknown = sorted(set(data) - set(DEFAULTS))
-    if unknown:
+    if unknown and not quiet:
         print(f"WARNING: {path.name}: unknown setting(s) ignored: {', '.join(unknown)}")
     settings = _merge(DEFAULTS, data)
-    validate(settings)
+    validate(settings, need_materials)
     return settings
 
 
