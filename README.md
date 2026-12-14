@@ -768,6 +768,8 @@ value is 4.83 THz). `analysis/phonons/pop_frequency.yaml` also gives, for
 comparison only, `pop_frequency_amset_lebedev` (the quadrature value, matching
 AMSET's `phonon_frequency.py` tool to the last digit) and
 `pop_frequency_ir_weighted` (method 1). AMSET's settings take `pop_frequency`.
+The derivation, the comparison with the quadrature and a standalone script are
+in [docs/pop_frequency_guide.md](docs/pop_frequency_guide.md).
 
 The modes and Born charges are read with
 [Phonopy-Spectroscopy](https://github.com/skelton-group/Phonopy-Spectroscopy).
