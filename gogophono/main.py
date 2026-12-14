@@ -135,6 +135,7 @@ from gogophono.io_menu import accuracy
 from gogophono.io_menu import defaults
 from gogophono.workflow import status_report
 from gogophono.tensors import electrical
+from gogophono.transport import amset_runs
 from gogophono.tools import lattice_energy
 from gogophono.tools import housekeeping
 from gogophono.tools import struct_inspect
@@ -1571,8 +1572,12 @@ def electrical_menu():
             "   POP frequency: from the PHONON branch, not here - Phonopy -> "
             "BORN / dielectric -> Compute POP frequency (needs FORCE_SETS + BORN)."
         )
-        section("Not built yet")
-        item("a. AMSET convergence and production runs (WIP)")
+        section("AMSET transport runs  (needs every input above, incl. the POP frequency)")
+        item("14. Submit interpolation convergence runs (factors 10, 20, 30)")
+        item("15. Compare the factors and pick the interpolation factor")
+        item("16. Submit production runs (temperature x carrier concentration)")
+        item("17. Collect transport results (conductivity, Seebeck, kappa_e, PF)")
+        item("18. Status of the AMSET runs")
         section("Settings")
         item(f"d. Toggle dry-run mode (currently {'ON' if dry_run else 'OFF'})")
         item("\nq. Return to main menu")
@@ -1646,10 +1651,49 @@ def electrical_menu():
                 case "13":
                     electrical.write_amset_settings(opt_path)
                     pause()
-                case "a":
-                    # reference: 4_Amset_calc_stage - interpolation convergence
-                    # (10/20/30), then production over T and doping
-                    print("AMSET runs - not implemented yet.")
+                case "14":
+                    # reference: 4_Amset_calc_stage/1_convergence
+                    if _ensure_amset("run the transport calculations"):
+                        factors = _prompt_amset_factors()
+                        grid = _prompt_amset_grid(amset_runs.CONV_GRID)
+                        resources = prompt_job_resources()
+                        amset_runs.convergence_submit(
+                            opt_path, resources, dry_run, factors, grid
+                        )
+                    pause()
+                case "15":
+                    amset_runs.convergence_collect(opt_path)
+                    pause()
+                case "16":
+                    # reference: 4_Amset_calc_stage/2_production
+                    if _ensure_amset("run the transport calculations"):
+                        record = amset_runs.read_interpolation_record(opt_path)
+                        factor = None
+                        if record is None:
+                            print(
+                                "No interpolation factor chosen yet (options 14 "
+                                "and 15)."
+                            )
+                            if not get_confirm("Give one by hand? (y/n): "):
+                                pause()
+                                continue
+                            factor = get_positive_int("Interpolation factor: ")
+                        else:
+                            print(
+                                "Interpolation factor from the convergence check: "
+                                f"{record['interpolation_factor']}"
+                            )
+                        grid = _prompt_amset_grid(amset_runs.PROD_GRID)
+                        resources = prompt_job_resources()
+                        amset_runs.production_submit(
+                            opt_path, resources, dry_run, factor, grid
+                        )
+                    pause()
+                case "17":
+                    amset_runs.production_collect(opt_path)
+                    pause()
+                case "18":
+                    amset_runs.report_status(opt_path)
                     pause()
                 case "d":
                     dry_run = not dry_run
@@ -2173,6 +2217,132 @@ def _ensure_amset(purpose, optional=False):
     if get_confirm("Set up AMSET now? (y/n): ") and amset_setup_menu():
         return True
     return optional
+
+
+def _ask_range(label, default, unit=""):
+    """(start, stop, step) from the user; Enter keeps ``default``."""
+    shown = " ".join(f"{v:g}" for v in default)
+    while True:
+        text = ask(f"{label} - from, to, step [{shown}]{unit}: ").replace(",", " ")
+        if not text.strip():
+            return tuple(default)
+        try:
+            values = tuple(float(v) for v in text.split())
+            if len(values) != 3:
+                raise ValueError("give three numbers")
+            amset_runs.grid_values(*values)
+            return values
+        except ValueError as exc:
+            print(f"ERROR: {exc}.")
+
+
+def _prompt_amset_grid(default):
+    """The temperatures, carrier concentrations and carrier types of a set of
+    AMSET runs; Enter keeps each default."""
+    print(f"Default: {amset_runs.describe_grid(default)}.")
+    if get_confirm("Use the default? (y/n): "):
+        return default
+    temperatures = _ask_range("Temperatures (K)", default.temperatures)
+    log_doping = _ask_range(
+        "Carrier concentration as log10 of cm^-3", default.log_doping,
+        " (e.g. 16 22 0.25)",
+    )
+    while True:
+        text = ask("Carrier types - n, p or both [n p]: ").replace(",", " ").lower()
+        carriers = tuple(c for c in ("n", "p") if c in text.split()) or ("n", "p")
+        if all(c in ("n", "p") for c in text.split()):
+            break
+        print("ERROR: answer n, p or n p.")
+    grid = amset_runs.Grid(temperatures, log_doping, carriers)
+    print(f"Using: {amset_runs.describe_grid(grid)}.")
+    return grid
+
+
+def _prompt_amset_factors():
+    default = amset_runs.CONV_FACTORS
+    shown = " ".join(str(f) for f in default)
+    while True:
+        text = ask(f"Interpolation factors to compare [{shown}]: ").replace(",", " ")
+        if not text.strip():
+            return default
+        try:
+            factors = sorted({int(v) for v in text.split()})
+        except ValueError:
+            factors = []
+        if len(factors) >= 2 and factors[0] > 0:
+            return tuple(factors)
+        print("ERROR: give two or more whole numbers, e.g. 10 20 30.")
+
+
+def workflow_amset_menu():
+    # The final stage: AMSET over every structure whose inputs are all in
+    # place (Branch B's material settings, plus the POP frequency from the
+    # phonon branch). Interpolation convergence first, then production.
+    while True:
+        clear_screen()
+        menu_title("Workflow: Batch AMSET Transport")
+        section("Interpolation convergence (factors 10, 20, 30 on a coarse grid)")
+        item("1. Batch submit convergence runs")
+        item("2. Batch compare factors (records each structure's factor)")
+        section("Production (the chosen factor on the full grid)")
+        item("3. Batch submit production runs")
+        item("4. Batch collect transport results")
+        section("Results")
+        item("5. Status per structure")
+        print(
+            "\n Each structure needs: Branch B collected (6 -> 2) and its POP "
+            "frequency\n (9 -> 7). Structures still missing an input are listed "
+            "and skipped.\n Each AMSET run takes one whole node."
+        )
+        item("\nq. Back to workflow menu")
+        choice = menu_choice("\nChoose an option: ")
+
+        with cancellable():
+            match choice:
+                case "1" | "3":
+                    stage = "convergence" if choice == "1" else "production"
+                    parent_dir = get_valid_dir("Parent dir containing optimised structures")
+                    if parent_dir is None or not _ensure_amset(
+                        "run the transport calculations"
+                    ):
+                        pause()
+                        continue
+                    factors = None
+                    if stage == "convergence":
+                        factors = _prompt_amset_factors()
+                        grid = _prompt_amset_grid(amset_runs.CONV_GRID)
+                    else:
+                        grid = _prompt_amset_grid(amset_runs.PROD_GRID)
+                    dry_run = get_confirm(
+                        "Dry run (prepare inputs but do NOT submit)? (y/n): "
+                    )
+                    resources = prompt_job_resources()
+                    workflow.batch_amset_submit(
+                        parent_dir, stage, resources, dry_run, grid, factors
+                    )
+                    pause()
+                case "2" | "4":
+                    stage = "convergence" if choice == "2" else "production"
+                    parent_dir = get_valid_dir("Parent dir containing calculations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    workflow.batch_amset_collect(parent_dir, stage)
+                    pause()
+                case "5":
+                    parent_dir = get_valid_dir("Parent dir containing calculations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    for struct_dir in workflow._optimised_structure_dirs(parent_dir):
+                        print(f"\n=== {struct_dir.name}")
+                        amset_runs.report_status(find_opt_final(struct_dir))
+                    pause()
+                case "q":
+                    break
+                case _:
+                    print("\nERROR: Invalid choice in workflow AMSET menu.")
+                    pause()
 
 
 def show_settings_menu():
@@ -3585,7 +3755,7 @@ def workflow_menu():
             "deformation, dielectric)"
         )
         section("Final (needs both branches, plus the POP frequency)")
-        item("7. AMSET transport + zT (WIP)")
+        item("7. AMSET transport (interpolation convergence + production)")
         print(
             "    ! AMSET's POP frequency comes from 3 + 4 (phonons + BORN), not "
             "from either branch:\n      9 -> 7. Batch POP frequencies, before 7."
@@ -3615,13 +3785,7 @@ def workflow_menu():
                 case "6":
                     workflow_electrical_menu()
                 case "7":
-                    print("AMSET stage - not implemented yet.")
-                    print(
-                        "It will need, per structure: amset_material_settings.yaml "
-                        "from 6 (option 2), with the POP frequency from 9 -> 7 "
-                        "(phonons + BORN)."
-                    )
-                    pause()
+                    workflow_amset_menu()
                 case "8":
                     workflow_qha_menu()
                 case "9":

@@ -1122,6 +1122,16 @@ def _yaml_matrix(key, matrix):
     return f"{key}:\n{rows}\n"
 
 
+def setting_text(key, value):
+    """One AMSET setting as YAML text, in the reference settings.yaml's format."""
+    if isinstance(value, (list, tuple)):
+        return _yaml_matrix(key, value)
+    if isinstance(value, float):
+        digits = 3 if key == "bandgap" else 4
+        return f"{key}: {value:.{digits}f}\n"
+    return f"{key}: {value}\n"
+
+
 def amset_settings(opt_path, tol=DIELECTRIC_CONV_TOL):
     """``(settings, missing, notes)`` from whatever has finished so far.
 
@@ -1224,14 +1234,7 @@ def write_amset_settings(opt_path, tol=DIELECTRIC_CONV_TOL):
     parts += [f"# note: {n}\n" for n in notes]
     for key in SETTINGS_ORDER:
         if key in settings:
-            value = settings[key]
-            if isinstance(value, (list, tuple)):
-                parts.append(_yaml_matrix(key, value))
-            elif isinstance(value, float):
-                digits = 3 if key == "bandgap" else 4
-                parts.append(f"{key}: {value:.{digits}f}\n")
-            else:
-                parts.append(f"{key}: {value}\n")
+            parts.append(setting_text(key, settings[key]))
         elif key in missing:
             parts.append(f"# {key}: NOT SET - {missing[key]}\n")
     path.write_text("".join(parts))

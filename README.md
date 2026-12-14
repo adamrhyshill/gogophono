@@ -9,9 +9,9 @@ structure or a folder of many; per-structure menus cover inspection and fixes.
 
 The end goal is the thermoelectric figure of merit, zT: lattice thermal
 conductivity from phono3py, combined with electronic transport from AMSET. The
-The electrical property calculations (elastic, deformation and dielectric
-tensors) are in place; the AMSET stage is still being built (see
-[Status](#status)).
+electrical property calculations and the AMSET transport runs are in place;
+combining AMSET's results with the lattice thermal conductivity into zT is
+still to come (see [Status](#status)).
 
 ## Installation
 
@@ -204,7 +204,8 @@ inside it:
     3_phono3py_calcs/            third-order force constants and kappa runs
     3_electrical_calcs/          band structure, HSE06 gap, elastic, deformation
                                  and dielectric runs for AMSET
-    4_amset_calcs/               electronic transport (in progress)
+    4_amset_calcs/               AMSET transport: convergence/i<factor>/ and
+                                 production/ runs
     qha_calcs/                   optional quasi-harmonic volumes
     analysis/
         phonons/                 bands, DOS, thermal properties, POP frequency
@@ -212,7 +213,9 @@ inside it:
         lattice_thermal/         kappa convergence, kappa_lattice_vs_T*.csv
         electrical/              band gaps, elastic and dielectric tensors,
                                  AMSET settings
-        transport/, zt/          (in progress)
+        transport/               interpolation factor choice,
+                                 amset_transport.csv
+        zt/                      (to come)
 ```
 
 ### Input structures
@@ -523,11 +526,33 @@ The stages run in this order:
        alone is not enough.
 
      Collecting writes `analysis/electrical/amset_material_settings.yaml`.
-5. **AMSET and zT**, combining both branches. In progress. AMSET's
-   `pop_frequency` comes from neither branch: it is a phonon property, built
-   from `FORCE_SETS` (step 2) and `BORN` (step 3) by **Batch analysis → Batch
+5. **AMSET transport**, combining both branches (**Workflow → 7**, or the
+   Electrical properties menu, options 14-18). AMSET's `pop_frequency`
+   comes from neither branch: it is a phonon property, built from
+   `FORCE_SETS` (step 2) and `BORN` (step 3) by **Batch analysis → Batch
    POP frequencies**. The settings file picks it up when it exists and marks
-   it missing when it does not.
+   it missing when it does not. AMSET leaves out, without a warning, any
+   scattering mechanism whose inputs are missing, so every input is checked
+   before a run is set up: a structure still missing one is named and
+   skipped. Only the band gap is optional (without it the bands are not
+   scissored, which is reported).
+   - **Interpolation convergence:** factors 10, 20 and 30 over 200-1000 K
+     (100 K steps) and 1e16-1e22 cm^-3 (one per decade), n- and p-type.
+     The smallest factor whose conductivity and electronic thermal
+     conductivity are within 5% of the next factor's at every point, and
+     whose Seebeck coefficient is within 5% or 10 µV/K, is used. In the
+     SrTiO3 reference run 10 and 20 differ by up to 15% in conductivity,
+     and 20 and 30 by at most 4.2%, so 20 is chosen, as it was by hand.
+   - **Production:** that factor over 200-1000 K in 20 K steps and
+     1e16-1e22 cm^-3 in quarter decades, n- and p-type.
+
+   Both grids can be changed when submitting. Each AMSET run covers one
+   carrier type and concentration at every temperature, on one whole node,
+   and the runs go out as a job array. Re-submitting only redoes the runs
+   that have not finished. Collecting writes
+   `analysis/transport/amset_transport.csv`: conductivity, Seebeck
+   coefficient, electronic thermal conductivity, mobilities and power
+   factor, per carrier type, concentration and temperature.
 
 Notes on the phono3py branch:
 
@@ -605,7 +630,7 @@ warning), the working folder is treated as the structure folder:
 | Optimisation | set up, check, reoptimise, restart, diagnostics                       |
 | Phonopy      | symmetry, force generation, stability check, BORN/POP, QHA            |
 | Phono3py     | inheritance status, fc3 force generation, BORN, thermal conductivity  |
-| Electrical properties | band structure and wavefunction, HSE06 band gap, elastic constants, deformation potentials, dielectric k-mesh check, AMSET material settings |
+| Electrical properties | band structure and wavefunction, HSE06 band gap, elastic constants, deformation potentials, dielectric k-mesh check, AMSET material settings, AMSET transport runs |
 | Analysis     | band/DOS plots, thermodynamics, irreps, Grueneisen, lattice energies, polymorph comparison |
 | Tools (`t`)  | input-file checks, file conversion, CIF tidying, structure inspection, structure.yaml template, cleanup, AMSET setup |
 
@@ -739,8 +764,8 @@ v4. Older versions use the built-in `--wigner` option.
 | Convergence, optimisation, phonopy, QHA, BORN/POP, phono3py | working                |
 | Batch versions of all of the above                     | working                    |
 | Electrical properties (band structure, band gap, elastic, deformation, dielectric), single and batch | working; `amset` needed on the cluster (its own environment is fine) |
-| AMSET stage                                            | placeholder, being built   |
-| zT plots                                               | not yet implemented        |
+| AMSET transport (interpolation convergence, production), single and batch | working; not yet run on a cluster through gogophono |
+| zT (AMSET + kappa_lattice) and its plots               | not yet implemented        |
 | Phono3py lifetime / JDOS options                       | placeholders               |
 
 ## Tests

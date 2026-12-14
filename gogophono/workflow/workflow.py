@@ -8,6 +8,7 @@ from gogophono.optimisation import opt_process
 from gogophono.phonopy_calcs import phonopy_process
 from gogophono.phono3py_calcs import phono3py_process
 from gogophono.tensors import electrical
+from gogophono.transport import amset_runs
 from gogophono.io_menu.file_validation import (
     validate_conv_dir,
     validate_opt_dir,
@@ -3271,6 +3272,134 @@ def batch_electrical_collect(parent_dir):
             "  POP frequency still needed (phonons + BORN, then Batch analysis -> "
             f"Batch POP frequencies): {', '.join(no_pop)}"
         )
+
+
+def batch_amset_submit(
+    parent_dir, stage, resources, dry_run=False, grid=None, factors=None,
+    factor=None,
+):
+    """Submit one AMSET stage ("convergence" or "production") for every structure.
+
+    A structure is skipped where the stage is finished or queued, where an
+    AMSET input is still missing (listed), and - for production - where no
+    interpolation factor has been chosen yet (unless ``factor`` is given).
+    ``grid`` / ``factors`` default to the stage's own (see
+    :mod:`gogophono.transport.amset_runs`).
+    """
+    name = amset_runs.STAGE_NAMES[stage]
+    say(f"Running batch AMSET {name} submission")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+    grid = grid or (
+        amset_runs.CONV_GRID if stage == "convergence" else amset_runs.PROD_GRID
+    )
+    submitted, failed = [], []
+    done, queued = [], []
+    not_ready, no_factor = {}, []
+    for struct_dir in progress(struct_dirs):
+        opt_path = find_opt_final(struct_dir)
+        if not validate_opt_dir(opt_path):
+            print(f"NO OPTIMISATION DATA FOR {struct_dir}! SKIPPING")
+            continue
+        if _skip_existing(
+            amset_runs.stage_state(struct_dir, stage), struct_dir.name,
+            f"AMSET {name}", struct_dir / amset_runs.AMSET_DIR_NAME / stage,
+            done, queued,
+        ):
+            continue
+        try:
+            _, problems, _ = amset_runs.material_inputs(opt_path)
+            if problems:
+                not_ready[struct_dir.name] = problems
+                continue
+            if stage == "convergence":
+                ok = amset_runs.convergence_submit(
+                    opt_path, resources, dry_run,
+                    factors or amset_runs.CONV_FACTORS, grid,
+                )
+            else:
+                if factor is None and amset_runs.read_interpolation_record(
+                    opt_path
+                ) is None:
+                    no_factor.append(struct_dir.name)
+                    continue
+                ok = amset_runs.production_submit(
+                    opt_path, resources, dry_run, factor, grid
+                )
+        except Exception as exc:
+            ok = False
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+        (submitted if ok else failed).append(struct_dir.name)
+
+    print(
+        f"Batch AMSET {name} submission complete: {len(submitted)} submitted, "
+        f"{len(failed)} failed."
+    )
+    _report_existing(done, queued)
+    if not_ready:
+        print("  Not ready - an AMSET input is missing (Branch B collect, POP):")
+        for struct, problems in sorted(not_ready.items()):
+            print(f"    {struct}: {', '.join(problems)}")
+    if no_factor:
+        print(
+            "  No interpolation factor chosen yet (collect the convergence runs "
+            f"first): {', '.join(no_factor)}"
+        )
+
+
+def batch_amset_collect(parent_dir, stage):
+    """Collect one AMSET stage for every structure that has finished runs.
+
+    Convergence: compares the factors and records the chosen one per
+    structure. Production: writes each structure's amset_transport.csv. Both
+    write a one-line-per-structure summary CSV in ``parent_dir``.
+    """
+    name = amset_runs.STAGE_NAMES[stage]
+    say(f"Running batch AMSET {name} collection")
+    struct_dirs = _optimised_structure_dirs(parent_dir)
+    if not struct_dirs:
+        return
+    rows = []
+    for struct_dir in progress(struct_dirs):
+        opt_path = find_opt_final(struct_dir)
+        folder = struct_dir / amset_runs.AMSET_DIR_NAME / stage
+        finished, total = amset_runs.run_counts(folder)
+        if not total:
+            continue
+        print(f"\n=== {struct_dir.name}")
+        row = {"structure": struct_dir.name, "runs_finished": finished,
+               "runs": total}
+        try:
+            if stage == "convergence":
+                result = amset_runs.convergence_collect(opt_path)
+                if result is not None:
+                    row["interpolation_factor"], row["converged"] = result
+            else:
+                best = amset_runs.production_collect(opt_path) or {}
+                for carrier in amset_runs.CARRIERS:
+                    if carrier in best:
+                        top = best[carrier]
+                        row[f"{carrier}_max_power_factor_W_mK2"] = top[amset_runs.PF]
+                        row[f"{carrier}_at_concentration_cm3"] = top["concentration_cm3"]
+                        row[f"{carrier}_at_temperature_K"] = top["temperature_K"]
+        except Exception as exc:
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+        rows.append(row)
+
+    if not rows:
+        print(f"No structures with AMSET {name} runs.")
+        return
+    fields = []
+    for row in rows:
+        fields += [k for k in row if k not in fields]
+    summary = Path(_search_root(parent_dir)) / f"batch_amset_{stage}_summary.csv"
+    with open(summary, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"\nBatch AMSET {name} collection complete ({len(rows)} structure(s)). "
+          f"Summary: {summary}")
 
 
 def batch_qha_setup(parent_dir, strains, relax, resources, dry_run=False):
