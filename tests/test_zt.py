@@ -1,0 +1,348 @@
+"""Tests for zT (gogophono.transport.zt) and its contour figures
+(gogophono.transport.zt_plot).
+
+Structures are built in a temporary folder with hand-written AMSET and kappa_L
+CSVs, so every zT can be checked by hand. The figures are drawn for real
+(Agg) and checked by their layout: panel count, colour bar, missing-data
+panels and the files written.
+"""
+
+import csv
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import yaml  # noqa: E402
+
+from gogophono.transport import zt, zt_plot  # noqa: E402
+
+KAPPA_HEADER = [
+    "T [K]", "k_xx [W/m.K]", "k_yy [W/m.K]", "k_zz [W/m.K]",
+    "k_yz [W/m.K]", "k_xz [W/m.K]", "k_xy [W/m.K]", "k_iso [W/m.K]",
+]
+
+
+def transport_row(carrier, conc, T, sigma=(1e5, 1e5, 1e5), seebeck=(200, 200, 200),
+                  kappa_e=(0.5, 0.5, 0.5)):
+    row = {
+        "interpolation_factor": 20, "carrier": carrier, "concentration_cm3": conc,
+        "temperature_K": T, "fermi_level_eV": 4.5,
+    }
+    for name, unit, values in (
+        ("conductivity", "S_m", sigma), ("seebeck", "uV_K", seebeck),
+        ("kappa_e", "W_mK", kappa_e),
+    ):
+        for axis, value in zip(("xx", "yy", "zz"), values):
+            row[f"{name}_{axis}_{unit}"] = value
+        row[f"{name}_iso_{unit}"] = sum(values) / 3
+    return row
+
+
+def write_csv(path, rows, fields=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = fields or list(rows[0])
+    with open(path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def kappa_rows(temperatures, k=(1.5, 1.5, 1.5)):
+    return [
+        dict(zip(KAPPA_HEADER, [T, *k, 0.0, 0.0, 0.0, sum(k) / 3]))
+        for T in temperatures
+    ]
+
+
+def make_structure(parent, name, transport=None, kappa=None, mode="rta"):
+    struct = Path(parent) / name
+    opt = struct / "1_structure_optimisation"
+    opt.mkdir(parents=True)
+    (opt / "POSCAR.Opt").write_text("Sr Ti O\n")
+    if transport is not None:
+        write_csv(zt.transport_csv_path(opt), transport)
+    if kappa is not None:
+        write_csv(zt.kappa_csv_path(opt, mode), kappa, KAPPA_HEADER)
+    return struct, opt
+
+
+def grid_rows(carrier, scale=1.0):
+    """A 3 x 3 grid with one clear maximum at 1e20 cm^-3, 600 K."""
+    rows = []
+    for conc in (1e18, 1e20, 1e22):
+        for T in (300.0, 600.0, 900.0):
+            peak = 2.0 if conc == 1e20 else 1.0
+            rows.append(transport_row(carrier, conc, T, sigma=(1e5 * scale * peak,) * 3))
+    return rows
+
+
+class ZTTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def test_zt_by_hand(self):
+        # 1e5 S/m * (200e-6 V/K)^2 * 600 K / (0.5 + 1.5) W/(m K) = 1.2
+        T, kappa = zt.read_kappa_csv(self._kappa_file([0.0, 300.0, 600.0]))
+        rows, report = zt.combine([transport_row("n", 1e20, 600.0)], T, kappa)
+        self.assertAlmostEqual(rows[0]["zT_iso"], 1.2)
+        self.assertAlmostEqual(rows[0]["zT_mean"], 1.2)
+        self.assertEqual(report, {"interpolated": [], "outside": []})
+
+    def test_anisotropic_averages_differ(self):
+        T, kappa = zt.read_kappa_csv(self._kappa_file([600.0], k=(1.0, 2.0, 3.0)))
+        source = transport_row("p", 1e19, 600.0, sigma=(3e5, 1e5, 0.5e5))
+        rows, _ = zt.combine([source], T, kappa)
+        row = rows[0]
+        per_axis = [
+            s * 200e-12 * 200 * 600 / (0.5 + k)
+            for s, k in zip((3e5, 1e5, 0.5e5), (1.0, 2.0, 3.0))
+        ]
+        for axis, expected in zip(("xx", "yy", "zz"), per_axis):
+            self.assertAlmostEqual(row[f"zT_{axis}"], expected)
+        self.assertAlmostEqual(row["zT_mean"], sum(per_axis) / 3)
+        iso = (sum((3e5, 1e5, 0.5e5)) / 3) * 4e-8 * 600 / (0.5 + 2.0)
+        self.assertAlmostEqual(row["zT_iso"], iso)
+        self.assertNotAlmostEqual(row["zT_iso"], row["zT_mean"])
+        self.assertAlmostEqual(zt.zt_value(row, "max"), max(per_axis))
+
+    def test_off_grid_temperature_is_interpolated_and_outside_left_out(self):
+        T, kappa = zt.read_kappa_csv(self._kappa_rows_file())
+        rows, report = zt.combine(
+            [transport_row("n", 1e20, 350.0), transport_row("n", 1e20, 1200.0)], T, kappa
+        )
+        self.assertEqual(report["interpolated"], [350.0])
+        self.assertEqual(report["outside"], [1200.0])
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0]["kappa_l_iso_W_mK"], 1.5)  # between 1.0 and 2.0
+
+    def test_collect_writes_zt_csv(self):
+        _, opt = make_structure(
+            self.tmp, "STO", grid_rows("n"), kappa_rows([0.0, 300.0, 600.0, 900.0])
+        )
+        rows = zt.zt_collect(opt, quiet=True)
+        path = self.tmp / "STO" / "analysis" / "zt" / "zt.csv"
+        self.assertTrue(path.is_file())
+        self.assertEqual(len(rows), 9)
+        best = zt.best_zt(zt.read_zt_csv(path))
+        self.assertEqual(best["n"]["concentration_cm3"], 1e20)
+        self.assertEqual(best["n"]["temperature_K"], 900.0)
+
+    def test_collect_reports_missing_inputs(self):
+        _, opt = make_structure(self.tmp, "STO", grid_rows("n"))
+        self.assertIsNone(zt.zt_collect(opt, quiet=True))
+        self.assertFalse(zt.zt_csv_path(opt).exists())
+
+    def test_lbte_kappa_is_read_from_its_own_export(self):
+        _, opt = make_structure(
+            self.tmp, "STO", grid_rows("n"), kappa_rows([300.0, 600.0, 900.0], (3.5,) * 3),
+            mode="lbte",
+        )
+        self.assertIsNone(zt.zt_collect(opt, "rta", quiet=True))
+        rows = zt.zt_collect(opt, "lbte", quiet=True)
+        self.assertAlmostEqual(rows[0]["kappa_l_iso_W_mK"], 3.5)
+
+    def test_batch_skips_structures_without_inputs(self):
+        make_structure(self.tmp, "A", grid_rows("n"), kappa_rows([300.0, 600.0, 900.0]))
+        make_structure(self.tmp, "B", grid_rows("n"))
+        done = zt.batch_zt_collect(self.tmp)
+        self.assertEqual([p.name for p in done], ["A"])
+
+    def _kappa_file(self, temperatures, k=(1.5, 1.5, 1.5)):
+        path = self.tmp / "kappa.csv"
+        write_csv(path, kappa_rows(temperatures, k), KAPPA_HEADER)
+        return path
+
+    def _kappa_rows_file(self):
+        path = self.tmp / "kappa.csv"
+        rows = kappa_rows([300.0], (1.0,) * 3) + kappa_rows([400.0], (2.0,) * 3)
+        write_csv(path, rows, KAPPA_HEADER)
+        return path
+
+
+class WidthTests(unittest.TestCase):
+    def fig(self, width, journal="elsevier"):
+        return zt_plot.figure_width_mm({"width": width, "journal": journal})
+
+    def test_column_presets(self):
+        self.assertEqual(self.fig("single"), 90)
+        self.assertEqual(self.fig("onehalf"), 140)
+        self.assertEqual(self.fig("double"), 190)
+        self.assertEqual(self.fig("1.5", "nature"), 120)
+        self.assertEqual(self.fig("double", "acs"), 177.8)
+
+    def test_journal_without_a_one_and_a_half_column_uses_the_midpoint(self):
+        self.assertAlmostEqual(self.fig("onehalf", "rsc"), (83 + 171) / 2)
+
+    def test_width_in_mm(self):
+        self.assertEqual(self.fig(120), 120)
+        self.assertEqual(self.fig("120mm"), 120)
+
+    def test_column_counts_as_numbers(self):
+        self.assertEqual(self.fig(1.5), 140)
+        self.assertEqual(self.fig(2), 190)
+
+    def test_bad_widths_raise(self):
+        for width, journal in (("triple", "elsevier"), ("single", "nojournal"), (5, "elsevier")):
+            with self.assertRaises(ValueError):
+                self.fig(width, journal)
+
+
+class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def test_template_gives_the_defaults(self):
+        path = self.tmp / "zt_plot.yaml"
+        path.write_text(zt_plot.template_text([("STO", "SrTiO$_3$")]))
+        loaded = zt_plot.load_settings(path)
+        self.assertEqual(loaded["materials"], [{"path": "STO", "label": "SrTiO$_3$"}])
+        for key, value in zt_plot.DEFAULTS.items():
+            if key != "materials":
+                self.assertEqual(loaded[key], value, key)
+
+    def test_partial_file_keeps_other_defaults(self):
+        path = self.tmp / "zt_plot.yaml"
+        path.write_text(yaml.safe_dump({
+            "materials": [{"path": "A"}], "figure": {"width": "double"},
+        }))
+        settings = zt_plot.load_settings(path)
+        self.assertEqual(settings["figure"]["width"], "double")
+        self.assertEqual(settings["figure"]["font_size"], zt_plot.DEFAULTS["figure"]["font_size"])
+
+    def test_invalid_settings_are_all_named(self):
+        path = self.tmp / "zt_plot.yaml"
+        path.write_text(yaml.safe_dump({
+            "materials": [], "layout": "diagonal", "direction": "up",
+            "figure": {"formats": ["doc"]},
+        }))
+        with self.assertRaises(ValueError) as ctx:
+            zt_plot.load_settings(path)
+        message = str(ctx.exception)
+        for name in ("materials", "layout", "direction", "figure.formats"):
+            self.assertIn(name, message)
+
+    def test_init_lists_structures_with_results(self):
+        make_structure(self.tmp, "A", grid_rows("n"), kappa_rows([300.0, 600.0, 900.0]))
+        make_structure(self.tmp, "B")
+        self.assertEqual(zt_plot.main(["--init", str(self.tmp)]), 0)
+        settings = zt_plot.load_settings(self.tmp / zt_plot.SETTINGS_FILE)
+        self.assertEqual([m["path"] for m in settings["materials"]], ["A"])
+
+
+class FigureTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        kappa = kappa_rows([0.0, 300.0, 600.0, 900.0])
+        make_structure(self.tmp, "A", grid_rows("n") + grid_rows("p", 0.5), kappa)
+        make_structure(self.tmp, "B", grid_rows("n", 1.5), kappa)  # n-type only
+
+    def settings(self, **figure):
+        base = {
+            "materials": [{"path": "A", "label": "Mat$_A$"}, {"path": "B"}],
+            "figure": {"formats": ["png"], "dpi": 50, **figure},
+        }
+        return zt_plot._merge(zt_plot.DEFAULTS, base)
+
+    def test_rows_layout(self):
+        fig = zt_plot.draw(self.settings(), self.tmp)
+        try:
+            panels = [ax for ax in fig.axes if ax.get_label() != "<colorbar>"]
+            self.assertEqual(len(panels), 4)
+            self.assertEqual(len(fig.axes), 5)  # one shared colour bar
+            width, _ = fig.get_size_inches()
+            self.assertAlmostEqual(width * 25.4, 90)
+            texts = [t.get_text() for ax in panels for t in ax.texts]
+            self.assertIn("no p-type data", texts)
+            self.assertEqual(panels[0].get_title(), "n-type")
+        finally:
+            plt.close(fig)
+
+    def test_columns_layout_and_width(self):
+        settings = self.settings(width="double")
+        settings["layout"] = "columns"
+        fig = zt_plot.draw(settings, self.tmp)
+        try:
+            width, _ = fig.get_size_inches()
+            self.assertAlmostEqual(width * 25.4, 190)
+            titles = [ax.get_title() for ax in fig.axes if ax.get_title()]
+            self.assertEqual(titles, ["Mat$_A$", "B"])
+        finally:
+            plt.close(fig)
+
+    def test_shared_scale_reaches_the_largest_zt(self):
+        fig = zt_plot.draw(self.settings(), self.tmp)
+        try:
+            cbar = fig.axes[-1]
+            best = max(
+                zt.best_zt(zt.read_zt_csv(self.tmp / s / "analysis/zt/zt.csv"))["n"]["zT_iso"]
+                for s in ("A", "B")
+            )
+            # colorbar axis spans the levels: 0 to the largest zT
+            low, high = sorted(cbar.get_xlim())
+            self.assertAlmostEqual(low, 0.0)
+            self.assertAlmostEqual(high, best)
+        finally:
+            plt.close(fig)
+
+    def test_fixed_maximum_extends_the_colour_bar(self):
+        settings = self.settings()
+        settings["colour"]["zt_max"] = 0.5
+        fig = zt_plot.draw(settings, self.tmp)
+        try:
+            self.assertEqual(fig.axes[-1]._colorbar.extend, "max")
+        finally:
+            plt.close(fig)
+
+    def test_missing_material_is_drawn_empty(self):
+        settings = self.settings()
+        settings["materials"].append({"path": "C"})
+        fig = zt_plot.draw(settings, self.tmp)
+        try:
+            panels = [ax for ax in fig.axes if ax.get_label() != "<colorbar>"]
+            self.assertEqual(len(panels), 6)
+        finally:
+            plt.close(fig)
+
+    def test_material_from_a_zt_csv(self):
+        zt.zt_collect(self.tmp / "A" / "1_structure_optimisation", quiet=True)
+        settings = self.settings()
+        settings["materials"] = [{"path": "A/analysis/zt/zt.csv", "label": "A"}]
+        fig = zt_plot.draw(settings, self.tmp)
+        plt.close(fig)
+
+    def test_cli_writes_every_format(self):
+        path = self.tmp / zt_plot.SETTINGS_FILE
+        path.write_text(yaml.safe_dump({
+            "materials": [{"path": "A"}, {"path": "B"}],
+            "figure": {"dpi": 50, "output": "fig/zt"},
+        }))
+        code = zt_plot.main([
+            str(path), "--width", "onehalf", "--layout", "columns",
+            "--format", "pdf", "--format", "png", "--format", "tiff",
+        ])
+        self.assertEqual(code, 0)
+        for ext in ("pdf", "png", "tiff"):
+            self.assertTrue((self.tmp / "fig" / f"zt.{ext}").is_file(), ext)
+        pdf = (self.tmp / "fig" / "zt.pdf").read_bytes()
+        self.assertNotIn(b"/Subtype /Type3", pdf)  # fonts embedded as TrueType
+
+    def test_concentration_on_x(self):
+        settings = self.settings()
+        settings["x_axis"] = "concentration"
+        settings["axes"]["concentration_range"] = [1e18, 1e20]
+        fig = zt_plot.draw(settings, self.tmp)
+        try:
+            ax = fig.axes[0]
+            self.assertEqual(tuple(round(v, 6) for v in ax.get_xlim()), (18.0, 20.0))
+            self.assertTrue(math.isclose(ax.get_ylim()[1], 900.0))
+        finally:
+            plt.close(fig)
+
+
+if __name__ == "__main__":
+    unittest.main()

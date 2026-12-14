@@ -3565,6 +3565,12 @@ ZT_SUMMARY_COLUMNS = (
     "p_max_power_factor_W_mK2",
     "p_max_pf_concentration_cm3",
     "p_max_pf_temperature_K",
+    "n_max_zT",
+    "n_max_zT_concentration_cm3",
+    "n_max_zT_temperature_K",
+    "p_max_zT",
+    "p_max_zT_concentration_cm3",
+    "p_max_zT_temperature_K",
 )
 
 
@@ -3612,6 +3618,15 @@ def _zt_summary_columns(struct_dir, opt_path):
             row[f"{carrier}_max_power_factor_W_mK2"] = best[amset_runs.PF]
             row[f"{carrier}_max_pf_concentration_cm3"] = best["concentration_cm3"]
             row[f"{carrier}_max_pf_temperature_K"] = best["temperature_K"]
+        # from the last zT written (workflow AMSET menu 7, or gogophono-zt)
+        from gogophono.transport import zt
+
+        zt_csv = zt.zt_csv_path(opt_path)
+        if zt_csv.is_file():
+            for carrier, best in zt.best_zt(zt.read_zt_csv(zt_csv)).items():
+                row[f"{carrier}_max_zT"] = round(best["zT_iso"], 4)
+                row[f"{carrier}_max_zT_concentration_cm3"] = best["concentration_cm3"]
+                row[f"{carrier}_max_zT_temperature_K"] = best["temperature_K"]
     except Exception as exc:
         row["amset_stage"] = f"could not read: {_describe_exc(exc)}"
     return row

@@ -51,7 +51,8 @@ Layout::
         amset_transport.csv            production results
 
 The zT itself also needs the lattice thermal conductivity from the phono3py
-branch (analysis/lattice_thermal); combining the two is a later step.
+branch (analysis/lattice_thermal); :mod:`gogophono.transport.zt` combines the
+two, and :mod:`gogophono.transport.zt_plot` draws them.
 """
 
 import csv

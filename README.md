@@ -9,9 +9,9 @@ structure or a folder of many; per-structure menus cover inspection and fixes.
 
 The end goal is the thermoelectric figure of merit, zT: lattice thermal
 conductivity from phono3py, combined with electronic transport from AMSET. The
-electrical property calculations and the AMSET transport runs are in place;
-combining AMSET's results with the lattice thermal conductivity into zT is
-still to come (see [Status](#status)).
+electrical property calculations, the AMSET transport runs and the zT
+contour figures are in place (see [Status](#status) and
+[zT and its figures](#zt-and-its-figures)).
 
 ## Installation
 
@@ -215,7 +215,7 @@ inside it:
                                  AMSET settings
         transport/               interpolation factor choice,
                                  amset_transport.csv
-        zt/                      (to come)
+        zt/                      zt.csv: zT per axis and averaged
 ```
 
 ### Input structures
@@ -785,6 +785,64 @@ the clone (`git pull`). The choice is saved in
 run it on a login node. Its dependencies (numpy, PyYAML, h5py, phonopy) are
 already installed with gogophono.
 
+## zT and its figures
+
+zT = S²σT / (κ_e + κ_L) combines the AMSET production results
+(`analysis/transport/amset_transport.csv`) with phono3py's lattice thermal
+conductivity (`analysis/lattice_thermal/kappa_lattice_vs_T.csv`, or the
+`_lbte` / `_wigner` export). Both are in the calculation frame, so the axes
+line up. **Workflow → Batch AMSET → 7** writes `analysis/zt/zt.csv` for every
+structure that has both, with zT along each axis (`zT_xx`, `zT_yy`,
+`zT_zz`), from the axis-averaged σ, S and κ (`zT_iso`, as AMSET's own
+`power_factor_iso` is), and as the mean of the three axes (`zT_mean`). For a
+cubic material these are all the same. The AMSET temperatures normally lie on
+phono3py's 10 K grid. One between grid points is interpolated (and reported),
+and one outside the grid is left out, never extrapolated. The best zT per
+carrier goes into the results summary.
+
+The same option then draws the contour figure: temperature against carrier
+concentration, one panel per material and carrier type, with one colour bar
+across the top on a scale shared by every panel. Materials go down the rows
+(n- and p-type side by side) or across the columns (n-type above p-type). A
+carrier type with no results gets a hatched "no p-type data" panel, so the
+grid stays regular.
+
+Everything about the figure is in `zt_plot.yaml` in the batch folder, which is
+written the first time, listing the structures found. Edit it and redraw:
+
+```bash
+gogophono-zt --init <batch folder>             # write zt_plot.yaml (if not done from the menu)
+gogophono-zt zt_plot.yaml                      # draw it
+gogophono-zt zt_plot.yaml --width double --layout columns
+gogophono-zt zt_plot.yaml --width onehalf --journal nature --format tiff
+```
+
+* **Width**: `single`, `onehalf` or `double`, looked up for the `journal`
+  (elsevier 90/140/190 mm, nature 89/120/183, acs 82.5/–/177.8, rsc 83/–/171,
+  aip 85.6/–/170, aps 86/–/178, ieee 88.9/–/181.9; where a publisher defines
+  no 1.5-column width the midpoint is used), or any width in mm. The height
+  follows from `panel_aspect` unless `height_mm` is set. Check the figures
+  against your journal's author guide.
+* **Text**: font family and list (the first installed is used; maths such as
+  `SrTiO$_3$` uses the same font), size in pt (7 by default), material labels
+  beside the rows / above the columns or inside the panels, panel letters
+  `(a)` or `a`.
+* **Colour**: a single-hue blue scale by default (white is zT = 0), or any
+  matplotlib map (`viridis`, `cividis`, ...); `zt_max` fixes the top of the
+  scale, for instance to match another figure (values above it get an arrow
+  on the colour bar); the number of bands or their values.
+* **Content**: zT direction (`iso`, `mean`, `xx`, `yy`, `zz`, `max`), κ_L
+  treatment, temperature and concentration ranges, which axis is which,
+  contour lines and their labels, and a star with the value at each panel's
+  largest zT.
+* **Output**: pdf, png, svg, eps, tiff (LZW), jpg, at a set dpi. Fonts are
+  embedded as TrueType (`pdf.fonttype 42`), as most publishers ask.
+
+zT is recomputed from each structure's results every time the figure is drawn,
+so the figure and `zt.csv` always agree. A material can also point at a zT CSV
+of its own (`path: my_zt.csv`, with `carrier`, `concentration_cm3`,
+`temperature_K` and `zT_<direction>` columns), for results from elsewhere.
+
 ## phonopy / phono3py versions
 
 Both v3-era and newer installs are supported. gogophono picks the right
@@ -818,7 +876,7 @@ v4. Older versions use the built-in `--wigner` option.
 | Batch versions of all of the above                     | working                    |
 | Electrical properties (band structure, band gap, elastic, deformation, dielectric), single and batch | working; `amset` needed on the cluster (its own environment is fine) |
 | AMSET transport (interpolation convergence, production), single and batch | working; not yet run on a cluster through gogophono |
-| zT (AMSET + kappa_lattice) and its plots               | not yet implemented        |
+| zT (AMSET + kappa_lattice) and its contour figures     | working                    |
 | Phono3py lifetime / JDOS options                       | placeholders               |
 
 ## Tests

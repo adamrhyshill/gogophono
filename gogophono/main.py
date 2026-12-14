@@ -135,7 +135,7 @@ from gogophono.io_menu import accuracy
 from gogophono.io_menu import defaults
 from gogophono.workflow import status_report
 from gogophono.tensors import electrical
-from gogophono.transport import amset_runs
+from gogophono.transport import amset_runs, zt, zt_plot
 from gogophono.tools import lattice_energy
 from gogophono.tools import housekeeping
 from gogophono.tools import struct_inspect
@@ -1849,7 +1849,7 @@ def analysis_menu():
         item("6. Compute lattice energies")
         item("7. Compare polymorph free energies vs temperature")
         section("Transport")
-        item("8. ZT plots (WIP)")
+        item("8. zT (analysis/zt/zt.csv) + contour figure")
         item("\nq. Return to main menu")
 
         if opt_exists:
@@ -1925,9 +1925,18 @@ def analysis_menu():
                         compare_polymorph_free_energies(poly_paths)
                     pause()
                 case "8":
-                    # not implemented yet - say so rather than clearing the screen
-                    # on an empty branch, which read as the menu ignoring the key
-                    print("ZT plots are not implemented yet (WIP).")
+                    if not opt_exists:
+                        print("No optimised structure selected - choose one with option 1 first.")
+                        pause()
+                        continue
+                    mode = _prompt_treatment("Lattice thermal conductivity from")
+                    if mode is not None and zt.zt_collect(opt_path, mode):
+                        # this structure's own figure, beside its zt.csv
+                        struct_dir = Path(opt_path).parent
+                        _draw_zt_figure(
+                            zt.analysis_folder(opt_path) / zt_plot.SETTINGS_FILE, mode,
+                            materials=[("../..", struct_dir.name)],
+                        )
                     pause()
                 case "q":
                     break
@@ -2383,6 +2392,10 @@ def workflow_amset_menu():
         item("4. Batch collect transport results")
         section("Results")
         item("5. Status per structure")
+        item(
+            "7. Batch zT (analysis/zt/zt.csv) + contour figure "
+            "(needs 4, and the phono3py kappa export)"
+        )
         print(
             "\n Each structure needs: Branch B collected (6 -> 2) and its POP "
             "frequency\n (option 6 here, or 9 -> 7). Structures still missing an input are listed "
@@ -2440,11 +2453,57 @@ def workflow_amset_menu():
                     if _ensure_spectroscopy():
                         _workflow_batch_analysis(["pop"], need_mesh=False)
                     pause()
+                case "7":
+                    parent_dir = get_valid_dir("Parent dir containing calculations")
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    mode = _prompt_treatment("Lattice thermal conductivity from")
+                    if mode is None:
+                        pause()
+                        continue
+                    if zt.batch_zt_collect(parent_dir, mode):
+                        _draw_zt_figure(
+                            Path(parent_dir) / zt_plot.SETTINGS_FILE, mode,
+                            parent_dir=parent_dir,
+                        )
+                    pause()
                 case "q":
                     break
                 case _:
                     print("\nERROR: Invalid choice in workflow AMSET menu.")
                     pause()
+
+
+def _draw_zt_figure(settings_path, mode, parent_dir=None, materials=None):
+    """Draw a zT contour figure from ``settings_path`` (zt_plot.yaml), writing
+    that file first if there is none: listing ``materials`` ((path, label)
+    pairs, relative to it), or else the structures under ``parent_dir``."""
+    settings_path = Path(settings_path)
+    if not settings_path.exists():
+        if materials is not None:
+            settings_path.write_text(
+                zt_plot.template_text(materials, settings_path.name, mode)
+            )
+        else:
+            zt_plot.write_template(parent_dir, settings_path, kappa_lattice=mode)
+        print(
+            f"\nWrote {settings_path}: edit it to set the material labels, "
+            "layout (rows / columns),\n column width (single / onehalf / double), "
+            "journal, fonts and formats."
+        )
+    try:
+        settings = zt_plot.load_settings(settings_path)
+        if settings["kappa_lattice"] != mode:
+            print(
+                f"NOTE: the figure uses kappa_lattice: {settings['kappa_lattice']} "
+                f"from {settings_path.name}, not {mode} - change it there to match."
+            )
+        zt_plot.plot_from_file(settings_path)
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return
+    print(f" Redraw after editing it with: gogophono-zt {settings_path}")
 
 
 def show_settings_menu():

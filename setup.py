@@ -19,6 +19,7 @@ setup(
         "console_scripts": [
             "gogophono=gogophono.main:main",
             "gogophono-cif=gogophono.tools.cif_cli:main",
+            "gogophono-zt=gogophono.transport.zt_plot:main",
         ]
     },
     install_requires=[
