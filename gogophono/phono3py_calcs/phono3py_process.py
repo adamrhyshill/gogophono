@@ -155,18 +155,20 @@ def _run_phono3py_fc(phon3_folder_path, action):
     from FORCES_FC3 and the inherited file overwritten (or, with a separate
     --dim-fc2, the run fails looking for FORCES_FC2).
 
-    'phono3py-load' is used wherever it exists: it reads fc2.hdf5 / fc3.hdf5 when
+    The load form is used first (see :func:`_phono3py_post_command`: plain
+    'phono3py' on v4, 'phono3py-load' before): it reads fc2.hdf5 / fc3.hdf5 when
     present, builds what is missing from the forces, and symmetrises by default.
-    Older installs without it fall back to ``phono3py phono3py_disp.yaml --fc2``,
+    Installs without it fall back to ``phono3py phono3py_disp.yaml --fc2``,
     with '--sym-fc' added on v3 and dropped when phono3py reports it as
     unrecognised - which also corrects a wrong seed guess for every later call.
     The caller removes any stale fc3.hdf5 first, so its appearance is the test of
     success.
     """
     fc3_path = Path(phon3_folder_path) / "fc3.hdf5"
+    load = _phono3py_post_command()
     try:
         result = sp.run(
-            ["phono3py-load", "phono3py_disp.yaml"],
+            [load, "phono3py_disp.yaml"],
             cwd=phon3_folder_path,
             check=True,
             capture_output=True,
@@ -177,8 +179,8 @@ def _run_phono3py_fc(phon3_folder_path, action):
         result = None
     except sp.CalledProcessError as e:
         print(
-            f"WARNING: phono3py-load failed to {action}; retrying with the "
-            "older 'phono3py --fc2' form."
+            f"WARNING: '{load} phono3py_disp.yaml' failed to {action}; retrying "
+            "with the 'phono3py --fc2' form."
         )
         print((e.stdout or "") + (e.stderr or ""))
         result = None
@@ -186,8 +188,8 @@ def _run_phono3py_fc(phon3_folder_path, action):
         if fc3_path.exists():
             return result
         print(
-            "NOTE: phono3py-load finished without writing fc3.hdf5; retrying "
-            "with the older 'phono3py --fc2' form."
+            f"NOTE: '{load} phono3py_disp.yaml' finished without writing "
+            "fc3.hdf5; retrying with the 'phono3py --fc2' form."
         )
     return _run_phono3py_fc_legacy(phon3_folder_path, action)
 
@@ -1239,6 +1241,17 @@ def _phono3py_is_v4():
     return shutil.which("phono3py-init") is not None
 
 
+def _phono3py_post_command():
+    """The command that reads a phono3py_disp.yaml with its stored results.
+
+    phono3py v4 moved setup onto 'phono3py-init' and made plain 'phono3py' do
+    what 'phono3py-load' did (reading fc2/fc3.hdf5, FORCES_FC3 and BORN), keeping
+    'phono3py-load' only as a deprecated alias. Before v4 that is
+    'phono3py-load'.
+    """
+    return "phono3py" if _phono3py_is_v4() else "phono3py-load"
+
+
 def _kappa_suffix(mode):
     """The phono3py '-o' name a transport treatment writes under, or None.
 
@@ -1438,20 +1451,24 @@ def _transport_args(mode):
 def _kappa_command_forms(phon3_folder_path):
     """The phono3py invocations to try for a conductivity run, in order.
 
-    The primary form is ``phono3py-load phono3py_disp.yaml``: it reads fc2.hdf5
-    and fc3.hdf5 and applies NAC from a BORN file on its own, so nothing has to
-    be restated. Installs too old to have phono3py-load get the explicit form
-    the manual workflow used: the cell and supercell(s), '--fc2 --fc3' so the
-    stored force constants are READ (without them the plain 'phono3py' command
-    rebuilds both from the forces in every array task, overwriting the inherited
-    fc2), and '--nac' when a BORN file is present (that command never applies NAC
-    unasked). The fallback needs the supercell, so it is omitted when that
-    cannot be read. The job runner moves on to the fallback when phono3py-load is
-    missing or fails. Returns ``(primary, fallback_or_None)``.
+    The primary form is ``phono3py phono3py_disp.yaml`` on v4 and
+    ``phono3py-load phono3py_disp.yaml`` before (see
+    :func:`_phono3py_post_command`): it reads fc2.hdf5 and fc3.hdf5 and applies
+    NAC from a BORN file on its own, so nothing has to be restated. Installs too
+    old to have phono3py-load get the explicit form the manual workflow used: the
+    cell and supercell(s), '--fc2 --fc3' so the stored force constants are READ
+    (without them the plain v3 'phono3py' command rebuilds both from the forces
+    in every array task, overwriting the inherited fc2), and '--nac' when a BORN
+    file is present (that command never applies NAC unasked). v4 rejects those
+    setup flags and '--nac', so it gets no fallback; nor does a supercell that
+    cannot be read. The job runner moves on to the fallback when the primary
+    form is missing or fails. Returns ``(primary, fallback_or_None)``.
     """
     phon3 = Path(phon3_folder_path)
     disp_yaml = phon3 / "phono3py_disp.yaml"
-    primary = ["phono3py-load", "phono3py_disp.yaml"]
+    primary = [_phono3py_post_command(), "phono3py_disp.yaml"]
+    if primary[0] == "phono3py":
+        return primary, None
     dim = _supercell_dim(disp_yaml)
     if dim is None:
         return primary, None

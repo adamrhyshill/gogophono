@@ -694,10 +694,25 @@ class VersionDispatchTests(unittest.TestCase):
                 (Path(tmp) / "fc3.hdf5").write_text("x", encoding="utf-8")
                 return mock.Mock(stdout="")
 
-            with mock.patch.object(p3.sp, "run", side_effect=_run) as run:
+            with mock.patch.object(p3, "_phono3py_is_v4", return_value=False), \
+                    mock.patch.object(p3.sp, "run", side_effect=_run) as run:
                 self.assertIsNotNone(p3._run_phono3py_fc(tmp, "write fc3.hdf5"))
         self.assertEqual(run.call_count, 1)
         self.assertEqual(run.call_args[0][0], ["phono3py-load", "phono3py_disp.yaml"])
+
+    def test_fc_build_on_v4_uses_plain_phono3py(self):
+        # v4 keeps phono3py-load only as a deprecated alias of 'phono3py'
+        with tempfile.TemporaryDirectory() as tmp:
+
+            def _run(cmd, **kwargs):
+                (Path(tmp) / "fc3.hdf5").write_text("x", encoding="utf-8")
+                return mock.Mock(stdout="")
+
+            with mock.patch.object(p3, "_phono3py_is_v4", return_value=True), \
+                    mock.patch.object(p3.sp, "run", side_effect=_run) as run:
+                self.assertIsNotNone(p3._run_phono3py_fc(tmp, "write fc3.hdf5"))
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args[0][0], ["phono3py", "phono3py_disp.yaml"])
 
     def test_without_phono3py_load_the_inherited_fc2_is_read(self):
         # the plain 'phono3py' command rebuilds fc2 unless told to read it
@@ -855,17 +870,28 @@ class KappaSubmitTests(InheritanceFixture):
         submit.assert_called_once()
 
     def test_the_job_config_carries_the_meshes_and_mode(self):
-        self._submit([[7, 7, 7], [9, 9, 9]])
+        with mock.patch.object(p3, "_phono3py_is_v4", return_value=False):
+            self._submit([[7, 7, 7], [9, 9, 9]])
         config = self._config()
         self.assertEqual(config["meshes"], [[7, 7, 7], [9, 9, 9]])
         self.assertEqual(config["mode_args"], ["--br"])
         # phono3py-load reads fc2/fc3.hdf5 and BORN by itself
         self.assertEqual(config["primary"], ["phono3py-load", "phono3py_disp.yaml"])
 
+    def test_v4_runs_plain_phono3py_with_no_fallback(self):
+        # v4: 'phono3py' does what phono3py-load did, and rejects the setup
+        # flags (-c, --dim) and '--nac' the explicit fallback would need
+        with mock.patch.object(p3, "_phono3py_is_v4", return_value=True):
+            self._submit([[7, 7, 7]])
+        config = self._config()
+        self.assertEqual(config["primary"], ["phono3py", "phono3py_disp.yaml"])
+        self.assertIsNone(config.get("fallback"))
+
     @unittest.skipUnless(HAVE_YAML, "PyYAML not installed")
     def test_the_v3_fallback_states_the_supercell(self):
         # an install without phono3py-load needs -c and --dim
-        self._submit([[7, 7, 7]])
+        with mock.patch.object(p3, "_phono3py_is_v4", return_value=False):
+            self._submit([[7, 7, 7]])
         fallback = self._config()["fallback"]
         self.assertIn("--dim=2 2 2", fallback)
         self.assertIn("-c", fallback)
@@ -874,7 +900,8 @@ class KappaSubmitTests(InheritanceFixture):
     @unittest.skipUnless(HAVE_YAML, "PyYAML not installed")
     def test_the_v3_fallback_reads_the_stored_force_constants(self):
         # without --fc2 --fc3 the plain command rebuilds both in every task
-        self._submit([[7, 7, 7]])
+        with mock.patch.object(p3, "_phono3py_is_v4", return_value=False):
+            self._submit([[7, 7, 7]])
         fallback = self._config()["fallback"]
         self.assertIn("--fc2", fallback)
         self.assertIn("--fc3", fallback)

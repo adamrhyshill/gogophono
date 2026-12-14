@@ -10,7 +10,8 @@
 # The meshes and the command to run them are read from the job config named on
 # the command line (kappa_job_<mode>.json), written by
 # gogophono.phono3py_calcs.phono3py_process.phono3py_kappa_submit - keeping the
-# phono3py version differences (phono3py-load vs the older explicit form,
+# phono3py version differences (phono3py on v4, phono3py-load before it, or
+# the older explicit form,
 # RTA/LBTE/Wigner flags) in the module that can be tested rather than in this
 # script.
 #
@@ -71,7 +72,8 @@ def run_mesh(mesh, config, env):
 
     A mesh whose kappa file is already present is skipped, so the job (or a
     single array task) can be resubmitted after a timeout without repeating
-    finished work. The primary form is phono3py-load; the explicit older form
+    finished work. The primary form is 'phono3py phono3py_disp.yaml' on v4 and
+    'phono3py-load phono3py_disp.yaml' before; the explicit older form
     (--fc2 --fc3 [--nac]) is tried only if that is missing or fails, so a mixed
     cluster does not need configuring up front.
     """
@@ -99,7 +101,7 @@ def run_mesh(mesh, config, env):
         try:
             result = subprocess.run(cmd, env=env)
         except OSError:
-            # an install without this entry point (phono3py-load predates some
+            # an install without this entry point (phono3py-load is missing on some
             # clusters' modules) - move on to the next form instead of crashing
             print("INFO: '{0}' is not available here.".format(cmd[0]))
             continue

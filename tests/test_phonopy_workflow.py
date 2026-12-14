@@ -962,6 +962,66 @@ class MeshArgsTests(unittest.TestCase):
         self.assertEqual(phonopy_process._mesh_args(100), ["--mesh", "100"])
 
 
+class PhonopyCommandTests(unittest.TestCase):
+    """The post-processing command follows the installed phonopy: plain
+    'phonopy' on v4 (phonopy-load is a deprecated alias there), phonopy-load
+    before it."""
+
+    def setUp(self):
+        saved = phonopy_process._NAC_FLAG_SUPPORTED
+        self.addCleanup(setattr, phonopy_process, "_NAC_FLAG_SUPPORTED", saved)
+        phonopy_process._NAC_FLAG_SUPPORTED = None
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "BORN").write_text("x")
+
+    def _run(self, which, side_effect=None):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if side_effect:
+                side_effect(cmd)
+            return mock.Mock(stdout="ok")
+
+        with mock.patch.object(
+            phonopy_process.shutil, "which", return_value=which
+        ), mock.patch.object(phonopy_process.sp, "run", side_effect=run):
+            out = phonopy_process._run_phonopy_load(self.tmp, ["--writefc"], "x")
+        return out, calls
+
+    def test_v4_uses_plain_phonopy_without_nac_flag(self):
+        out, calls = self._run(which="/usr/bin/phonopy-init")
+        self.assertEqual(out, "ok")
+        self.assertEqual(calls, [["phonopy", "phonopy_disp.yaml", "--writefc"]])
+
+    def test_v3_uses_phonopy_load_with_nac_flag(self):
+        _, calls = self._run(which=None)
+        self.assertEqual(
+            calls, [["phonopy-load", "phonopy_disp.yaml", "--nac", "--writefc"]]
+        )
+
+    def test_a_rejected_nac_flag_moves_to_the_v4_command(self):
+        def reject(cmd):
+            if "--nac" in cmd:
+                raise phonopy_process.sp.CalledProcessError(
+                    2, cmd, output="", stderr="'--nac' was removed"
+                )
+
+        out, calls = self._run(which=None, side_effect=reject)
+        self.assertEqual(out, "ok")
+        self.assertEqual(calls[-1], ["phonopy", "phonopy_disp.yaml", "--writefc"])
+
+    def test_a_missing_phonopy_load_falls_back_to_phonopy(self):
+        def missing(cmd):
+            if cmd[0] == "phonopy-load":
+                raise FileNotFoundError(cmd[0])
+
+        out, calls = self._run(which=None, side_effect=missing)
+        self.assertEqual(out, "ok")
+        self.assertEqual([c[0] for c in calls], ["phonopy-load", "phonopy"])
+
+
 class SupercellSizingTests(unittest.TestCase):
     """The auto-sizing math: ni = ceil(target / |ai|), never below 1."""
 

@@ -811,11 +811,24 @@ def _nac_flag_supported():
     return _NAC_FLAG_SUPPORTED
 
 
-def _run_phonopy_load(phon_folder_path, args, action):
-    """Run ``phonopy-load phonopy_disp.yaml <args>`` in the phonopy folder.
+def _phonopy_post_command():
+    """The command that post-processes a phonopy_disp.yaml on this install.
 
-    phonopy-load rebuilds the force constants from phonopy_disp.yaml + FORCE_SETS,
-    so the supercell size and primitive axis do not need to be re-specified. The
+    phonopy v4 split its command line: setup moved to 'phonopy-init' and plain
+    'phonopy' took over from 'phonopy-load', which v4 keeps only as a deprecated
+    alias that warns on every call. Before v4, plain 'phonopy' does not read a
+    phonopy_disp.yaml this way, so 'phonopy-load' is the command there. The
+    version comes from the same check as the '--nac' flag (v4 removed both).
+    """
+    return "phonopy-load" if _nac_flag_supported() else "phonopy"
+
+
+def _run_phonopy_load(phon_folder_path, args, action):
+    """Run ``phonopy phonopy_disp.yaml <args>`` (``phonopy-load`` before v4).
+
+    This rebuilds the force constants from phonopy_disp.yaml + FORCE_SETS, so
+    the supercell size and primitive axis do not need to be re-specified (see
+    :func:`_phonopy_post_command` for which command the install takes). The
     non-analytical term correction is switched on when a BORN file is present:
     explicitly with '--nac' on phonopy v3, automatically (and without the flag,
     which v4 removed) from v4 on. Plotting runs headless (matplotlib Agg backend)
@@ -830,7 +843,7 @@ def _run_phonopy_load(phon_folder_path, args, action):
     born_exists = (phon_folder_path / "BORN").exists()
 
     while True:
-        cmd = ["phonopy-load", "phonopy_disp.yaml"]
+        cmd = [_phonopy_post_command(), "phonopy_disp.yaml"]
         if born_exists and _nac_flag_supported():
             cmd.append("--nac")
         cmd += args
@@ -845,8 +858,13 @@ def _run_phonopy_load(phon_folder_path, args, action):
                 env=env,
             )
         except FileNotFoundError:
+            if cmd[0] == "phonopy-load":
+                # no phonopy-load: a phonopy newer than the guess (one that has
+                # dropped the alias) - use plain 'phonopy', as v4 does
+                _NAC_FLAG_SUPPORTED = False
+                continue
             print(
-                "ERROR: 'phonopy-load' command not found. "
+                f"ERROR: '{cmd[0]}' command not found. "
                 "Is phonopy installed / the anaconda module loaded?"
             )
             return None
