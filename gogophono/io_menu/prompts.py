@@ -24,6 +24,7 @@ import contextlib
 import os
 import shutil
 import sys
+import traceback
 from pathlib import Path
 
 from art import tprint
@@ -319,6 +320,10 @@ def cancellable():
     same steps run, then it carries on up so the program exits. A Ctrl+C while
     the option is running (not at a question) undoes nothing: by then its
     changes may already be in use, e.g. folders with jobs in the queue.
+
+    An error inside the option (an unregistered host, an unreadable file, a
+    bug) is shown in full and the menu comes back, rather than ending the
+    session. Nothing is undone, for the same reason as a Ctrl+C mid-run.
     """
     undo = []
     _undo_stack.append(undo)
@@ -332,6 +337,10 @@ def cancellable():
         if undo:
             _reverse(undo, "Quitting")
         raise
+    except Exception as exc:
+        traceback.print_exc()
+        print(f"\nERROR: this option stopped - {type(exc).__name__}: {exc}")
+        pause()
     finally:
         _undo_stack.pop()
 

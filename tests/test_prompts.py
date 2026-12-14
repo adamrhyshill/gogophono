@@ -186,6 +186,21 @@ class CancellableTests(PromptTestCase):
                 raise KeyboardInterrupt()
         self.assertTrue(made.exists())
 
+    def test_an_error_in_an_option_returns_to_the_menu(self):
+        # e.g. a host not in workflow_config.yaml: report it, keep the
+        # session, and undo nothing (the option may have queued jobs)
+        made = self.tmp / "POSCAR"
+        made.write_text("x")
+        self.answer("")  # the pause after the error
+        with prompts.cancellable():
+            prompts.undo_created([made])
+            raise RuntimeError("Could not detect system from hostname 'x'")
+        self.assertTrue(made.exists())
+        self.assertIn(
+            "ERROR: this option stopped - RuntimeError: Could not detect system",
+            self.out.getvalue(),
+        )
+
     def test_on_cancel_outside_a_menu_is_a_no_op(self):
         prompts.on_cancel(lambda: self.fail("should not run"), "nothing")
 

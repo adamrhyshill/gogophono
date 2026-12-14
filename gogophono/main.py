@@ -1596,6 +1596,17 @@ def electrical_menu():
                 "select one with option 1."
             )
         choice = menu_choice("\nChoose an electrical property option: ")
+        # everything here works on the optimised cell: without one, stop before
+        # asking for job resources (or offering to install AMSET), and before
+        # option 13 writes a settings file beside the working folder
+        needs_opt = choice == "p" or (choice.isdigit() and 2 <= int(choice) <= 18)
+        if needs_opt and not validate_opt_dir(opt_path):
+            print(
+                "No optimised structure selected - choose a completed "
+                "optimisation with option 1 first."
+            )
+            pause()
+            continue
 
         with cancellable():
             match choice:
@@ -3782,8 +3793,21 @@ def workflow_electrical_menu():
                     if "deformation" in properties and not _ensure_amset(
                         "create the strained cells for the deformation runs"
                     ):
-                        pause()
-                        continue
+                        # only the deformation runs need AMSET: submit the
+                        # rest now, and the deformation runs once it is set up
+                        properties = tuple(
+                            p for p in properties if p != "deformation"
+                        )
+                        if not properties:
+                            pause()
+                            continue
+                        print(
+                            "Deformation runs left out (they need AMSET); "
+                            "submitting: "
+                            + ", ".join(electrical.PROPERTY_NAMES[p] for p in properties)
+                            + ". Run this again once AMSET is set up - finished "
+                            "and queued runs are skipped."
+                        )
                     dry_run = get_confirm(
                         "Dry run (prepare inputs but do NOT submit)? (y/n): "
                     )

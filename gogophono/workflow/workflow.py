@@ -3250,7 +3250,21 @@ def batch_electrical_collect(parent_dir):
             continue
         row = {"structure": struct_dir.name}
         for key in electrical.SETTINGS_ORDER:
-            row[key] = "set" if key in settings else "missing"
+            if key in settings:
+                row[key] = "set"
+            elif key == "piezoelectric_constant" and str(
+                missing.get(key, "")
+            ).startswith("zero"):
+                # left out on purpose (centrosymmetric): not a gap
+                row[key] = "zero (omitted)"
+            else:
+                row[key] = "missing"
+        # complete = what the AMSET submission requires (the band gap and a
+        # zero piezoelectric tensor are optional), plus the band structure
+        row["amset_inputs_complete"] = "yes" if (
+            all(key in settings for key in amset_runs.REQUIRED)
+            and amset_runs.vasprun_path(opt_path).is_file()
+        ) else "no"
         rows.append(row)
 
     if not rows:
@@ -3261,11 +3275,11 @@ def batch_electrical_collect(parent_dir):
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    complete = [r["structure"] for r in rows if "missing" not in r.values()]
+    complete = [r["structure"] for r in rows if r["amset_inputs_complete"] == "yes"]
     no_pop = [r["structure"] for r in rows if r["pop_frequency"] == "missing"]
     print(
         f"\nElectrical collection complete: {len(complete)} of {len(rows)} "
-        f"structure(s) have every AMSET material setting. Summary: {summary}"
+        f"structure(s) have every input AMSET needs. Summary: {summary}"
     )
     if no_pop:
         print(

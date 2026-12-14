@@ -301,6 +301,32 @@ class BatchTests(_Case):
             )
         self.assertEqual(called, [])
 
+    def test_collect_counts_a_zero_piezo_tensor_as_complete(self):
+        # a centrosymmetric material has no piezoelectric_constant on purpose;
+        # the summary must not call its Branch B incomplete for that
+        import csv
+
+        from gogophono.transport import amset_runs
+        from gogophono.workflow import workflow
+
+        _write(self.elec / "wavefunction" / "vasprun.xml")
+        settings = {key: 1.0 for key in amset_runs.REQUIRED}
+        missing = {"piezoelectric_constant": "zero (centrosymmetric) - omitted"}
+        states = dict.fromkeys(electrical.PROPERTIES, "none")
+        with mock.patch.object(
+            electrical, "amset_settings", lambda opt: (settings, missing, [])
+        ), mock.patch.object(
+            electrical, "property_states", lambda d: states
+        ), mock.patch.object(
+            electrical, "write_amset_settings", lambda opt: None
+        ), mock.patch.object(electrical, "dielectric_points", lambda opt: []):
+            workflow.batch_electrical_collect(self.tmp)
+        with open(self.tmp / "batch_electrical_summary.csv", newline="") as handle:
+            (row,) = list(csv.DictReader(handle))
+        self.assertEqual(row["piezoelectric_constant"], "zero (omitted)")
+        self.assertEqual(row["bandgap"], "missing")  # optional for AMSET
+        self.assertEqual(row["amset_inputs_complete"], "yes")
+
 
 AMSET_STATS_INDIRECT = """Band structure information
 Indirect band gap: 2.902 eV
