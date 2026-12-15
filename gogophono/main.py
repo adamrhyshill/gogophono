@@ -842,8 +842,13 @@ def phonopy_born_menu(opt_path, dry_run=False, back_to="phonopy menu"):
                     phonopy_born_submit(opt_path, resources, dry_run, method)
                     pause()
                 case "3":
-                    # build the BORN file from the completed run (option 2)
-                    phonopy_born_generate(opt_path)
+                    # build the BORN file from the completed run (option 2); with
+                    # FORCE_SETS already there, the POP frequency follows
+                    born = phonopy_born_generate(opt_path)
+                    if born is not None and (born.parent / "FORCE_SETS").is_file():
+                        print("\nFORCE_SETS is there too: computing the POP frequency.")
+                        if _ensure_spectroscopy():
+                            phonopy_pop_frequency(opt_path)
                     pause()
                 case "4":
                     # effective polar optical phonon frequency, averaged over the
@@ -2317,6 +2322,19 @@ def _ensure_spectroscopy():
     return get_confirm("Fetch it now? (y/n): ") and spectroscopy_setup_menu()
 
 
+def _pop_after(parent_dir):
+    """After a batch step that computes POP frequencies as a by-product: if any
+    were left undone only because Phonopy-Spectroscopy is missing, offer to
+    fetch it once and compute them now."""
+    from gogophono.tools import spectroscopy_lib
+
+    if spectroscopy_lib.available() or not workflow.pop_pending(parent_dir):
+        return
+    if get_confirm("Fetch Phonopy-Spectroscopy now and compute them? (y/n): "):
+        if spectroscopy_setup_menu():
+            workflow.batch_pop_frequencies(parent_dir, auto=True)
+
+
 def _ask_range(label, default, unit=""):
     """(start, stop, step) from the user; Enter keeps ``default``."""
     shown = " ".join(f"{v:g}" for v in default)
@@ -2381,8 +2399,8 @@ def workflow_amset_menu():
         menu_title("Workflow: Batch AMSET Transport")
         section("Inputs")
         item(
-            "6. Batch POP frequencies (needs phonons 3 + BORN 4; same as "
-            "9 -> 7)"
+            "6. Batch POP frequencies (made automatically once phonons 3 + BORN 4 "
+            "are done; run\n   here to set up Phonopy-Spectroscopy or catch up)"
         )
         section("Interpolation convergence (factors 10, 20, 30 on a coarse grid)")
         item("1. Batch submit convergence runs")
@@ -2397,11 +2415,12 @@ def workflow_amset_menu():
             "(needs 4, and the phono3py kappa export)"
         )
         print(
-            "\n Each structure needs: Branch B collected (6 -> 2) and its POP "
-            "frequency\n (option 6 here, or 9 -> 7). Structures still missing an input are listed "
-            "and skipped.\n Each AMSET run takes one whole node.\n"
-            " Option 5 (or the workflow menu's p) shows, per structure, what is "
-            "still missing\n and the option that makes it."
+            "\n Each structure needs Branch B collected (Workflow 6 > 2) and its "
+            "POP frequency\n (made automatically; option 6 catches up). Submission "
+            "computes any POP\n frequency still due, then lists and skips the "
+            "structures still missing an input.\n Each AMSET run takes one whole "
+            "node.\n Option 5 (or Workflow p) shows, per structure, what is still "
+            "missing and the\n option that makes it."
         )
         item("\nq. Back to workflow menu")
         choice = menu_choice("\nChoose an option: ")
@@ -2426,6 +2445,7 @@ def workflow_amset_menu():
                         "Dry run (prepare inputs but do NOT submit)? (y/n): "
                     )
                     resources = prompt_job_resources()
+                    _pop_after(parent_dir)
                     workflow.batch_amset_submit(
                         parent_dir, stage, resources, dry_run, grid, factors
                     )
@@ -2450,8 +2470,12 @@ def workflow_amset_menu():
                         )
                     pause()
                 case "6":
-                    if _ensure_spectroscopy():
-                        _workflow_batch_analysis(["pop"], need_mesh=False)
+                    parent_dir = get_valid_dir("Parent dir containing calculations")
+                    if parent_dir is not None and _ensure_spectroscopy():
+                        if not workflow.batch_pop_frequencies(parent_dir) and get_confirm(
+                            "Recompute every structure's POP frequency anyway? (y/n): "
+                        ):
+                            workflow.batch_phonopy_analysis(parent_dir, ["pop"])
                     pause()
                 case "7":
                     parent_dir = get_valid_dir("Parent dir containing calculations")
@@ -3272,6 +3296,7 @@ def workflow_phonon_menu():
                         continue
                     # runs phonopy locally (no HPC submission), so no resource prompt
                     workflow.batch_force_constants(parent_dir)
+                    _pop_after(parent_dir)
                     pause()
                 case "3":
                     parent_dir = get_valid_dir(
@@ -3405,7 +3430,7 @@ def workflow_analysis_menu():
         section("Phonon properties")
         item("5. Batch thermal properties")
         item("6. Batch irreducible representations (Gamma point)")
-        item("7. Batch POP frequencies (for AMSET)")
+        item("7. Batch POP frequencies (recompute all; normally made automatically)")
         section("All at once")
         item("8. Batch ALL plots + thermal properties")
         section("Energetics")
@@ -3502,6 +3527,7 @@ def workflow_born_menu():
                         pause()
                         continue
                     workflow.batch_born_generate(parent_dir)
+                    _pop_after(parent_dir)
                     pause()
                 case "q":
                     break
@@ -3787,11 +3813,10 @@ def workflow_electrical_menu():
         item("2. Batch collect + write AMSET material settings")
         item("3. Status per structure")
         print(
-            "\n The dielectric check needs the BORN run set up (workflow option 4).\n"
-            " ! The POP frequency for AMSET is NOT made here: it needs phonons + "
-            "BORN\n   (workflow 3 + 4), then Batch analysis -> 7. Batch POP "
-            "frequencies.\n   Option 2 picks it up where it exists and flags "
-            "where it is missing."
+            "\n The dielectric check needs the BORN run set up (Workflow 4 > 1).\n"
+            " The POP frequency for AMSET comes from the phonons + BORN (Workflow "
+            "3 + 4), not\n from here: it is made automatically once both are done, "
+            "and option 2 puts it\n in the AMSET settings."
         )
         item("\nq. Back to workflow menu")
         choice = menu_choice("\nChoose an option: ")
@@ -3853,6 +3878,7 @@ def workflow_electrical_menu():
                     _ensure_amset(
                         "build wavefunction.h5 and deformation.h5", optional=True
                     )
+                    _pop_after(parent_dir)
                     workflow.batch_electrical_collect(parent_dir)
                     pause()
                 case "3":
@@ -3891,18 +3917,18 @@ def workflow_menu():
         )
         section("Alongside 3 (submit once 3's setup has made the phonon folders)")
         item("4. Batch BORN / dielectric (submit / generate BORN)")
+        print(
+            "    The POP frequency AMSET needs is made automatically, in seconds, "
+            "once both\n    3 (FORCE_SETS) and 4 (BORN) are done."
+        )
         section("In parallel (after 3 and 4)")
         item("5. Branch A: batch phono3py (lattice thermal conductivity)")
         item(
             "6. Branch B: batch electrical properties (band gap, elastic, "
             "deformation, dielectric)"
         )
-        section("Final (needs both branches, plus the POP frequency)")
-        item("7. AMSET transport (interpolation convergence + production)")
-        print(
-            "    ! AMSET's POP frequency comes from 3 + 4 (phonons + BORN), not "
-            "from either branch:\n      9 -> 7. Batch POP frequencies, before 7."
-        )
+        section("Final (needs both branches and the POP frequency)")
+        item("7. AMSET transport (interpolation convergence + production, then zT)")
         section("Extra stages")
         item("8. Batch quasi-harmonic approximation (QHA)")
         item("9. Batch analysis & plotting")
@@ -3915,8 +3941,8 @@ def workflow_menu():
         item("s. Batch results summary (CSV, incl. the zT stages and AMSET readiness)")
         item("c. Batch cleanup (reclaim disk)")
         item(
-            "p. Check calculation progress (every stage, and what each next "
-            "stage still needs)"
+            "p. Check calculation progress (a checklist per structure: done, "
+            "running, what to run next)"
         )
         item("\nq. Return to main menu")
         choice = menu_choice("\nChoose a workflow menu option: ")

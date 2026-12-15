@@ -2476,9 +2476,13 @@ class SupersededStructureTests(unittest.TestCase):
             text,
         )
         self.assertIn("MgO\n", text)  # stable: no flag on its header line
-        self.assertIn("Stability       : stable", text)
+        self.assertIn("done     3 Phonons          FORCE_SETS done; stability: stable", text)
         self.assertIn("STO_soft_Gamma  [?] stability check out of date", text)
         self.assertIn("OUT OF DATE", text)
+        self.assertIn("Next: nothing - superseded (the batch options skip it)", text)
+        # the superseded structure is not counted in the summary or its to-do list
+        self.assertIn("Summary over 2 structure(s) (1 superseded left out):", text)
+        self.assertIn("submit BORN / dielectric runs              MgO, STO_soft_Gamma", text)
         self.assertIn("Stability: 1/3 unstable", text)
         self.assertNotIn("not yet replaced", text)
 

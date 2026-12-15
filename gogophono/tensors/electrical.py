@@ -168,10 +168,9 @@ SETTINGS_ORDER = (
 )
 
 POP_NOTE = (
-    "needs the PHONON branch, not this one: harmonic phonons (FORCE_SETS, "
-    "workflow stage 3) and the BORN file (stage 4), then Phonopy -> BORN -> "
-    "'Compute POP frequency', or Workflow -> Batch analysis -> 'Batch POP "
-    "frequencies'"
+    "comes from the phonons, not this branch: made automatically once the "
+    "harmonic phonons (FORCE_SETS, Workflow 3) and the BORN file (Workflow 4) "
+    "are both done (or Workflow 7 > 6; single structure: Phonopy > BORN > 4)"
 )
 
 

@@ -302,41 +302,42 @@ class _Source(NamedTuple):
 _SOURCES = {
     "wavefunction_coefficients": _Source(
         "wavefunction.h5", "wavefunction",
-        ("Electrical 3", "Workflow 6 -> 1"), ("Electrical 6", "Workflow 6 -> 2"),
+        ("Electrical 3", "Workflow 6 > 1"), ("Electrical 6", "Workflow 6 > 2"),
     ),
     "band structure": _Source(
         "band structure (vasprun.xml)", "wavefunction",
-        ("Electrical 3", "Workflow 6 -> 1"),
+        ("Electrical 3", "Workflow 6 > 1"),
     ),
     "deformation_potential": _Source(
         "deformation.h5", "deformation",
-        ("Electrical 9", "Workflow 6 -> 1"), ("Electrical 10", "Workflow 6 -> 2"),
+        ("Electrical 9", "Workflow 6 > 1"), ("Electrical 10", "Workflow 6 > 2"),
     ),
     "elastic_constant": _Source(
-        "elastic tensor", "elastic", ("Electrical 7", "Workflow 6 -> 1"),
+        "elastic tensor", "elastic", ("Electrical 7", "Workflow 6 > 1"),
     ),
     "dielectric": _Source(
         "dielectric tensors", None,
-        ("Phonopy 5 -> 2 (the BORN run)", "Workflow 4 (the BORN run)"),
+        ("Phonopy 5 > 2 (the BORN run)", "Workflow 4 > 1 (the BORN run)"),
     ),
     "pop_frequency": _Source(
         "POP frequency", None,
         ("Electrical p, needs FORCE_SETS + BORN",
-         "Workflow 9 -> 7, needs phonons (3) + BORN (4)"),
+         "Workflow 7 > 6, made automatically once phonons (3) + BORN (4) "
+         "are done"),
     ),
     "bandgap": _Source(
         "HSE06 band gap", "hybrid_gap",
-        ("Electrical 4", "Workflow 6 -> 1"), ("Electrical 5", "Workflow 6 -> 2"),
+        ("Electrical 4", "Workflow 6 > 1"), ("Electrical 5", "Workflow 6 > 2"),
     ),
 }
 
 # the AMSET options themselves, on each route
 _AMSET_STEPS = {
-    "convergence": ("Electrical 14", "Workflow 7 -> 1"),
-    "compare": ("Electrical 15", "Workflow 7 -> 2"),
-    "production": ("Electrical 16", "Workflow 7 -> 3"),
-    "collect": ("Electrical 17", "Workflow 7 -> 4"),
-    "status": ("Electrical 18", "Workflow 7 -> 5"),
+    "convergence": ("Electrical 14", "Workflow 7 > 1"),
+    "compare": ("Electrical 15", "Workflow 7 > 2"),
+    "production": ("Electrical 16", "Workflow 7 > 3"),
+    "collect": ("Electrical 17", "Workflow 7 > 4"),
+    "status": ("Electrical 18", "Workflow 7 > 5"),
 }
 # a one-line summary names each missing input with its option up to this many;
 # past it, only the names, and the status option that lists the rest

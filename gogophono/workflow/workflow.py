@@ -2151,6 +2151,8 @@ def batch_force_constants(parent_dir):
         f"{skipped} skipped, {failed} failed."
     )
     _report_existing(current, [], "Already up to date")
+    # with BORN already there, new force sets complete the POP frequency's inputs
+    batch_pop_frequencies(parent_dir, auto=True)
 
 
 STABILITY_CSV_NAME = "batch_phonon_stability.csv"
@@ -2676,6 +2678,78 @@ def batch_born_generate(parent_dir):
         )
         for name, gap in still_needed:
             print(f"  {name}  (gap {gap:.3f} eV)")
+    # a new BORN file (with FORCE_SETS there) completes the POP frequency's inputs
+    batch_pop_frequencies(parent_dir, auto=True)
+
+
+def pop_pending(parent_dir):
+    """Structures under ``parent_dir`` whose POP frequency needs computing.
+
+    ``{struct_dir: "missing" | "stale"}`` - FORCE_SETS and BORN both exist,
+    and the POP frequency is not there or is older than either of them (see
+    :func:`gogophono.workflow.status_report.pop_state`). Quiet: it is the check
+    other batch steps make before computing it as a by-product.
+    """
+    import contextlib
+    import io
+
+    from gogophono.workflow import status_report as sr
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        struct_dirs = _optimised_structure_dirs(parent_dir)
+    pending = {}
+    for struct_dir in struct_dirs:
+        state = sr.pop_state(struct_dir)
+        if state in ("missing", "stale"):
+            pending[struct_dir] = state
+    return pending
+
+
+def batch_pop_frequencies(parent_dir, auto=False):
+    """Compute the POP frequency wherever FORCE_SETS and BORN allow it.
+
+    The POP frequency is a phonon property - the Gamma-point modes weighted by
+    their Born charges - so it is ready as soon as stages 3 and 4 are, and takes
+    seconds on this machine (no job). Only structures where it is missing or
+    older than FORCE_SETS / BORN are computed (:func:`pop_pending`).
+
+    ``auto``: called as a by-product of another batch step (force sets, BORN
+    files, the Branch B collection, AMSET submission) - says nothing when there
+    is nothing to do. Needs Phonopy-Spectroscopy; without it, the structures
+    waiting are named and nothing is computed. Returns the number computed.
+    """
+    from gogophono.tools import spectroscopy_lib
+
+    pending = pop_pending(parent_dir)
+    if not pending:
+        if not auto:
+            print(
+                "POP frequencies: nothing to compute - every structure with "
+                "FORCE_SETS and BORN has a current one."
+            )
+        return 0
+    if not spectroscopy_lib.available():
+        print(
+            f"\nPOP frequency needed for {len(pending)} structure(s) "
+            f"({', '.join(d.name for d in pending)}), but Phonopy-Spectroscopy "
+            "is not set up: fetch it from Workflow 7 > 6 (it asks once)."
+        )
+        return 0
+    say(f"Computing the POP frequency for {len(pending)} structure(s)")
+    done, failed = [], []
+    for struct_dir, state in pending.items():
+        print(f"\n=== {struct_dir.name} ({'out of date' if state == 'stale' else 'new'})")
+        try:
+            ok = phonopy_process.phonopy_pop_frequency(find_opt_final(struct_dir))
+        except Exception as exc:
+            ok = None
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+        (done if ok is not None else failed).append(struct_dir.name)
+    print(
+        f"POP frequencies: {len(done)} computed, {len(failed)} failed"
+        + (f" ({', '.join(failed)})" if failed else "") + "."
+    )
+    return len(done)
 
 
 # ---------------------------------------------------------------------------
@@ -3218,6 +3292,8 @@ def batch_electrical_collect(parent_dir):
     struct_dirs = _optimised_structure_dirs(parent_dir)
     if not struct_dirs:
         return
+    # the settings file carries the POP frequency: make any that are due first
+    batch_pop_frequencies(parent_dir, auto=True)
 
     rows = []
     for struct_dir in progress(struct_dirs):
@@ -3283,8 +3359,8 @@ def batch_electrical_collect(parent_dir):
     )
     if no_pop:
         print(
-            "  POP frequency still needed (phonons + BORN, then Batch analysis -> "
-            f"Batch POP frequencies): {', '.join(no_pop)}"
+            "  POP frequency still missing (it is made once the phonons, stage 3, "
+            f"and BORN, stage 4, are done): {', '.join(no_pop)}"
         )
 
 
@@ -3308,6 +3384,8 @@ def batch_amset_submit(
     grid = grid or (
         amset_runs.CONV_GRID if stage == "convergence" else amset_runs.PROD_GRID
     )
+    # AMSET reads the POP frequency: make any that are due (or out of date) first
+    batch_pop_frequencies(parent_dir, auto=True)
     submitted, failed = [], []
     done, queued = [], []
     not_ready, no_factor = {}, []
@@ -3352,7 +3430,7 @@ def batch_amset_submit(
     )
     _report_existing(done, queued)
     if not_ready:
-        print("  Not ready - an AMSET input is missing (Branch B collect, POP):")
+        print("  Not ready - an AMSET input is missing (see Workflow p):")
         for struct, problems in sorted(not_ready.items()):
             print(f"    {struct}: {', '.join(problems)}")
     if no_factor:

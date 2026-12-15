@@ -5,6 +5,10 @@ workflow and summarises how far each has progressed through the pipeline:
 
     convergence test  ->  threshold processing  ->  magnetic order screen
                       ->  structure optimisation  ->  phonopy calculations
+                      ->  BORN  ->  POP frequency, phono3py, electrical
+                      ->  AMSET  ->  zT
+
+as a checklist per structure (see :func:`report_progress`).
 
 Nothing here writes or submits anything; it only inspects the files/folders each
 stage leaves behind:
@@ -456,7 +460,7 @@ def stability_status(struct_dir):
             record = None
     if not isinstance(record, dict) or "n_imaginary" not in record:
         return {
-            "text": "not checked (Workflow -> Batch phonons -> 3. stability check)",
+            "text": "not checked (Workflow 3 > 3)",
             "unstable": False,
             "stale": False,
             "assessment": None,
@@ -580,6 +584,12 @@ def phono3py_status(struct_dir):
         "started": True,
         "stability_text": stability_text,
         "disp_text": disp_text,
+        "displaced": displaced,
+        "forces_done": displaced and n_forces >= n_disp,
+        "fc_done": (phon3 / "fc2.hdf5").is_file() and (phon3 / "fc3.hdf5").is_file(),
+        "n_kappa": sum(len(p3._kappa_files(phon3, m)) for m in p3.TRANSPORT_MODES),
+        "selected": bool(selection and selection.get("mesh")),
+        "exported": export_text == "DONE",
         "force_text": force_text,
         "forces_fc3_text": _done("FORCES_FC3"),
         "fc_text": f"fc2 {_done('fc2.hdf5')}, fc3 {_done('fc3.hdf5')}",
@@ -608,74 +618,392 @@ _ELEC_SHORT = {
 }
 
 
-def _print_zt_stages(status):
-    """The stages after the phonons, for an optimised structure: phono3py (if
-    not shown already), Branch B, the POP frequency and AMSET - each saying
-    what it still needs, and the workflow option that makes it."""
-    if not status["phono3py"]["started"]:
-        print("    Phono3py    : not started (Workflow 5, after the phonons, 3)")
-    elec = status["electrical"]
-    if elec.get("error"):
-        print(f"    Electrical  : {elec['text']}")
-    elif not elec["started"]:
-        print("    Electrical  : not started (Branch B: Workflow 6 -> 1)")
-    else:
-        print("    Electrical (Branch B):")
-        for label, text in elec["rows"]:
-            print(f"      {label:<16}: {text}")
-        print(f"      {'Band gaps':<16}: {elec['gaps_text']}")
-        collected = (
-            "written (amset_material_settings.yaml)" if elec["collected"]
-            else "not collected yet (6 -> 2)"
-        )
-        print(f"      {'AMSET settings':<16}: {collected}")
-    print(f"    POP freq.   : {status['pop']['text']}")
-    amset = status["amset"]
-    if amset.get("error"):
-        print(f"    AMSET       : {amset['text']}")
-    elif not amset["started"]:
-        print(
-            "    AMSET       : not started - needs Branch B (6) and the POP "
-            "frequency (9 -> 7)"
-        )
-    elif not amset["ready"]:
-        print("    AMSET       : NOT READY - still needs:")
-        for m in amset["missing"]:
-            print(f"      {m.label:<29} {m.step}")
-    else:
-        line = f"    AMSET       : inputs ready; {amset['progress_text']}"
-        if amset["next_step"]:
-            line += f" - next: {amset['next_step']}"
-        print(line)
-    if amset.get("started") and amset.get("optional"):
-        for m in amset["optional"]:
-            print(f"      optional: {m.label} - {m.step} (else bands unscissored)")
+def pop_path(struct_dir):
+    """Where the POP frequency is written for ``struct_dir``."""
+    from gogophono.phonopy_calcs import phonopy_process as pp
+
+    return pp._analysis_folder(find_opt_final(Path(struct_dir)), "phonons") / (
+        "pop_frequency.yaml"
+    )
+
+
+def pop_state(struct_dir):
+    """Whether the POP frequency of ``struct_dir`` needs (re)computing.
+
+    ``"current"`` - written after both of its inputs; ``"stale"`` - FORCE_SETS
+    or BORN has changed since; ``"missing"`` - both inputs are there but it has
+    not been computed; ``"blocked"`` - FORCE_SETS or BORN is still missing.
+    """
+    phon = Path(struct_dir) / PHON_DIR_NAME
+    inputs = [phon / "FORCE_SETS", phon / "BORN"]
+    path = pop_path(struct_dir)
+    if not all(f.is_file() for f in inputs):
+        return "current" if path.is_file() else "blocked"
+    if not path.is_file():
+        return "missing"
+    newest = max(f.stat().st_mtime for f in inputs)
+    return "current" if path.stat().st_mtime >= newest else "stale"
 
 
 def pop_status(struct_dir):
     """The POP frequency AMSET needs: a phonon property (FORCE_SETS + BORN).
 
-    ``text`` says the value, or what it is still waiting for and the workflow
-    option that makes it.
+    It is not a job of its own: the workflow computes it, in seconds, as soon
+    as both inputs exist (see :func:`gogophono.workflow.workflow.
+    batch_pop_frequencies`). ``state`` is :func:`pop_state`; ``text`` gives the
+    value, or what it is still waiting for.
     """
     from gogophono.tensors import electrical
 
     struct_dir = Path(struct_dir)
+    state = pop_state(struct_dir)
     pop = electrical._read_pop_frequency(find_opt_final(struct_dir))
-    if pop is not None:
-        return {"done": True, "value": pop, "text": f"{pop:.4f} THz"}
-    phon = struct_dir / PHON_DIR_NAME
-    needs = [
-        name for name, ok in (
-            ("FORCE_SETS (3)", (phon / "FORCE_SETS").is_file()),
-            ("BORN (4)", (phon / "BORN").is_file()),
-        ) if not ok
-    ]
-    if needs:
-        text = f"pending - needs {' and '.join(needs)} first, then 9 -> 7"
+    if pop is not None and state == "current":
+        return {"done": True, "state": state, "value": pop, "text": f"{pop:.4f} THz"}
+    if state == "stale":
+        text = (
+            f"{pop:.4f} THz is out of date (FORCE_SETS or BORN changed since)"
+            if pop is not None else "out of date (FORCE_SETS or BORN changed since)"
+        )
+    elif state == "missing" or pop is None and state == "current":
+        text = "FORCE_SETS and BORN are ready - not computed yet"
     else:
-        text = "pending - FORCE_SETS and BORN are ready: run 9 -> 7"
-    return {"done": False, "value": None, "text": text}
+        phon = struct_dir / PHON_DIR_NAME
+        needs = [
+            name for name, ok in (
+                ("FORCE_SETS (stage 3)", (phon / "FORCE_SETS").is_file()),
+                ("BORN (stage 4)", (phon / "BORN").is_file()),
+            ) if not ok
+        ]
+        text = f"waits on {' and '.join(needs)}; computed automatically then"
+    return {"done": False, "state": state, "value": pop, "text": text}
+
+
+# ---------------------------------------------------------------------------
+# The stage checklist of the progress report
+#
+# Every structure goes through the same stages; each is one line saying
+# whether it is done, running, ready for its next step (and which menu option
+# that is), waiting on an earlier stage, or failed. Menu options are written
+# as paths from the Workflow menu: "Workflow 6 > 2" is option 6 on the Workflow
+# menu, then option 2 on the menu that opens.
+
+STAGE_TAGS = {
+    "done": "done",
+    "run": "running",
+    "next": "TO DO",
+    "wait": "waiting",
+    "fail": "FAILED",
+}
+TAG_ORDER = ("done", "run", "next", "wait", "fail")
+LINE_WIDTH = 100
+
+# action -> (menu path, what it does)
+ACTIONS = {
+    "conv_submit": ("Workflow 1 > 1", "set up + submit convergence tests"),
+    "conv_process": ("Workflow 1 > 2", "compute convergence thresholds"),
+    "screen": ("Workflow 1 > 3", "magnetic order screen"),
+    "conv_resubmit": ("Workflow 1 > 4", "resubmit failed convergence tests"),
+    "opt_submit": ("Workflow 2 > 1", "submit optimisations"),
+    "opt_restart": ("Workflow 2 > 5", "restart stalled optimisations"),
+    "phon_submit": ("Workflow 3 > 1", "phonopy setup + force calcs"),
+    "phon_sets": ("Workflow 3 > 2", "force sets + force constants"),
+    "phon_stability": ("Workflow 3 > 3", "stability check"),
+    "phon_soft": ("Workflow 3 > 4", "follow soft modes"),
+    "born_submit": ("Workflow 4 > 1", "submit BORN / dielectric runs"),
+    "born_generate": ("Workflow 4 > 2", "generate BORN files"),
+    "p3_submit": ("Workflow 5 > 1", "phono3py displacements + force calcs"),
+    "p3_fc": ("Workflow 5 > 2", "phono3py force constants"),
+    "p3_sweep": ("Workflow 5 > 3", "q-point convergence sweep"),
+    "p3_collect": ("Workflow 5 > 4", "collect the sweep + export kappa(T)"),
+    "elec_submit": ("Workflow 6 > 1", "submit the Branch B calculations"),
+    "elec_collect": ("Workflow 6 > 2", "collect Branch B into the AMSET settings"),
+    "pop": ("Workflow 7 > 6", "compute POP frequencies"),
+    "amset_conv": ("Workflow 7 > 1", "submit AMSET convergence runs"),
+    "amset_compare": ("Workflow 7 > 2", "compare AMSET interpolation factors"),
+    "amset_prod": ("Workflow 7 > 3", "submit AMSET production runs"),
+    "amset_collect": ("Workflow 7 > 4", "collect AMSET transport results"),
+    "zt": ("Workflow 7 > 7", "zT tables + figures"),
+}
+# AMSET's own next steps (amset_runs.stage_progress) name their option; map
+# each back to its action so the report can group structures by it
+_AMSET_ACTION = {
+    "Workflow 7 > 1": "amset_conv", "Workflow 7 > 2": "amset_compare",
+    "Workflow 7 > 3": "amset_prod", "Workflow 7 > 4": "amset_collect",
+}
+
+LEGEND = (
+    "How to read this: each structure lists its stages in order, one line each.\n"
+    "  done     finished                 running  jobs queued or running\n"
+    "  TO DO    ready - run the option   waiting  needs an earlier stage first\n"
+    "  FAILED   needs attention\n"
+    "Options are menu paths from the Workflow menu: 'Workflow 6 > 2' means\n"
+    "option 6 on the Workflow menu, then option 2 on the menu that opens. Each\n"
+    "batch option acts on every structure that is ready for it."
+)
+
+
+class Stage:
+    """One line of the checklist: ``tag`` (a :data:`STAGE_TAGS` key), the
+    stage ``name``, a ``text`` saying where it stands, and the ``action`` (an
+    :data:`ACTIONS` key) to run now - or, for a running stage, ``then``, the
+    one to run once its jobs finish. ``details`` are indented lines printed
+    under a stage that is not done."""
+
+    def __init__(self, tag, name, text, action=None, then=None, details=()):
+        self.tag, self.name, self.text = tag, name, text
+        self.action, self.then, self.details = action, then, list(details)
+
+    def line(self):
+        """The stage's line; its option goes on a second line when both
+        will not fit in one."""
+        line = f"    {STAGE_TAGS[self.tag]:<8} {self.name:<18} {self.text}"
+        key = self.action or self.then
+        if not key:
+            return line
+        path, what = ACTIONS[key]
+        action = f"-> {'then ' if self.then else ''}{path} ({what})"
+        if len(line) + 1 + len(action) <= LINE_WIDTH:
+            return f"{line} {action}"
+        return f"{line}\n{'':<32}{action}"
+
+
+def _stage_convergence(status):
+    conv, proc = status["conv_text"], status["proc_text"]
+    screen = status["screen"]
+    details = [f"Magnetic screen: {screen['text']}"] if screen["relevant"] else []
+    if status["conv_failed"]:
+        return Stage("fail", "1 Convergence", conv, "conv_resubmit", details=details)
+    if not status["conv_done"]:
+        return Stage("run", "1 Convergence", conv, then="conv_process", details=details)
+    if not status["processed"]:
+        return Stage("next", "1 Convergence", "tests finished", "conv_process")
+    k_text = proc.replace("DONE - ", "").replace("DONE", "").strip()
+    text = conv + (f"; {k_text}" if k_text else "")
+    if screen["needed"] and not screen["done"]:
+        if screen["failed"]:
+            return Stage("fail", "1 Convergence", "magnetic screen failed",
+                         "screen", details=details)
+        if "to set up" in screen["text"] or "candidate runs finished" in screen["text"]:
+            return Stage("next", "1 Convergence", "magnetic order screen to run",
+                         "screen", details=details)
+        if "running" in screen["text"]:
+            return Stage("run", "1 Convergence", "magnetic order screen running",
+                         then="screen", details=details)
+    return Stage("done", "1 Convergence", text)
+
+
+def _stage_optimisation(status, earlier_done):
+    opt = status["opt"]
+    details = [f"other: {name}: {text}" for name, text in opt["others"]]
+    if status["optimised"]:
+        return Stage("done", "2 Optimisation",
+                     f"COMPLETE ({opt['selected_name']})", details=details)
+    if opt["failed"]:
+        return Stage("fail", "2 Optimisation", opt["selected_text"], "opt_restart",
+                     details=details)
+    if opt["selected_text"] == "not started":
+        if earlier_done:
+            return Stage("next", "2 Optimisation", "not started", "opt_submit")
+        return Stage("wait", "2 Optimisation", "after the convergence (stage 1)")
+    return Stage("run", "2 Optimisation", opt["selected_text"], details=details)
+
+
+def _stage_phonons(status, replaced):
+    ph = status["phonopy"]
+    if not status["optimised"]:
+        return Stage("wait", "3 Phonons", "after the optimisation (stage 2)")
+    if not ph["started"]:
+        return Stage("next", "3 Phonons", "not started", "phon_submit")
+    details = [
+        f"Displacements : {ph['disp_text']}",
+        f"Force calcs   : {ph['force_text']}",
+        f"Force sets    : {ph['force_sets_text']}",
+    ]
+    if ph["force_sets"]:
+        text = f"FORCE_SETS done; stability: {ph['stability_text']}"
+        if ph.get("unstable") and not replaced:
+            return Stage("fail", "3 Phonons", text, "phon_soft")
+        if "not checked" in ph["stability_text"]:
+            return Stage("done", "3 Phonons", "FORCE_SETS done; stability not "
+                         "checked (optional)", "phon_stability")
+        if ph.get("stability_stale"):
+            return Stage("done", "3 Phonons", text, "phon_stability")
+        return Stage("done", "3 Phonons", text)
+    if ph["forces_failed"]:
+        return Stage("fail", "3 Phonons", f"force calcs {ph['force_text']}",
+                     details=details)
+    if ph["forces_done"]:
+        return Stage("next", "3 Phonons", "force calcs finished", "phon_sets")
+    return Stage("run", "3 Phonons", f"force calcs {ph['force_text']}",
+                 then="phon_sets", details=details)
+
+
+def _stage_born(status):
+    ph = status["phonopy"]
+    if not status["optimised"] or not ph["started"]:
+        return Stage("wait", "4 BORN", "after the phonon setup (Workflow 3 > 1)")
+    if ph["born_file"]:
+        return Stage("done", "4 BORN", "BORN file written")
+    if ph["born_calc_failed"]:
+        return Stage("fail", "4 BORN", "dielectric run FAILED", "born_submit")
+    if ph["born_calc_done"]:
+        return Stage("next", "4 BORN", "dielectric run finished", "born_generate")
+    if ph["born_calc_text"].startswith("not started"):
+        return Stage("next", "4 BORN", "not submitted (skip for a metal)",
+                     "born_submit")
+    return Stage("run", "4 BORN", f"dielectric run {ph['born_calc_text']}",
+                 then="born_generate")
+
+
+def _stage_pop(status):
+    pop = status["pop"]
+    name = "  POP frequency"
+    if pop.get("error"):
+        return Stage("fail", name, pop["text"])
+    if pop.get("done"):
+        return Stage("done", name, pop["text"] + " (from stages 3 + 4)")
+    if pop.get("state") in ("missing", "stale"):
+        return Stage("next", name, pop["text"], "pop")
+    return Stage("wait", name, pop.get("text") or "after stages 3 and 4")
+
+
+def _stage_phono3py(status):
+    p3s = status["phono3py"]
+    name = "5 Phono3py (A)"
+    if not status["phonopy"].get("force_sets"):
+        return Stage("wait", name, "after the phonons (stage 3)")
+    if not p3s["started"]:
+        return Stage("next", name, "not started", "p3_submit")
+    details = [
+        f"Displacements : {p3s['disp_text']}",
+        f"Force calcs   : {p3s['force_text']}",
+        f"Force consts  : {p3s['fc_text']}",
+        f"Kappa runs    : {p3s['kappa_text']}",
+        f"Selected mesh : {p3s['selection_text']}",
+    ]
+    if p3s["exported"]:
+        return Stage("done", name,
+                     f"kappa(T) exported (mesh {p3s['selection_text']})")
+    if p3s["failed"]:
+        return Stage("fail", name, f"force calcs {p3s['force_text']}",
+                     details=details)
+    if not p3s["displaced"]:
+        return Stage("next", name, "no displacements yet", "p3_submit")
+    if not p3s["forces_done"]:
+        return Stage("run", name, f"force calcs {p3s['force_text']}",
+                     then="p3_fc", details=details)
+    if not p3s["fc_done"]:
+        return Stage("next", name, "force calcs finished", "p3_fc")
+    if not p3s["n_kappa"]:
+        return Stage("next", name, "force constants done", "p3_sweep")
+    if p3s["selected"]:
+        return Stage("next", name, f"mesh {p3s['selection_text']} selected",
+                     "p3_collect")
+    return Stage("run", name, f"RTA sweep: {p3s['kappa_text']}",
+                 then="p3_collect", details=details)
+
+
+def _stage_electrical(status):
+    elec = status["electrical"]
+    name = "6 Electrical (B)"
+    if not status["optimised"]:
+        return Stage("wait", name, "after the optimisation (stage 2)")
+    if elec.get("error"):
+        return Stage("fail", name, elec["text"])
+    if not elec["started"]:
+        return Stage("next", name, "not started", "elec_submit")
+    states = elec.get("states", {})
+    details = [f"{label:<16}: {text}" for label, text in elec["rows"]]
+    details.append(f"{'Band gaps':<16}: {elec['gaps_text']}")
+    counted = f"{elec['n_done']}/{elec['n_total']} calculations finished"
+    unsent = [s for s in states.values() if s in ("prepared", "none")]
+    running = [s for s in states.values() if s in ("submitted", "unknown")]
+    if unsent:
+        return Stage("next", name, f"{counted}, {len(unsent)} not submitted",
+                     "elec_submit", details=details)
+    if running:
+        return Stage("run", name, counted, then="elec_collect", details=details)
+    if not elec["collected"]:
+        return Stage("next", name, counted, "elec_collect", details=details)
+    return Stage("done", name, f"{counted}; AMSET settings written")
+
+
+def _stage_amset(status):
+    amset = status["amset"]
+    name = "7 AMSET"
+    if not status["optimised"]:
+        return Stage("wait", name, "after stages 5, 6 and the POP frequency")
+    if amset.get("error"):
+        return Stage("fail", name, amset["text"])
+    if not amset["started"]:
+        return Stage("wait", name, "needs Branch B (stage 6) and the POP frequency")
+    optional = [
+        f"optional: {m.label} - {m.step} (else the bands are unscissored)"
+        for m in amset.get("optional") or ()
+    ]
+    if not amset["ready"]:
+        missing = ", ".join(m.label for m in amset["missing"])
+        steps = [f"{m.label:<29} {m.step}" for m in amset["missing"]]
+        return Stage("wait", name, f"needs: {missing}", details=steps + optional)
+    if amset.get("results"):
+        return Stage("done", name, amset["progress_text"])
+    step = amset.get("next_step") or ""
+    action = next((a for path, a in _AMSET_ACTION.items() if path in step), None)
+    if action:
+        return Stage("next", name, amset["progress_text"], action, details=optional)
+    return Stage("run", name, amset["progress_text"], details=optional)
+
+
+def _stage_zt(status, struct_dir):
+    from gogophono.transport import zt
+
+    name = "  zT"
+    if not status["optimised"]:
+        return Stage("wait", name, "after stages 5 and 7")
+    opt_path = find_opt_final(Path(struct_dir))
+    if zt.zt_csv_path(opt_path).is_file():
+        return Stage("done", name, f"{zt.ZT_CSV} written (figures: Workflow z)")
+    have_t = zt.transport_csv_path(opt_path).is_file()
+    have_k = zt.kappa_csv_path(opt_path).is_file()
+    if have_t and have_k:
+        return Stage("next", name, "AMSET and kappa(T) results ready", "zt")
+    needs = [
+        text for text, ok in (("AMSET results (7)", have_t),
+                              ("the kappa(T) export (5)", have_k)) if not ok
+    ]
+    return Stage("wait", name, f"needs {' and '.join(needs)}")
+
+
+def structure_stages(status, struct_dir, replaced=None):
+    """The checklist of one structure, as a list of :class:`Stage`."""
+    conv = _stage_convergence(status)
+    return [
+        conv,
+        _stage_optimisation(status, conv.tag == "done"),
+        _stage_phonons(status, replaced),
+        _stage_born(status),
+        _stage_pop(status),
+        _stage_phono3py(status),
+        _stage_electrical(status),
+        _stage_amset(status),
+        _stage_zt(status, struct_dir),
+    ]
+
+
+def _next_line(stages, replaced):
+    if replaced:
+        return "Next: nothing - superseded (the batch options skip it)"
+    todo = [ACTIONS[s.action][0] for s in stages
+            if s.tag in ("next", "fail") and s.action]
+    todo = list(dict.fromkeys(todo))
+    if todo:
+        return "Next: " + ", ".join(todo)
+    if all(s.tag == "done" for s in stages):
+        return "Next: nothing - every stage is done"
+    if any(s.tag == "run" for s in stages):
+        return "Next: nothing to run until the running jobs finish"
+    return "Next: nothing to run yet"
 
 
 def electrical_status(struct_dir):
@@ -706,6 +1034,7 @@ def electrical_status(struct_dir):
     settings = electrical.analysis_folder(opt_dir) / electrical.SETTINGS_NAME
     return {
         "started": True,
+        "states": states,
         "rows": rows,
         "gaps_text": ", ".join(gaps) if gaps else "not read yet",
         "n_done": n_done,
@@ -907,16 +1236,39 @@ def structure_status(struct_dir):
     }
 
 
+def _print_summary(counts, todo, total, n_superseded=0):
+    """Per-stage counts over the batch, then the options to run now."""
+    left_out = f" ({n_superseded} superseded left out)" if n_superseded else ""
+    print(f"Summary over {total} structure(s){left_out}:")
+    head = "".join(f"{STAGE_TAGS[t]:>9}" for t in TAG_ORDER)
+    print(f"    {'stage':<18}{head}")
+    for name, tally in counts.items():
+        cells = "".join(f"{(tally[t] or '.'):>9}" for t in TAG_ORDER)
+        print(f"    {name:<18}{cells}")
+    if not todo:
+        print("\nNothing to run now: every stage is done, running or waiting.")
+        return
+    print("\nTo do now (each option acts on every structure that is ready):")
+    order = list(ACTIONS)
+    for action in sorted(todo, key=order.index):
+        path, what = ACTIONS[action]
+        names = todo[action]
+        shown = ", ".join(names[:6]) + (f" + {len(names) - 6} more" if len(names) > 6 else "")
+        print(f"    {path:<15} {what:<42} {shown}")
+
+
 def report_progress(parent_dir):
     """Print a progress report for everything under ``parent_dir``.
 
-    Crystal structures are reported through the full convergence -> processing
-    -> optimisation -> phonopy -> phono3py pipeline, then the zT stages (Branch
-    B, the POP frequency, AMSET), each naming what it still needs and the
-    workflow option that makes it; gas-phase reference molecules are
-    reported separately with only their optimisation status. Any stage that has
-    failed is flagged, and the optimisation line names which optimisation folder
-    is selected as the latest.
+    Each crystal structure gets a checklist of its stages - convergence,
+    optimisation, phonons, BORN, the POP frequency, phono3py (Branch A), the
+    electrical properties (Branch B), AMSET and zT - one line each saying
+    whether it is done, running, ready for its next option (named as a path
+    from the Workflow menu), waiting on an earlier stage, or failed, with the
+    detail of a stage that is under way indented beneath it. A summary then
+    counts each stage over the batch and lists the options to run now, with
+    the structures each will act on. Gas-phase reference molecules are
+    reported separately with only their optimisation status.
     """
     parent = Path(parent_dir)
     structures = find_structures(parent)
@@ -929,25 +1281,21 @@ def report_progress(parent_dir):
         )
         return
 
-    print(f"\n=== Calculation progress: {parent} ===")
+    print(f"\n=== Calculation progress: {parent} ===\n")
+    print(LEGEND)
 
     if structures:
         print(f"\nCrystal structures ({len(structures)}):\n")
-        n_conv = n_proc = n_opt = n_failed = 0
-        n_screen_needed = n_screen_done = 0
         n_unstable = n_superseded = n_unreplaced = 0
-        n_elec_collected = n_pop = n_amset_ready = n_amset_results = 0
+        counts = {}  # stage name -> {tag: n}
+        todo = {}  # action -> [structure names]
+        n_reported = 0
         for i, struct in enumerate(structures, 1):
             try:
                 status = structure_status(struct)
             except Exception as exc:
                 print(f"[{i}] {Path(struct).name}: ERROR reading status: {exc}\n")
                 continue
-            n_conv += status["conv_done"]
-            n_proc += status["processed"]
-            n_opt += status["optimised"]
-            n_failed += bool(status["failed"])
-
             flag = "  [!] has failures" if status["failed"] else ""
             phonopy = status["phonopy"]
             replaced = supersede.superseded_by(struct)
@@ -968,86 +1316,40 @@ def report_progress(parent_dir):
             if replaced:
                 reason = replaced.get("reason") or "soft mode followed"
                 print(
-                    f"    Superseded  : by {replaced.get('superseded_by', '?')} "
+                    f"    Superseded by {replaced.get('superseded_by', '?')} "
                     f"({reason}; batch stages skip this structure)"
                 )
-            print(f"    Convergence : {status['conv_text']}")
-            print(f"    Processing  : {status['proc_text']}")
-            screen = status["screen"]
-            n_screen_needed += screen["needed"]
-            n_screen_done += screen["done"]
-            if screen["relevant"]:
-                print(f"    Magnetic    : {screen['text']}")
+            stages = structure_stages(status, struct, replaced)
+            n_reported += not replaced
+            for stage in stages:
+                print(stage.line())
+                if stage.tag != "done":
+                    for detail in stage.details:
+                        print(f"{'':<32}{detail}")
+                if replaced:  # the batch options skip it: not counted
+                    continue
+                counts.setdefault(stage.name.strip(), dict.fromkeys(TAG_ORDER, 0))[
+                    stage.tag
+                ] += 1
+                if stage.tag in ("next", "fail") and stage.action:
+                    names = todo.setdefault(stage.action, [])
+                    if status["name"] not in names:
+                        names.append(status["name"])
+            print(f"    {_next_line(stages, replaced)}\n")
 
-            opt = status["opt"]
-            if opt["selected_name"]:
-                print(
-                    f"    Optimisation: {opt['selected_text']}  "
-                    f"(latest selected: {opt['selected_name']})"
-                )
-            else:
-                print(f"    Optimisation: {opt['selected_text']}")
-            for name, text in opt["others"]:
-                print(f"        other: {name}: {text}")
-
-            if phonopy["started"]:
-                print("    Phonopy:")
-                print(f"      Displacements   : {phonopy['disp_text']}")
-                print(f"      Force calcs     : {phonopy['force_text']}")
-                print(f"      Force sets      : {phonopy['force_sets_text']}")
-                print(f"      Stability       : {phonopy['stability_text']}")
-                print(f"      Dielectric calc : {phonopy['born_calc_text']}")
-                print(f"      Born file       : {phonopy['born_file_text']}")
-            phono3py = status["phono3py"]
-            if phono3py["started"]:
-                print("    Phono3py (lattice thermal conductivity):")
-                print(f"      Harmonic        : {phono3py['stability_text']}")
-                print(f"      Displacements   : {phono3py['disp_text']}")
-                print(f"      Force calcs     : {phono3py['force_text']}")
-                print(f"      FORCES_FC3      : {phono3py['forces_fc3_text']}")
-                print(f"      Force consts    : {phono3py['fc_text']}")
-                print(f"      Kappa runs      : {phono3py['kappa_text']}")
-                print(f"      Selected mesh   : {phono3py['selection_text']}")
-                print(f"      kappa(T) export : {phono3py['export_text']}")
-            if status["optimised"]:
-                _print_zt_stages(status)
-                n_elec_collected += bool(status["electrical"].get("collected"))
-                n_pop += bool(status["pop"].get("done"))
-                n_amset_ready += bool(status["amset"].get("ready"))
-                n_amset_results += bool(status["amset"].get("results"))
-            print()
-        total = len(structures)
-        screens = (
-            f"{n_screen_done}/{n_screen_needed} magnetic orders settled, "
-            if n_screen_needed else ""
-        )
-        print(
-            f"Crystal summary: {n_conv}/{total} convergence complete, "
-            f"{n_proc}/{total} processed, {screens}{n_opt}/{total} optimised, "
-            f"{n_failed}/{total} with failures."
-        )
-        if n_opt:
-            print(
-                f"zT stages: {n_elec_collected}/{n_opt} Branch B collected (6 -> 2), "
-                f"{n_pop}/{n_opt} POP frequencies (9 -> 7), "
-                f"{n_amset_ready}/{n_opt} ready for AMSET (7), "
-                f"{n_amset_results}/{n_opt} with transport results."
-            )
-            if n_amset_ready < n_opt:
-                print(
-                    "  A structure not ready for AMSET lists what it still needs "
-                    "above, with the option that makes it."
-                )
+        if n_reported:
+            _print_summary(counts, todo, n_reported, n_superseded)
         if n_unstable or n_superseded:
             print(
-                f"Stability: {n_unstable}/{total} unstable (last recorded check), "
-                f"{n_superseded} superseded by a soft-mode distortion."
+                f"\nStability: {n_unstable}/{len(structures)} unstable (last "
+                f"recorded check), {n_superseded} superseded by a soft-mode "
+                "distortion."
             )
             if n_unreplaced:
                 print(
                     f"  {n_unreplaced} unstable structure(s) not yet replaced: "
-                    "Workflow -> Batch phonons -> 4. Follow soft modes writes their "
-                    "distorted structures."
+                    "Workflow 3 > 4 (follow soft modes) writes their distorted "
+                    "structures."
                 )
 
     if gas_opts:

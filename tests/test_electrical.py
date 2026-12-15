@@ -257,7 +257,7 @@ class AmsetSettingsTests(_Case):
         self.assertIn("elastic_constant:", text)
         self.assertIn("static_dielectric:", text)
         self.assertIn("deformation_potential:", text)
-        self.assertIn("# pop_frequency: NOT SET - needs the PHONON branch", text)
+        self.assertIn("# pop_frequency: NOT SET - comes from the phonons", text)
         self.assertIn("convergence unchecked", text)
 
     def test_pop_frequency_picked_up_from_phonons(self):

@@ -529,9 +529,15 @@ The stages run in this order:
 5. **AMSET transport**, combining both branches (**Workflow → 7**, or the
    Electrical properties menu, options 14-18). AMSET's `pop_frequency`
    comes from neither branch: it is a phonon property, built from
-   `FORCE_SETS` (step 2) and `BORN` (step 3) by **Batch analysis → Batch
-   POP frequencies** (also **Workflow → 7 → 6**, or **p** in the Electrical
-   properties menu). It is AMSET's own weighting of the Gamma-point modes
+   `FORCE_SETS` (step 2) and `BORN` (step 3). It takes seconds and needs no
+   job, so **it is made automatically** as soon as both exist: at the end of
+   **Workflow → 3 → 2** (force sets) or **Workflow → 4 → 2** (BORN files),
+   whichever finishes the pair, and again before **Workflow → 6 → 2**
+   (Branch B collection) and AMSET submission, for any structure where it is
+   missing or older than `FORCE_SETS` / `BORN`. **Workflow → 7 → 6** runs
+   the same catch-up on its own (and **p** in the Electrical properties
+   menu, or option 4 of the Phonopy BORN menu, for one structure). It is
+   AMSET's own weighting of the Gamma-point modes
    (see [The POP frequency](#the-pop-frequency-and-phonopy-spectroscopy)).
    The settings file picks it up when it exists and marks it missing when it
    does not. AMSET leaves out, without a warning, any
@@ -558,13 +564,37 @@ The stages run in this order:
    factor, per carrier type, concentration and temperature.
 
    **What each stage still needs is shown up front.** The progress report
-   (**Workflow → p**) gives each optimised structure an Electrical (Branch B)
-   block, a POP frequency line and an AMSET line. When AMSET cannot run yet,
-   the AMSET line lists every missing input with the workflow option that
-   makes it. That option says whether to run the calculation, wait for one
-   that is queued, or collect one that has finished (for example
-   `deformation.h5  run finished - collect it: Workflow 6 -> 2`). Once the
-   inputs are all there, it names the next AMSET step instead. The Electrical
+   (**Workflow → p**) is a checklist: each structure gets one line per stage
+   (convergence, optimisation, phonons, BORN, POP frequency, phono3py,
+   Branch B, AMSET, zT), marked `done`, `running`, `TO DO`, `waiting` or
+   `FAILED`, with the option to run next. Options are written as paths from
+   the Workflow menu: `Workflow 6 > 2` is option 6 on the Workflow menu, then
+   option 2 on the menu it opens. A stage that is under way lists its
+   calculations beneath it, and each structure ends with a `Next:` line. A
+   summary then counts every stage over the batch and lists the options to
+   run now with the structures each will act on, for example:
+
+   ```
+   [2] STO
+       done     2 Optimisation     COMPLETE (1_structure_optimisation)
+       done     3 Phonons          FORCE_SETS done; stability: stable
+       running  4 BORN             dielectric run queued / running
+                                   -> then Workflow 4 > 2 (generate BORN files)
+       waiting    POP frequency    waits on BORN (stage 4); computed automatically then
+       TO DO    5 Phono3py (A)     not started -> Workflow 5 > 1 (phono3py displacements + force calcs)
+       ...
+       Next: Workflow 5 > 1, Workflow 6 > 1
+
+   To do now (each option acts on every structure that is ready):
+       Workflow 5 > 1  phono3py displacements + force calcs       STO, MgO
+   ```
+
+   When AMSET cannot run yet, its line names the missing inputs; **Workflow
+   → 7 → 5** gives each with the option that makes it, saying whether to run
+   the calculation, wait for one that is queued, or collect one that has
+   finished (for example `deformation.h5  run finished - collect it: Workflow
+   6 > 2`). Once the inputs are all there, it names the next AMSET step
+   instead. The Electrical
    properties menu shows the same check on one line under the folder path,
    with the single-structure menus' options. The results summary
    (**Workflow → s**) has the same information as columns: `amset_ready`,
@@ -774,7 +804,7 @@ in [docs/pop_frequency_guide.md](docs/pop_frequency_guide.md).
 The modes and Born charges are read with
 [Phonopy-Spectroscopy](https://github.com/skelton-group/Phonopy-Spectroscopy).
 It has no installer and is not on PyPI, so **gogophono fetches it for you**:
-the first time a POP step runs, it offers to clone it into
+the first time a POP frequency is due, it offers to clone it into
 `~/.local/share/gogophono/Phonopy-Spectroscopy` (it downloads the archive
 instead if git is not available) and adds its `lib` folder to the import path
 itself. There is no `PYTHONPATH` to set. **Tools → Set up

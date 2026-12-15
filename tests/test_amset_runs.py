@@ -344,7 +344,7 @@ class CollectTests(_Structure):
 
         self.assertEqual(step(), ("not started",
                                   "interpolation convergence runs: Electrical 14"))
-        self.assertIn("Workflow 7 -> 1", step("workflow")[1])
+        self.assertIn("Workflow 7 > 1", step("workflow")[1])
         ar.convergence_submit(self.opt, RES, factors=(10, 20),
                               grid=ar.Grid((300, 300, 100), (18, 18, 1), ("n",)))
         text, nxt = step()
@@ -356,7 +356,7 @@ class CollectTests(_Structure):
         ar.convergence_collect(self.opt)
         text, nxt = step("workflow")
         self.assertIn("interpolation factor 10 chosen (converged)", text)
-        self.assertEqual(nxt, "production runs: Workflow 7 -> 3")
+        self.assertEqual(nxt, "production runs: Workflow 7 > 3")
         ar.production_submit(self.opt, RES,
                              grid=ar.Grid((300, 300, 100), (18, 18, 1), ("n",)))
         self.assertIsNone(step()[1])
@@ -416,7 +416,7 @@ class ReadinessTests(_Structure):
         single = {m.label: m.step for m in ar.readiness(self.opt, "single").missing}
         self.assertEqual(single, {
             "POP frequency": "Electrical p, needs FORCE_SETS + BORN",
-            "dielectric tensors": "Phonopy 5 -> 2 (the BORN run)",
+            "dielectric tensors": "Phonopy 5 > 2 (the BORN run)",
             "elastic tensor": "queued or running (Electrical 7)",
             "deformation.h5": "run finished - collect it: Electrical 10",
         })
@@ -424,14 +424,15 @@ class ReadinessTests(_Structure):
         self.assertFalse(workflow.ready)
         steps = {m.label: m.step for m in workflow.missing}
         self.assertEqual(steps["POP frequency"],
-                         "Workflow 9 -> 7, needs phonons (3) + BORN (4)")
+                         "Workflow 7 > 6, made automatically once phonons (3) + "
+                         "BORN (4) are done")
         self.assertEqual(steps["deformation.h5"],
-                         "run finished - collect it: Workflow 6 -> 2")
+                         "run finished - collect it: Workflow 6 > 2")
         # four missing: the menu line names them, and where the detail is
         self.assertEqual(
             ar.readiness_line(self.opt, "workflow"),
             "NOT READY - still needs 4 inputs: deformation.h5, elastic tensor, "
-            "dielectric tensors, POP frequency (Workflow 7 -> 5 says which "
+            "dielectric tensors, POP frequency (Workflow 7 > 5 says which "
             "option makes each)",
         )
 
@@ -485,43 +486,68 @@ class ReadinessTests(_Structure):
         self.missing = {"pop_frequency": electrical.POP_NOTE}
         self.states.update(wavefunction="complete", elastic="submitted")
         text = self._report()
-        self.assertIn("Phono3py    : not started (Workflow 5", text)
-        self.assertIn("Electrical (Branch B):", text)
-        self.assertIn("Band structure  : COMPLETE", text)
-        self.assertIn("Elastic         : queued / running", text)
-        self.assertIn("AMSET settings  : not collected yet (6 -> 2)", text)
+        self.assertIn("How to read this", text)
+        self.assertIn("'Workflow 6 > 2' means\noption 6 on the Workflow menu", text)
+        self.assertIn("waiting  5 Phono3py (A)     after the phonons (stage 3)", text)
         self.assertIn(
-            "POP freq.   : pending - needs FORCE_SETS (3) and BORN (4) first, "
-            "then 9 -> 7", text,
-        )
-        self.assertIn("AMSET       : NOT READY - still needs:", text)
-        self.assertIn("POP frequency                 Workflow 9 -> 7", text)
-        self.assertIn(
-            "zT stages: 0/1 Branch B collected (6 -> 2), 0/1 POP frequencies "
-            "(9 -> 7), 0/1 ready for AMSET (7), 0/1 with transport results.",
+            "TO DO    6 Electrical (B)   1/5 calculations finished, 3 not submitted",
             text,
         )
+        self.assertIn("-> Workflow 6 > 1 (submit the Branch B calculations)", text)
+        self.assertIn("Band structure  : COMPLETE", text)
+        self.assertIn("Elastic         : queued / running", text)
+        self.assertIn(
+            "waiting    POP frequency    waits on FORCE_SETS (stage 3) and BORN "
+            "(stage 4); computed automatically then", text,
+        )
+        self.assertIn("waiting  7 AMSET            needs: POP frequency", text)
+        self.assertIn("POP frequency                 Workflow 7 > 6, made automatically", text)
+        self.assertIn("Next: Workflow 3 > 1, Workflow 6 > 1", text)
+        self.assertIn("To do now", text)
+        self.assertIn("Workflow 6 > 1  submit the Branch B calculations", text)
 
     def test_progress_report_when_ready(self):
         pop = ar.pp._analysis_folder(self.opt, "phonons") / "pop_frequency.yaml"
         pop.parent.mkdir(parents=True)
         pop.write_text("pop_frequency: 4.83\n")
         text = self._report()
-        self.assertIn("POP freq.   : 4.8300 THz", text)
+        self.assertIn("done       POP frequency    4.8300 THz (from stages 3 + 4)", text)
         self.assertIn(
-            "AMSET       : inputs ready; not started - next: interpolation "
-            "convergence runs: Workflow 7 -> 1", text,
+            "TO DO    7 AMSET            not started -> Workflow 7 > 1 (submit "
+            "AMSET convergence runs)", text,
         )
-        self.assertIn("1/1 POP frequencies", text)
-        self.assertIn("1/1 ready for AMSET", text)
+        self.assertIn("Workflow 7 > 1  submit AMSET convergence runs", text)
+
+    def test_a_stale_pop_frequency_is_redone(self):
+        phon = self.struct / "2_phonopy_calcs"
+        phon.mkdir()
+        pop = ar.pp._analysis_folder(self.opt, "phonons") / "pop_frequency.yaml"
+        pop.parent.mkdir(parents=True)
+        pop.write_text("pop_frequency: 4.83\n")
+        for name in ("FORCE_SETS", "BORN"):
+            (phon / name).write_text("x")
+        stamp = pop.stat().st_mtime
+        os.utime(phon / "BORN", (stamp + 60, stamp + 60))
+        from gogophono.workflow import status_report
+
+        self.assertEqual(status_report.pop_state(self.struct), "stale")
+        text = self._report()
+        self.assertIn("TO DO      POP frequency    4.8300 THz is out of date", text)
+        self.assertIn("Workflow 7 > 6 (compute POP frequencies)", text)
+        os.utime(pop, (stamp + 120, stamp + 120))
+        self.assertEqual(status_report.pop_state(self.struct), "current")
 
     def test_nothing_started_is_one_line(self):
         shutil.rmtree(electrical.elec_folder(self.opt))
         text = self._report()
-        self.assertIn("Electrical  : not started (Branch B: Workflow 6 -> 1)", text)
-        self.assertIn("AMSET       : not started - needs Branch B (6) and the POP "
-                      "frequency (9 -> 7)", text)
-        self.assertNotIn("NOT READY", text)
+        self.assertIn(
+            "TO DO    6 Electrical (B)   not started -> Workflow 6 > 1", text
+        )
+        self.assertIn(
+            "waiting  7 AMSET            needs Branch B (stage 6) and the POP "
+            "frequency", text,
+        )
+        self.assertNotIn("needs:", text)
 
     def test_results_summary_columns(self):
         from gogophono.workflow import status_report, workflow
@@ -538,7 +564,8 @@ class ReadinessTests(_Structure):
             self.assertIn(column, row)
         self.assertEqual(row["amset_ready"], "no")
         self.assertEqual(row["amset_missing"],
-                         "POP frequency (Workflow 9 -> 7, needs phonons (3) + BORN (4))")
+                         "POP frequency (Workflow 7 > 6, made automatically once "
+                         "phonons (3) + BORN (4) are done)")
         self.assertEqual(row["kappa_lattice_export"], "no")
         self.assertEqual(row["branchB_complete"], "0/5")
         self.assertEqual(row["bandgap_for_amset_eV"], "2.902")
@@ -547,6 +574,80 @@ class ReadinessTests(_Structure):
         with mock.patch.object(ar, "material_inputs", side_effect=OSError("disk")):
             self.assertEqual(ar.readiness_line(self.opt),
                              "could not check the inputs (disk)")
+
+
+class PopAutoTests(_Structure):
+    """The POP frequency is made as soon as FORCE_SETS and BORN both exist."""
+
+    def setUp(self):
+        super().setUp()
+        from gogophono.tools import spectroscopy_lib
+        from gogophono.workflow import workflow
+
+        self.workflow = workflow
+        self.phon = self.struct / "2_phonopy_calcs"
+        self.phon.mkdir()
+        self.computed = []
+        self.have_lib = True
+
+        def compute(opt):
+            self.computed.append(Path(opt).parent.name)
+            path = ar.pp._analysis_folder(opt, "phonons") / "pop_frequency.yaml"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("pop_frequency: 4.83\n")
+            return path
+
+        for p in (
+            mock.patch.object(workflow.phonopy_process, "phonopy_pop_frequency", compute),
+            mock.patch.object(spectroscopy_lib, "available", lambda: self.have_lib),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _run(self, **kwargs):
+        with mock.patch("builtins.print") as printed:
+            n = self.workflow.batch_pop_frequencies(self.tmp, **kwargs)
+        return n, "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+
+    def test_waits_for_both_inputs(self):
+        (self.phon / "FORCE_SETS").write_text("x")
+        self.assertEqual(self.workflow.pop_pending(self.tmp), {})
+        self.assertEqual(self._run(auto=True), (0, ""))
+        (self.phon / "BORN").write_text("x")
+        self.assertEqual(self.workflow.pop_pending(self.tmp), {self.struct: "missing"})
+        n, text = self._run(auto=True)
+        self.assertEqual((n, self.computed), (1, ["STO"]))
+        self.assertIn("POP frequencies: 1 computed, 0 failed.", text)
+        # current now: an automatic call is silent, a direct one says so
+        self.assertEqual(self._run(auto=True), (0, ""))
+        self.assertIn("nothing to compute", self._run()[1])
+
+    def test_redone_when_born_changes(self):
+        for name in ("FORCE_SETS", "BORN"):
+            (self.phon / name).write_text("x")
+        self._run(auto=True)
+        pop = ar.pp._analysis_folder(self.opt, "phonons") / "pop_frequency.yaml"
+        stamp = pop.stat().st_mtime
+        os.utime(self.phon / "BORN", (stamp + 60, stamp + 60))
+        self.assertEqual(self.workflow.pop_pending(self.tmp), {self.struct: "stale"})
+        self._run(auto=True)
+        self.assertEqual(self.computed, ["STO", "STO"])
+
+    def test_without_the_library_it_says_where_to_set_it_up(self):
+        for name in ("FORCE_SETS", "BORN"):
+            (self.phon / name).write_text("x")
+        self.have_lib = False
+        n, text = self._run(auto=True)
+        self.assertEqual((n, self.computed), (0, []))
+        self.assertIn("POP frequency needed for 1 structure(s) (STO)", text)
+        self.assertIn("Workflow 7 > 6", text)
+
+    def test_amset_submission_makes_it_first(self):
+        for name in ("FORCE_SETS", "BORN"):
+            (self.phon / name).write_text("x")
+        with mock.patch("builtins.print"):
+            self.workflow.batch_amset_submit(self.tmp, "convergence", {}, dry_run=True)
+        self.assertEqual(self.computed, ["STO"])
 
 
 @unittest.skipUnless(REFERENCE.is_dir(), "SrTiO3 reference run not present")
