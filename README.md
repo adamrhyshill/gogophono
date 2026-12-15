@@ -821,7 +821,8 @@ file can also be edited by hand and redrawn from the command line:
 
 ```bash
 gogophono-zt --init <batch folder>             # write zt_plot.yaml (if not done from the menu)
-gogophono-zt zt_plot.yaml                      # draw it
+gogophono-zt zt_plot.yaml                      # draw every figure in its 'figures' list
+gogophono-zt zt_plot.yaml --figure zt          # just the zT contours
 gogophono-zt zt_plot.yaml --width double --layout columns
 gogophono-zt zt_plot.yaml --width onehalf --journal nature --format tiff
 ```
@@ -851,6 +852,52 @@ zT is recomputed from each structure's results every time the figure is drawn,
 so the figure and `zt.csv` always agree. A material can also point at a zT CSV
 of its own (`path: my_zt.csv`, with `carrier`, `concentration_cm3`,
 `temperature_K` and `zT_<direction>` columns), for results from elsewhere.
+
+### Styles
+
+`style: group` (menu option **s**, or `gogophono-zt --init <folder> --style
+group`) gives the look of the group's
+[ZT-Calc-Workflow](https://github.com/skelton-group/ZT-Calc-Workflow) scripts:
+smooth viridis shading between the calculated points, red labelled contour
+lines, doping level on x, p-type panels first, "(a) p-type X" boxes, Calibri
+8 pt with ticks inside on all four sides. A style only sets defaults: any
+value in the file still wins, so the materials, the carrier types (n, p or
+both, in either order) and everything else stay editable. Switching style in
+the menu rewrites the look settings and keeps the materials, figures, carriers,
+zT direction and κ_L. Compared with those scripts:
+
+* the colour bar keeps its thickness in mm (`colorbar_thickness_mm`) for any
+  number of rows or columns, instead of a fixed share of the figure height;
+* its label sits upright beside it (`colorbar_label_position: left`);
+* contour levels default to a few round values inside the data
+  (`contour_levels: auto`), so a material with zT below 0.25 still gets
+  lines; a fixed list such as `[0.25, 0.5, 1, 1.5, 2, 2.5]` can be set;
+* tick labels and axis labels appear on the outer panels only, so
+  neighbouring panels' labels never collide.
+
+### The other figures
+
+The same `zt_plot.yaml` draws the group's other figures from gogophono's own
+results, with the same fonts, widths and letters (`figures:` lists which ones
+**d** and `gogophono-zt` draw; `--figure NAME` draws one):
+
+* `electrical_vs_n`: σ, |S|, the power factor S²σ and κ_e (and zT if asked)
+  against carrier concentration at one temperature (the nearest calculated
+  one is used and reported);
+* `electrical_vs_t`: the same against temperature at one concentration;
+* `lattice_thermal`: κ_L, κ_L/τ^CRTA and τ^CRTA against temperature per
+  tensor component, a material per column.
+
+Colour marks the material and line style the carrier type. The κ_L/τ^CRTA and
+τ^CRTA panels are the constant relaxation-time analysis of the RTA run
+(J. M. Skelton, *J. Mater. Chem. C* **9**, 11772 (2021)). The RTA κ_L export
+writes it to `analysis/lattice_thermal/kappa_crta_vs_T.csv`, with the column
+names of the group's `CRTA.py`, so their scripts read it too. For a structure
+exported before this existed it is made from the kappa file on the first draw.
+Each figure has its own section (quantities, direction, fixed temperature or
+concentration, ranges, log axes, y limits, width, output name), plus shared
+`lines` (colours, widths, carrier line styles, legend) and `quantity_labels`.
+Menu options 14–19 set them.
 
 ## phonopy / phono3py versions
 

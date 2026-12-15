@@ -70,8 +70,27 @@ DEFAULT_CMAP = "gogophono_blues"
 
 FORMATS = ("pdf", "png", "svg", "eps", "tiff", "jpg")
 
+# the figures one settings file draws, in order
+FIGURES = ("zt", "electrical_vs_n", "electrical_vs_t", "lattice_thermal")
+FIGURE_NAMES = {
+    "zt": "zT contours (temperature x concentration)",
+    "electrical_vs_n": "sigma, S, PF, kappa_e against concentration at one temperature",
+    "electrical_vs_t": "sigma, S, PF, kappa_e against temperature at one concentration",
+    "lattice_thermal": "kappa_L, kappa_L/tau^CRTA and tau^CRTA against temperature",
+}
+ELECTRICAL_QUANTITIES = ("conductivity", "seebeck", "power_factor", "kappa_e", "zt")
+LATTICE_QUANTITIES = ("kappa", "kappa_over_tau", "tau")
+COMPONENTS = ("xx", "yy", "zz", "iso")
+CORNERS = ("upper left", "upper right", "lower left", "lower right")
+LINE_STYLES = ("solid", "dashed", "dotted", "dashdot")
+
+# colour-blind-safe (Okabe & Ito) line colours
+OKABE_ITO = ["#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#000000"]
+
 DEFAULTS = {
+    "style": "gogophono",
     "materials": [],
+    "figures": list(FIGURES),
     "carriers": ["n", "p"],
     "carrier_labels": {"n": "n-type", "p": "p-type"},
     "direction": "iso",
@@ -88,18 +107,22 @@ DEFAULTS = {
         "font_size": 7,
         "line_width": 0.6,
         "tick_direction": "out",
+        "mirror_ticks": False,
         "dpi": 600,
         "formats": ["pdf", "png"],
         "output": "zT_contour",
         "transparent": False,
     },
     "colour": {
+        "fill": "bands",
         "cmap": DEFAULT_CMAP,
         "zt_min": 0.0,
         "zt_max": None,
         "levels": 20,
         "colorbar_label": "$zT$",
         "colorbar_ticks": None,
+        "colorbar_ticks_position": "top",
+        "colorbar_label_position": "top",
         "colorbar_thickness_mm": 2.5,
     },
     "axes": {
@@ -112,23 +135,170 @@ DEFAULTS = {
     },
     "annotations": {
         "material_labels": "side",
+        "label_format": "{material}, {carrier}",
+        "label_position": "upper left",
+        "label_frame": False,
         "panel_labels": True,
         "panel_label_format": "({})",
         "panel_label_order": "row",
+        "bold_letters": True,
         "contour_lines": True,
+        "contour_levels": "ticks",
+        "contour_colour": "black",
+        "contour_width": 0.3,
+        "contour_opacity": 0.45,
         "line_labels": False,
         "mark_max": True,
         "max_value": True,
         "max_format": "{:.2f}",
         "missing_text": "no {carrier} data",
     },
+    "lines": {
+        "width": 0.8,
+        "material_colours": list(OKABE_ITO),
+        "axis_colours": {"xx": "#0072B2", "yy": "#D55E00", "zz": "#009E73", "iso": "#000000"},
+        "carrier_lines": {"n": "solid", "p": "dashed"},
+        "component_labels": {"xx": "$xx$", "yy": "$yy$", "zz": "$zz$", "iso": "average"},
+        "grid": True,
+        "legend": "top",
+        "legend_frame": False,
+    },
+    "quantity_labels": {
+        "conductivity": r"$\sigma$ (S cm$^{-1}$)",
+        "seebeck": r"$|S|$ ($\mathrm{\mu}$V K$^{-1}$)",
+        "power_factor": r"$S^2\sigma$ (mW m$^{-1}$ K$^{-2}$)",
+        "kappa_e": r"$\kappa_\mathrm{e}$ (W m$^{-1}$ K$^{-1}$)",
+        "zt": "$zT$",
+        "kappa": r"$\kappa_\mathrm{L}$ (W m$^{-1}$ K$^{-1}$)",
+        "kappa_over_tau": r"$\kappa_\mathrm{L}/\tau^\mathrm{CRTA}$ (W m$^{-1}$ K$^{-1}$ ps$^{-1}$)",
+        "tau": r"$\tau^\mathrm{CRTA}$ (ps)",
+    },
+    "electrical_vs_n": {
+        "temperature": 300.0,
+        "quantities": ["conductivity", "seebeck", "power_factor", "kappa_e"],
+        "direction": "iso",
+        "columns": 2,
+        "concentration_range": None,
+        "log_y": ["conductivity"],
+        "limits": {},
+        "width": None,
+        "panel_aspect": 0.75,
+        "output": "electrical_vs_concentration",
+    },
+    "electrical_vs_t": {
+        "concentration": 1.0e20,
+        "quantities": ["conductivity", "seebeck", "power_factor", "kappa_e"],
+        "direction": "iso",
+        "columns": 2,
+        "temperature_range": None,
+        "log_y": [],
+        "limits": {},
+        "width": None,
+        "panel_aspect": 0.75,
+        "output": "electrical_vs_temperature",
+    },
+    "lattice_thermal": {
+        "quantities": ["kappa", "kappa_over_tau", "tau"],
+        "components": ["xx", "yy", "zz", "iso"],
+        "temperature_range": None,
+        "limits": {},
+        "width": None,
+        "panel_aspect": 0.75,
+        "output": "kappa_lattice",
+    },
 }
 
-TEMPLATE = """\
-# zT contour figure - gogophono
+# A style is a set of defaults: every value in the settings file still wins.
+# 'group' follows the group's ZT-Calc-Workflow figures (smooth viridis with red
+# labelled contours, doping on x, p-type first, Calibri 8 pt, ticks in on all
+# sides, (a) p-type X boxes), with what went wrong there put right: the colour
+# bar keeps its thickness in mm whatever the rows and columns, its label sits
+# beside it unrotated, contour levels follow the data, and labels only appear
+# on the outer panels.
+STYLES = {
+    "gogophono": {},
+    "group": {
+        "carriers": ["p", "n"],
+        "x_axis": "concentration",
+        "figure": {
+            "width": "onehalf",
+            "panel_aspect": 0.9,
+            "fonts": ["Calibri", "Carlito", "Arial", "DejaVu Sans"],
+            "font_size": 8,
+            "line_width": 0.5,
+            "tick_direction": "in",
+            "mirror_ticks": True,
+            "dpi": 300,
+        },
+        "colour": {
+            "fill": "smooth",
+            "cmap": "viridis",
+            "colorbar_label": "$ZT$",
+            "colorbar_ticks_position": "bottom",
+            "colorbar_label_position": "left",
+            "colorbar_thickness_mm": 4.0,
+        },
+        "axes": {
+            "temperature_label": "$T$ [K]",
+            "concentration_label": "Doping level $n$ [cm$^{-3}$]",
+        },
+        "annotations": {
+            "material_labels": "inside",
+            "label_format": "{carrier} {material}",
+            "label_position": "lower left",
+            "label_frame": True,
+            "bold_letters": False,
+            "contour_levels": "auto",
+            "contour_colour": "red",
+            "contour_width": 0.5,
+            "contour_opacity": 1.0,
+            "line_labels": True,
+            "mark_max": False,
+            "max_value": False,
+        },
+        "lines": {
+            "width": 0.5,
+            "material_colours": ["blue", "red", "green", "black", "magenta", "darkorange"],
+            "axis_colours": {"xx": "blue", "yy": "red", "zz": "green", "iso": "black"},
+            "carrier_lines": {"p": "solid", "n": "dashed"},
+            "component_labels": {"xx": "$xx$", "yy": "$yy$", "zz": "$zz$", "iso": "ave"},
+            "legend": "inside",
+            "legend_frame": True,
+        },
+        "quantity_labels": {
+            "conductivity": r"$\sigma$ [S cm$^{-1}$]",
+            "seebeck": r"$|S|$ [$\mathrm{\mu}$V K$^{-1}$]",
+            "power_factor": r"$S^2\sigma$ (PF) [mW m$^{-1}$ K$^{-2}$]",
+            "kappa_e": r"$\kappa_\mathrm{el}$ [W m$^{-1}$ K$^{-1}$]",
+            "zt": "$ZT$",
+            "kappa": r"$\kappa$ [W m$^{-1}$ K$^{-1}$]",
+            "kappa_over_tau": r"$\kappa/\tau^\mathrm{CRTA}$ [W m$^{-1}$ K$^{-1}$ ps$^{-1}$]",
+            "tau": r"$\tau^\mathrm{CRTA}$ [ps]",
+        },
+    },
+}
+STYLE_NAMES = {
+    "gogophono": "banded blues, temperature on x, values and max marked",
+    "group": "the group's ZT-Calc-Workflow look: smooth viridis, red labelled contours",
+}
+# what switching style keeps: the data, not the look
+STYLE_KEEPS = ("materials", "figures", "carriers", "carrier_labels", "direction", "kappa_lattice")
+
+
+def style_defaults(style="gogophono"):
+    """:data:`DEFAULTS` with a style's own values over them."""
+    if style not in STYLES:
+        raise ValueError(f"style: '{style}' - use one of {', '.join(STYLES)}")
+    return _merge(DEFAULTS, STYLES[style])
+
+
+# The settings file, written from a style's values: (key path, comment) rows,
+# ('#', text) comment lines, ('', '') blank lines and ('[', section) headers.
+TEMPLATE_HEADER = """\
+# zT contour and transport figures - gogophono
 #
 # Edit this file, then redraw with:   gogophono-zt {name}
-# Any setting can be left out: the default (shown here) is used.
+# Any setting can be left out: the style's default is used.
 # Text can use matplotlib maths: SrTiO$_3$, Bi$_2$Te$_3$, $\\kappa$.
 
 # One entry per material, in the order they are plotted. 'path' is the
@@ -138,60 +308,142 @@ TEMPLATE = """\
 # 'kappa_lattice' can be set per material too.
 materials:
 {materials}
-carriers: [n, p]            # the panels per material, in order (one is fine)
-carrier_labels: {{n: n-type, p: p-type}}
-direction: iso              # iso (from axis-averaged sigma, S, kappa) | mean (of
-                            # the axes' zT) | xx | yy | zz | max (largest axis)
-kappa_lattice: {kappa:<13}# rta | lbte | wigner (as exported from phono3py)
-layout: rows                # rows: a material per row, n | p side by side
-                            # columns: a material per column, n above p
-x_axis: temperature         # temperature | concentration (the other goes on y)
-
-figure:
-  journal: elsevier         # {journals}
-  width: single             # single | onehalf | double, or a width in mm
-  height_mm: null           # null: from panel_aspect
-  panel_aspect: 0.8         # panel height / width
-  font_family: sans-serif   # sans-serif | serif
-  fonts: [Arial, Helvetica, Liberation Sans, DejaVu Sans]  # first installed is used
-  font_size: 7              # pt; most journals ask for 6-8 pt at print size
-  line_width: 0.6           # pt, axes and ticks
-  tick_direction: out       # out | in
-  dpi: 600                  # raster formats (png, tiff, jpg); 300-600 for line art
-  formats: [pdf, png]       # {formats}
-  output: zT_contour        # file name without extension, relative to this file
-  transparent: false
-
-colour:
-  cmap: {cmap}       # or any matplotlib name: viridis, magma, cividis, Blues, ...
-  zt_min: 0.0
-  zt_max: null              # null: the largest zT plotted; set it to share a
-                            # scale with another figure (higher values: arrow)
-  levels: 20                # number of filled bands, or a list of zT values
-  colorbar_label: $zT$
-  colorbar_ticks: null      # null: automatic, or a list of values
-  colorbar_thickness_mm: 2.5
-
-axes:
-  temperature_range: null   # [min, max] in K, null: all the data
-  concentration_range: null # [min, max] in cm^-3, e.g. [1.0e+18, 1.0e+22]
-  temperature_label: Temperature (K)
-  concentration_label: Carrier concentration (cm$^{{-3}}$)
-  temperature_ticks: null   # null: automatic, or a list of values
-  concentration_ticks: null # null: automatic, or a list of powers of ten, e.g. [16, 18, 20, 22]
-
-annotations:
-  material_labels: side     # side (beside each row / above each column) | inside | none
-  panel_labels: true        # (a), (b), ...
-  panel_label_format: ({{}})  # {{}} is the letter: '{{}}' gives a, b (Nature style)
-  panel_label_order: row    # row: across then down | column: down then across
-  contour_lines: true       # thin lines at the colour bar ticks
-  line_labels: false        # write their values on them
-  mark_max: true            # a star at each panel's largest zT
-  max_value: true           # and its value
-  max_format: "{{:.2f}}"
-  missing_text: no {{carrier}} data
 """
+
+TEMPLATE_ROWS = [
+    ("style", "gogophono | group (the group's ZT-Calc-Workflow look). It sets the\n"
+              "defaults; a value written below still wins. The menu's 'Style'\n"
+              "option rewrites the look settings for you."),
+    ("figures", "drawn by 'gogophono-zt': zt | electrical_vs_n |\n"
+                "electrical_vs_t | lattice_thermal"),
+    ("carriers", "the panels / lines per material, in order (one is fine)"),
+    ("carrier_labels", None),
+    ("direction", "iso (from axis-averaged sigma, S, kappa) | mean (of\n"
+                  "the axes' zT) | xx | yy | zz | max (largest axis)"),
+    ("kappa_lattice", "rta | lbte | wigner (as exported from phono3py)"),
+    ("layout", "rows: a material per row, n | p side by side\n"
+               "columns: a material per column, n above p"),
+    ("x_axis", "temperature | concentration (the other goes on y)"),
+    ("", ""),
+    ("#", "Shared by every figure"),
+    ("[", "figure"),
+    ("figure.journal", "{journals}"),
+    ("figure.width", "single | onehalf | double, or a width in mm"),
+    ("figure.height_mm", "zT figure; null: from panel_aspect"),
+    ("figure.panel_aspect", "zT panel height / width"),
+    ("figure.font_family", "sans-serif | serif"),
+    ("figure.fonts", "first installed is used"),
+    ("figure.font_size", "pt; most journals ask for 6-8 pt at print size"),
+    ("figure.line_width", "pt, axes and ticks"),
+    ("figure.tick_direction", "out | in"),
+    ("figure.mirror_ticks", "ticks on the top and right edges too"),
+    ("figure.dpi", "raster formats (png, tiff, jpg); 300-600 for line art"),
+    ("figure.formats", "{formats}"),
+    ("figure.output", "zT figure file name without extension, relative to this file"),
+    ("figure.transparent", None),
+    ("", ""),
+    ("#", "The zT contour figure"),
+    ("[", "colour"),
+    ("colour.fill", "bands (filled contours) | smooth (shaded between the points)"),
+    ("colour.cmap", "{cmap_comment}"),
+    ("colour.zt_min", None),
+    ("colour.zt_max", "null: the largest zT plotted; set it to share a\n"
+                      "scale with another figure (higher values: arrow)"),
+    ("colour.levels", "bands: their number, or a list of zT values"),
+    ("colour.colorbar_label", None),
+    ("colour.colorbar_ticks", "null: automatic, or a list of values"),
+    ("colour.colorbar_ticks_position", "top | bottom of the bar"),
+    ("colour.colorbar_label_position", "top | left of the bar"),
+    ("colour.colorbar_thickness_mm", "kept whatever the number of panels"),
+    ("", ""),
+    ("[", "axes"),
+    ("axes.temperature_range", "[min, max] in K, null: all the data"),
+    ("axes.concentration_range", "[min, max] in cm^-3, e.g. [1.0e+18, 1.0e+22]"),
+    ("axes.temperature_label", None),
+    ("axes.concentration_label", None),
+    ("axes.temperature_ticks", "null: automatic, or a list of values"),
+    ("axes.concentration_ticks", "null: automatic, or a list of powers of ten, e.g. [16, 18, 20, 22]"),
+    ("", ""),
+    ("[", "annotations"),
+    ("annotations.material_labels", "side (beside each row / above each column) | inside | none"),
+    ("annotations.label_format", "inside labels: {material} and {carrier} are filled in"),
+    ("annotations.label_position", "upper left | upper right | lower left | lower right"),
+    ("annotations.label_frame", "a black frame round the label (else no edge)"),
+    ("annotations.panel_labels", "(a), (b), ... on every figure"),
+    ("annotations.panel_label_format", "{} is the letter: '{}' gives a, b (Nature style)"),
+    ("annotations.panel_label_order", "row: across then down | column: down then across"),
+    ("annotations.bold_letters", None),
+    ("annotations.contour_lines", "lines of equal zT"),
+    ("annotations.contour_levels", "ticks (at the colour bar ticks) | auto (a few round\n"
+                                   "values inside the data) | a list of zT values"),
+    ("annotations.contour_colour", None),
+    ("annotations.contour_width", "pt"),
+    ("annotations.contour_opacity", "0-1"),
+    ("annotations.line_labels", "write their values on them"),
+    ("annotations.mark_max", "a star at each panel's largest zT"),
+    ("annotations.max_value", "and its value"),
+    ("annotations.max_format", None),
+    ("annotations.missing_text", None),
+    ("", ""),
+    ("#", "The line figures (electrical properties, lattice thermal conductivity)"),
+    ("[", "lines"),
+    ("lines.width", "pt"),
+    ("lines.material_colours", "one per material, in order (repeats if fewer)"),
+    ("lines.axis_colours", "lattice_thermal: one per tensor component"),
+    ("lines.carrier_lines", "solid | dashed | dotted | dashdot"),
+    ("lines.component_labels", None),
+    ("lines.grid", "light dashed grid lines"),
+    ("lines.legend", "top (a strip above the panels) | inside (the emptiest corner)"),
+    ("lines.legend_frame", None),
+    ("", ""),
+    ("[", "quantity_labels"),
+    ("quantity_labels.conductivity", None),
+    ("quantity_labels.seebeck", None),
+    ("quantity_labels.power_factor", None),
+    ("quantity_labels.kappa_e", None),
+    ("quantity_labels.zt", None),
+    ("quantity_labels.kappa", None),
+    ("quantity_labels.kappa_over_tau", None),
+    ("quantity_labels.tau", None),
+    ("", ""),
+    ("#", "quantities: conductivity | seebeck | power_factor | kappa_e | zt"),
+    ("#", "limits: {quantity: [min, max]}, a quantity left out is automatic"),
+    ("[", "electrical_vs_n"),
+    ("electrical_vs_n.temperature", "K; the nearest calculated temperature is used"),
+    ("electrical_vs_n.quantities", "one panel each"),
+    ("electrical_vs_n.direction", "iso | xx | yy | zz"),
+    ("electrical_vs_n.columns", "panels per row"),
+    ("electrical_vs_n.concentration_range", "[min, max] in cm^-3, null: all the data"),
+    ("electrical_vs_n.log_y", "quantities drawn on a log scale"),
+    ("electrical_vs_n.limits", None),
+    ("electrical_vs_n.width", "null: figure.width; or single | onehalf | double | mm"),
+    ("electrical_vs_n.panel_aspect", None),
+    ("electrical_vs_n.output", None),
+    ("", ""),
+    ("[", "electrical_vs_t"),
+    ("electrical_vs_t.concentration", "cm^-3; the nearest calculated concentration is used"),
+    ("electrical_vs_t.quantities", None),
+    ("electrical_vs_t.direction", "iso | xx | yy | zz"),
+    ("electrical_vs_t.columns", None),
+    ("electrical_vs_t.temperature_range", "[min, max] in K, null: all the data"),
+    ("electrical_vs_t.log_y", None),
+    ("electrical_vs_t.limits", None),
+    ("electrical_vs_t.width", None),
+    ("electrical_vs_t.panel_aspect", None),
+    ("electrical_vs_t.output", None),
+    ("", ""),
+    ("#", "A material per column. kappa_over_tau and tau are the constant relaxation-"),
+    ("#", "time analysis of the RTA run (analysis/lattice_thermal/kappa_crta_vs_T.csv)."),
+    ("[", "lattice_thermal"),
+    ("lattice_thermal.quantities", "kappa | kappa_over_tau | tau, one row each"),
+    ("lattice_thermal.components", "xx | yy | zz | iso"),
+    ("lattice_thermal.temperature_range", "[min, max] in K, null: all the data"),
+    ("lattice_thermal.limits", "null limits fit the curves above a fifth of the top\n"
+                               "temperature (kappa and tau diverge as T -> 0)"),
+    ("lattice_thermal.width", None),
+    ("lattice_thermal.panel_aspect", None),
+    ("lattice_thermal.output", None),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -250,8 +502,92 @@ def validate(settings, need_materials=True):
     colour = settings["colour"]
     if colour["zt_max"] is not None and colour["zt_max"] <= colour["zt_min"]:
         problems.append("colour.zt_max must be above colour.zt_min")
+    if settings.get("style") not in STYLES:
+        problems.append(f"style: one of {', '.join(STYLES)}")
+    figures = settings["figures"]
+    if not isinstance(figures, list) or any(f not in FIGURES for f in figures):
+        problems.append(f"figures: a list of {', '.join(FIGURES)}")
+    choices = [
+        ("colour.fill", colour["fill"], ("bands", "smooth")),
+        ("colour.colorbar_ticks_position", colour["colorbar_ticks_position"], ("top", "bottom")),
+        ("colour.colorbar_label_position", colour["colorbar_label_position"], ("top", "left")),
+        ("figure.tick_direction", fig["tick_direction"], ("in", "out")),
+        ("annotations.label_position", settings["annotations"]["label_position"], CORNERS),
+    ]
+    for name, value, allowed in choices:
+        if value not in allowed:
+            problems.append(f"{name}: one of {', '.join(allowed)}")
+    contour_levels = settings["annotations"]["contour_levels"]
+    if not (contour_levels in ("ticks", "auto") or _is_numbers(contour_levels)):
+        problems.append("annotations.contour_levels: ticks, auto or a list of zT values")
+    problems.extend(_line_problems(settings))
     if problems:
         raise ValueError("zT figure settings:\n  " + "\n  ".join(problems))
+
+
+def _is_numbers(value, length=None):
+    return (
+        isinstance(value, (list, tuple)) and len(value) > 0
+        and (length is None or len(value) == length)
+        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value)
+    )
+
+
+def _line_problems(settings):
+    """What is wrong with the line figures' settings."""
+    problems = []
+    lines = settings["lines"]
+    if not lines["material_colours"]:
+        problems.append("lines.material_colours: give at least one colour")
+    if lines["legend"] not in ("top", "inside"):
+        problems.append("lines.legend: top or inside")
+    for carrier, style in (lines["carrier_lines"] or {}).items():
+        if style not in LINE_STYLES:
+            problems.append(f"lines.carrier_lines.{carrier}: one of {', '.join(LINE_STYLES)}")
+    sections = (
+        ("electrical_vs_n", ELECTRICAL_QUANTITIES),
+        ("electrical_vs_t", ELECTRICAL_QUANTITIES),
+        ("lattice_thermal", LATTICE_QUANTITIES),
+    )
+    for name, allowed in sections:
+        section = settings[name]
+        quantities = section["quantities"]
+        if not quantities or any(q not in allowed for q in quantities):
+            problems.append(f"{name}.quantities: a list of {', '.join(allowed)}")
+        for q in section.get("log_y") or []:
+            if q not in allowed:
+                problems.append(f"{name}.log_y: {q} is not one of {', '.join(allowed)}")
+        for q, limit in (section.get("limits") or {}).items():
+            if q not in allowed:
+                problems.append(f"{name}.limits: {q} is not one of {', '.join(allowed)}")
+            elif limit is not None and not (_is_numbers(limit, 2) and limit[0] < limit[1]):
+                problems.append(f"{name}.limits.{q}: [min, max] or null")
+        if "direction" in section and section["direction"] not in COMPONENTS:
+            problems.append(f"{name}.direction: one of {', '.join(COMPONENTS)}")
+        if "columns" in section and not (
+            isinstance(section["columns"], int) and section["columns"] >= 1
+        ):
+            problems.append(f"{name}.columns: a whole number of at least 1")
+        for key in ("temperature_range", "concentration_range"):
+            value = section.get(key)
+            if value is not None and not (_is_numbers(value, 2) and 0 <= value[0] < value[1]):
+                problems.append(f"{name}.{key}: [min, max] or null")
+        if section.get("width") is not None:
+            try:
+                figure_width_mm({**settings["figure"], "width": section["width"]})
+            except ValueError as exc:
+                problems.append(f"{name}.{exc}")
+        if not (isinstance(section["panel_aspect"], (int, float)) and section["panel_aspect"] > 0):
+            problems.append(f"{name}.panel_aspect: a number above 0")
+    if not isinstance(settings["electrical_vs_n"]["temperature"], (int, float)):
+        problems.append("electrical_vs_n.temperature: a temperature in K")
+    concentration = settings["electrical_vs_t"]["concentration"]
+    if not (isinstance(concentration, (int, float)) and concentration > 0):
+        problems.append("electrical_vs_t.concentration: a concentration in cm^-3")
+    components = settings["lattice_thermal"]["components"]
+    if not components or any(c not in COMPONENTS for c in components):
+        problems.append(f"lattice_thermal.components: a list of {', '.join(COMPONENTS)}")
+    return problems
 
 
 _EXPONENT = re.compile(r"^[-+]?(\d+\.?\d*|\.\d+)[eE][-+]?\d+$")
@@ -270,7 +606,8 @@ def _numbers(value):
 
 
 def load_settings(path, need_materials=True, quiet=False):
-    """The settings in ``path`` over :data:`DEFAULTS`."""
+    """The settings in ``path`` over its style's defaults (:data:`DEFAULTS`
+    with the :data:`STYLES` entry over them)."""
     path = Path(path)
     data = _numbers(yaml.safe_load(path.read_text()) or {})
     if not isinstance(data, dict):
@@ -278,7 +615,9 @@ def load_settings(path, need_materials=True, quiet=False):
     unknown = sorted(set(data) - set(DEFAULTS))
     if unknown and not quiet:
         print(f"WARNING: {path.name}: unknown setting(s) ignored: {', '.join(unknown)}")
-    settings = _merge(DEFAULTS, data)
+    style = data.get("style", "gogophono")
+    # an unknown style is reported by validate(), with everything else
+    settings = _merge(style_defaults(style) if style in STYLES else DEFAULTS, data)
     validate(settings, need_materials)
     return settings
 
@@ -324,26 +663,89 @@ def describe_widths():
     return "\n".join(lines)
 
 
-def template_text(materials, name=SETTINGS_FILE, kappa_lattice="rta"):
-    """A commented settings file listing ``materials`` (path, label) pairs."""
+def _yaml_value(value):
+    """One value as YAML text, lists and mappings in flow style."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        # 1.0e+20, not 1e+20: YAML 1.1 readers (PyYAML) take the latter as text
+        text = repr(value)
+        if "e" in text and "." not in text.split("e")[0]:
+            mantissa, exponent = text.split("e")
+            text = f"{mantissa}.0e{exponent}"
+        return text
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_yaml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{k}: {_yaml_value(v)}" for k, v in value.items()) + "}"
+    return _yaml_str(str(value))
+
+
+def _nested(values, dotted):
+    for key in dotted.split("."):
+        values = values[key]
+    return values
+
+
+_COMMENT_COLUMN = 28
+_LONG_VALUE = 48
+
+
+def template_text(materials, name=SETTINGS_FILE, kappa_lattice="rta", style="gogophono",
+                  values=None):
+    """A commented settings file listing ``materials`` (path, label) pairs,
+    with every setting at ``style``'s default (or taken from ``values``, a
+    full settings dict)."""
+    if values is None:
+        values = style_defaults(style)
+        values["style"] = style
+        values["kappa_lattice"] = kappa_lattice
     if materials:
         entries = "\n".join(
             f"  - path: {path}\n    label: {_yaml_str(label)}" for path, label in materials
         )
     else:
         entries = "  - path: MyStructure       # a structure folder\n    label: My material"
-    return TEMPLATE.format(
-        name=name,
-        materials=entries,
-        journals=" | ".join(JOURNAL_WIDTHS_MM),
-        formats=" | ".join(FORMATS),
-        cmap=DEFAULT_CMAP,
-        kappa=kappa_lattice,
-    )
+    placeholders = {
+        "{journals}": " | ".join(JOURNAL_WIDTHS_MM),
+        "{formats}": " | ".join(FORMATS),
+        "{cmap_comment}": "any matplotlib name: viridis, magma, cividis, Blues, ... or "
+                          + DEFAULT_CMAP,
+    }
+    lines = [TEMPLATE_HEADER.format(name=name, materials=entries).rstrip("\n")]
+    for key, comment in TEMPLATE_ROWS:
+        if key == "":
+            lines.append("")
+        elif key == "#":
+            lines.append(f"# {comment}")
+        elif key == "[":
+            lines.append(f"{comment}:")
+        else:
+            depth = key.count(".")
+            text = f"{'  ' * depth}{key.rsplit('.', 1)[-1]}: {_yaml_value(_nested(values, key))}"
+            if not comment:
+                lines.append(text)
+                continue
+            for placeholder, filled in placeholders.items():
+                comment = comment.replace(placeholder, filled)
+            first, *rest = comment.split("\n")
+            if len(text) + 2 > _LONG_VALUE:
+                # a long value: its comment goes above it
+                lines.extend(f"{'  ' * depth}# {part}" for part in (first, *rest))
+                lines.append(text)
+                continue
+            column = max(_COMMENT_COLUMN, len(text) + 2)
+            lines.append(f"{text.ljust(column)}# {first}")
+            lines.extend(f"{' ' * column}# {more}" for more in rest)
+    return "\n".join(lines) + "\n"
 
 
 def _yaml_str(text):
-    return yaml.safe_dump(text, default_style=None).strip().removesuffix("...").strip()
+    return yaml.safe_dump(text, default_style=None, width=1000).strip().removesuffix("...").strip()
 
 
 def discover_materials(parent_dir):
@@ -363,14 +765,15 @@ def discover_materials(parent_dir):
     return found
 
 
-def write_template(parent_dir, path=None, overwrite=False, kappa_lattice="rta"):
+def write_template(parent_dir, path=None, overwrite=False, kappa_lattice="rta",
+                   style="gogophono"):
     """Write a settings file for the structures under ``parent_dir``; returns
     its path (an existing file is kept unless ``overwrite``)."""
     path = Path(path) if path else Path(parent_dir) / SETTINGS_FILE
     if path.exists() and not overwrite:
         return path
     materials = discover_materials(parent_dir)
-    path.write_text(template_text(materials, path.name, kappa_lattice))
+    path.write_text(template_text(materials, path.name, kappa_lattice, style))
     return path
 
 
@@ -514,8 +917,15 @@ def _rc(settings):
 
 
 def _levels(settings, data_max):
+    """The band edges (bands fill), or the scale's two ends (smooth fill)."""
     colour = settings["colour"]
     levels = colour["levels"]
+    if colour["fill"] == "smooth":
+        low = float(colour["zt_min"])
+        high = colour["zt_max"]
+        if high is None:
+            high = data_max if data_max is not None and data_max > low else low + 1.0
+        return np.array([low, float(high)])
     if isinstance(levels, (list, tuple)):
         levels = np.array(sorted(float(v) for v in levels))
         if len(levels) < 2:
@@ -682,8 +1092,12 @@ def draw(settings, base_dir, data=None):
                 first = axes[0, 0] if (r or c) else None
                 axes[r, c] = fig.add_subplot(gs[r + 1, c], sharex=first, sharey=first)
         cax = fig.add_subplot(gs[0, :], label="<colorbar>")
-        pad = 1.0 * em / MM_PER_INCH
-        fig.get_layout_engine().set(w_pad=pad, h_pad=pad, wspace=0.04, hspace=0.04)
+        # padding round labels and the gap between panels in mm, so they stay
+        # the same however large the figure is
+        pad = 0.6 * em / MM_PER_INCH
+        fig.get_layout_engine().set(
+            w_pad=pad, h_pad=pad, wspace=2.0 * em / width_mm, hspace=1.2 * em / height_mm
+        )
         panel_mm = (width_mm - 8 * em) / ncols
         mappable = None
         order = _panel_order(settings)
@@ -704,24 +1118,9 @@ def draw(settings, base_dir, data=None):
                 temps, logs, values = grid
                 X, Y, Z = (temps, logs, values) if temperature_on_x else (logs, temps, values.T)
                 if Z.shape[0] >= 2 and Z.shape[1] >= 2:
-                    cs = ax.contourf(X, Y, Z, levels=levels, cmap=cmap, norm=norm, extend=extend)
-                    # bands drawn edge to edge, so PDF viewers show no white seams
-                    cs.set_edgecolor("face")
-                    cs.set_linewidth(0.05)
-                    mappable = cs
+                    mappable = _fill(ax, X, Y, Z, settings, levels, cmap, norm, extend)
                     if notes["contour_lines"]:
-                        line_values = _tick_values(settings, levels)
-                        inside = [v for v in line_values if levels[0] < v < np.nanmax(Z)]
-                        if inside:
-                            lines = ax.contour(
-                                X, Y, Z, levels=inside, colors="black",
-                                linewidths=0.3, alpha=0.45,
-                            )
-                            if notes["line_labels"]:
-                                ax.clabel(
-                                    lines, fmt=lambda v: f"{v:g}",
-                                    fontsize=max(fig_cfg["font_size"] - 1, 5), inline=True,
-                                )
+                        _contours(ax, X, Y, Z, settings, levels, fig_cfg)
                     _mark_max(ax, temps, logs, values, settings, xlim, ylim)
                 else:
                     _missing(ax, "too few points to contour", fig_cfg)
@@ -737,23 +1136,19 @@ def draw(settings, base_dir, data=None):
                         axes_cfg[f"{settings['x_axis']}_ticks"], panel_mm / em)
             other = "concentration" if temperature_on_x else "temperature"
             _style_axis(ax.yaxis, other, settings, axes_cfg[f"{other}_ticks"])
-            ax.tick_params(which="both", top=False, right=False)
+            mirror = bool(fig_cfg["mirror_ticks"])
+            ax.tick_params(which="both", top=mirror, right=mirror)
 
             # the panel letter, and with 'inside' labels the material and
-            # carrier after it, in one box in the top-left corner
+            # carrier after it, in one box in the chosen corner
             parts = []
             if notes["panel_labels"]:
-                letter = notes["panel_label_format"].format(_letter(k))
-                parts.append(r"$\mathbf{" + letter.replace(" ", r"\ ") + "}$"
-                             if "$" not in letter else letter)
+                parts.append(panel_letter(settings, k))
             if notes["material_labels"] == "inside":
-                parts.append(f"{label}, {_carrier_label(settings, carrier)}")
+                parts.append(notes["label_format"].format(
+                    material=label, carrier=_carrier_label(settings, carrier)))
             if parts:
-                ax.text(
-                    0.03, 0.96, " ".join(parts), transform=ax.transAxes, ha="left",
-                    va="top", fontsize=fig_cfg["font_size"], zorder=7,
-                    bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.85),
-                )
+                corner_label(ax, " ".join(parts), settings, notes["label_position"])
 
         if notes["material_labels"] != "inside":
             _headers(axes, settings, layout_rows, em)
@@ -767,14 +1162,113 @@ def draw(settings, base_dir, data=None):
 
         if mappable is None:
             raise ValueError("no panel has enough points to contour")
-        cbar = fig.colorbar(mappable, cax=cax, orientation="horizontal")
-        cax.xaxis.set_ticks_position("top")
-        cax.xaxis.set_label_position("top")
-        cbar.set_label(settings["colour"]["colorbar_label"], fontsize=fig_cfg["font_size"])
+        colour = settings["colour"]
+        cbar = fig.colorbar(mappable, cax=cax, orientation="horizontal", extend=extend)
+        cax.xaxis.set_ticks_position(colour["colorbar_ticks_position"])
+        if colour["colorbar_label_position"] == "left":
+            # beside the bar and upright, so a thin bar never squeezes it
+            cax.set_ylabel(
+                colour["colorbar_label"], fontsize=fig_cfg["font_size"], rotation=0,
+                ha="right", va="center", labelpad=3,
+            )
+        else:
+            cax.xaxis.set_label_position("top")
+            cbar.set_label(colour["colorbar_label"], fontsize=fig_cfg["font_size"])
         cbar.set_ticks(_tick_values(settings, levels))
-        cbar.ax.tick_params(length=2, width=fig_cfg["line_width"])
+        cbar.ax.tick_params(length=2, width=fig_cfg["line_width"],
+                            direction=fig_cfg["tick_direction"])
         cbar.outline.set_linewidth(fig_cfg["line_width"])
+        _hold_colorbar_thickness(fig, gs, cax, axes[0, 0], thickness, nrows, height_mm)
     return fig
+
+
+def _hold_colorbar_thickness(fig, gs, cax, panel, thickness_mm, nrows, height_mm):
+    """Make the colour bar ``thickness_mm`` thick, whatever the rows, columns
+    and labels: lay the figure out, measure a panel, set the bar's share of the
+    height from it and lay out again (twice, as the margins move a little)."""
+    for _ in range(2):
+        fig.draw_without_rendering()
+        panel_mm = panel.get_position().height * height_mm
+        bar_mm = cax.get_position().height * height_mm
+        if panel_mm <= 0 or abs(bar_mm - thickness_mm) < 0.05:
+            return
+        gs.set_height_ratios([thickness_mm / panel_mm] + [1] * nrows)
+
+
+def _fill(ax, X, Y, Z, settings, levels, cmap, norm, extend):
+    """Colour a panel: filled bands, or smooth (Gouraud) shading between the
+    points. Returns the mappable for the colour bar."""
+    if settings["colour"]["fill"] == "smooth":
+        # cells touching a missing point are left out (the hatch shows)
+        mesh = ax.pcolormesh(X, Y, Z, cmap=cmap, norm=norm, shading="gouraud",
+                             rasterized=False)
+        return mesh
+    cs = ax.contourf(X, Y, Z, levels=levels, cmap=cmap, norm=norm, extend=extend)
+    # bands drawn edge to edge, so PDF viewers show no white seams
+    cs.set_edgecolor("face")
+    cs.set_linewidth(0.05)
+    return cs
+
+
+def contour_values(settings, levels):
+    """The zT values of the contour lines (before trimming to each panel)."""
+    from matplotlib.ticker import MaxNLocator
+
+    spec = settings["annotations"]["contour_levels"]
+    if isinstance(spec, (list, tuple)):
+        return sorted(float(v) for v in spec)
+    if spec == "auto":
+        values = MaxNLocator(nbins=7, steps=[1, 2, 2.5, 5, 10]).tick_values(levels[0], levels[-1])
+        return [float(v) for v in values]
+    return _tick_values(settings, levels)
+
+
+def _contours(ax, X, Y, Z, settings, levels, fig_cfg):
+    notes = settings["annotations"]
+    top = np.nanmax(Z)
+    inside = [v for v in contour_values(settings, levels) if levels[0] < v < top]
+    if not inside:
+        return
+    lines = ax.contour(
+        X, Y, Z, levels=inside, colors=notes["contour_colour"],
+        linewidths=notes["contour_width"], alpha=notes["contour_opacity"],
+    )
+    if notes["line_labels"]:
+        ax.clabel(
+            lines, fmt=lambda v: f"{v:g}", inline=True,
+            fontsize=max(fig_cfg["font_size"] - 1, 5),
+        )
+
+
+_CORNER_XY = {
+    "upper left": (0.03, 0.96, "left", "top"),
+    "upper right": (0.97, 0.96, "right", "top"),
+    "lower left": (0.03, 0.04, "left", "bottom"),
+    "lower right": (0.97, 0.04, "right", "bottom"),
+}
+
+
+def panel_letter(settings, k):
+    """The k-th panel letter, formatted (bold unless switched off)."""
+    notes = settings["annotations"]
+    letter = notes["panel_label_format"].format(_letter(k))
+    if notes["bold_letters"] and "$" not in letter:
+        return r"$\mathbf{" + letter.replace(" ", r"\ ") + "}$"
+    return letter
+
+
+def corner_label(ax, text, settings, corner):
+    """A label in a box in one corner of a panel."""
+    x, y, ha, va = _CORNER_XY[corner]
+    notes = settings["annotations"]
+    fig_cfg = settings["figure"]
+    if notes["label_frame"]:
+        box = dict(boxstyle="square,pad=0.3", fc="white", ec="black",
+                   lw=fig_cfg["line_width"], alpha=0.85)
+    else:
+        box = dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.85)
+    ax.text(x, y, text, transform=ax.transAxes, ha=ha, va=va,
+            fontsize=fig_cfg["font_size"], zorder=7, bbox=box)
 
 
 def _tick_values(settings, levels):
@@ -824,10 +1318,11 @@ def _headers(axes, settings, layout_rows, em):
             )
 
 
-def save(fig, settings, base_dir):
-    """Write the figure in every format asked for; returns the paths."""
+def save(fig, settings, base_dir, output=None):
+    """Write the figure in every format asked for; returns the paths.
+    ``output`` (a stem relative to ``base_dir``) defaults to figure.output."""
     fig_cfg = settings["figure"]
-    stem = Path(fig_cfg["output"])
+    stem = Path(output or fig_cfg["output"])
     if not stem.is_absolute():
         stem = Path(base_dir) / stem
     stem.parent.mkdir(parents=True, exist_ok=True)
@@ -843,10 +1338,39 @@ def save(fig, settings, base_dir):
     return paths
 
 
-def plot_from_file(path, overrides=None):
-    """Load ``path``, apply ``overrides`` (a settings dict), draw and save.
+def output_of(name, settings):
+    """The file stem a figure is saved to."""
+    return settings["figure"]["output"] if name == "zt" else settings[name]["output"]
 
-    Returns the written paths.
+
+def draw_named(name, settings, base_dir, cache=None):
+    """Draw one of :data:`FIGURES`; ``cache`` shares the zT rows between them
+    (so each material's zt.csv is written once per draw)."""
+    from gogophono.transport import line_plots
+
+    cache = {} if cache is None else cache
+    if name == "zt":
+        data = {}
+        for i, material in enumerate(settings["materials"]):
+            if ("zt", i) not in cache:
+                cache[("zt", i)] = material_rows(material, settings, base_dir)
+            data[i] = cache[("zt", i)]
+        return draw(settings, base_dir, data)
+    if name == "electrical_vs_n":
+        return line_plots.draw_electrical(settings, base_dir, "n", cache)
+    if name == "electrical_vs_t":
+        return line_plots.draw_electrical(settings, base_dir, "t", cache)
+    if name == "lattice_thermal":
+        return line_plots.draw_lattice(settings, base_dir, cache)
+    raise ValueError(f"unknown figure '{name}' - one of {', '.join(FIGURES)}")
+
+
+def plot_from_file(path, overrides=None, figures=None):
+    """Load ``path``, apply ``overrides`` (a settings dict), draw and save
+    each figure in ``figures`` (default: the file's ``figures`` list).
+
+    A figure that cannot be drawn is reported and the rest still are; a
+    ValueError is raised only when none could be. Returns the written paths.
     """
     import matplotlib
     import matplotlib.pyplot as plt
@@ -855,21 +1379,38 @@ def plot_from_file(path, overrides=None):
     path = Path(path)
     settings = _merge(load_settings(path), overrides or {})
     validate(settings)
-    # text is laid out again when saved, so the fonts must still be set then
-    with plt.rc_context(_rc(settings)):
-        fig = draw(settings, path.parent)
-        try:
-            paths = save(fig, settings, path.parent)
-        finally:
-            plt.close(fig)
-    width = figure_width_mm(settings["figure"])
-    print(
-        f"zT figure ({width:g} mm wide, {settings['layout']}, {settings['direction']} zT) "
-        "written to:"
-    )
-    for p in paths:
-        print(f"  {p}")
-    return paths
+    names = list(figures or settings["figures"])
+    unknown = [n for n in names if n not in FIGURES]
+    if unknown:
+        raise ValueError(f"unknown figure(s) {', '.join(unknown)} - one of {', '.join(FIGURES)}")
+    cache, written, errors = {}, [], []
+    for name in names:
+        # text is laid out again when saved, so the fonts must still be set then
+        with plt.rc_context(_rc(settings)):
+            try:
+                fig = draw_named(name, settings, path.parent, cache)
+            except ValueError as exc:
+                errors.append(f"{name}: {exc}" if not str(exc).startswith(name) else str(exc))
+                continue
+            try:
+                paths = save(fig, settings, path.parent, output_of(name, settings))
+            finally:
+                plt.close(fig)
+        written.extend(paths)
+        if name == "zt":
+            width = figure_width_mm(settings["figure"])
+            what = (f"zT figure ({width:g} mm wide, {settings['layout']}, "
+                    f"{settings['direction']} zT, {settings['style']} style)")
+        else:
+            what = f"{name} figure ({FIGURE_NAMES[name]})"
+        print(f"{what} written to:")
+        for p in paths:
+            print(f"  {p}")
+    if errors and not written:
+        raise ValueError("\n".join(errors))
+    for error in errors:
+        print(f"ERROR: {error}")
+    return written
 
 
 # ---------------------------------------------------------------------------
@@ -886,7 +1427,8 @@ def _parse_width(text):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="gogophono-zt",
-        description="Draw zT contour figures from gogophono's AMSET and phono3py results.",
+        description="Draw zT contour and transport figures from gogophono's AMSET and "
+                    "phono3py results.",
         epilog=describe_widths(),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -903,7 +1445,13 @@ def main(argv=None):
     parser.add_argument("--direction", choices=zt.DIRECTIONS)
     parser.add_argument("--format", dest="formats", action="append", choices=FORMATS,
                         help="output format (repeat for several)")
-    parser.add_argument("--output", help="output file name without extension")
+    parser.add_argument("--output", help="zT figure file name without extension")
+    parser.add_argument("--figure", dest="figures", action="append",
+                        choices=(*FIGURES, "all"),
+                        help="draw only this figure (repeat for several; default: the "
+                             "file's 'figures' list)")
+    parser.add_argument("--style", choices=tuple(STYLES),
+                        help="with --init: the style the new file starts from")
     args = parser.parse_args(argv)
 
     if args.init:
@@ -912,7 +1460,8 @@ def main(argv=None):
             parser.error(f"{parent} is not a folder")
         target = parent / SETTINGS_FILE if args.settings == SETTINGS_FILE else Path(args.settings)
         existed = target.exists()
-        path = write_template(parent, target, overwrite=args.force)
+        path = write_template(parent, target, overwrite=args.force,
+                              style=args.style or "gogophono")
         if existed and not args.force:
             print(f"{path} already exists - left as it is (--force to overwrite).")
         else:
@@ -938,8 +1487,11 @@ def main(argv=None):
         parser.error(
             f"{settings_path} not found - write one with: gogophono-zt --init <parent dir>"
         )
+    figures = args.figures
+    if figures and "all" in figures:
+        figures = list(FIGURES)
     try:
-        plot_from_file(settings_path, overrides)
+        plot_from_file(settings_path, overrides, figures)
     except ValueError as exc:
         print(f"ERROR: {exc}")
         return 1

@@ -1,4 +1,5 @@
-"""The zT figure menu: every setting of the contour figure, from the menus.
+"""The zT figure menu: every setting of the contour figure and of the
+transport line figures (electrical properties, kappa_L), from the menus.
 
 The menu edits the same zt_plot.yaml that ``gogophono-zt`` draws, so a figure
 set up here redraws identically from the command line, and a file edited by
@@ -69,6 +70,12 @@ def _flow(values):
     return seq
 
 
+def _flow_map(values):
+    mapping = CommentedMap(values)
+    mapping.fa.set_flow_style()
+    return mapping
+
+
 class Settings:
     """A zt_plot.yaml open for editing: its round-trip data and its path."""
 
@@ -101,7 +108,21 @@ class Settings:
             node = node[key]
         if isinstance(value, list) and all(not isinstance(v, dict) for v in value):
             value = _flow(value)
+        elif isinstance(value, dict) and not isinstance(value, CommentedMap):
+            value = _flow_map(value)
         node[keys[-1]] = value
+        return self._save(before)
+
+    def unset(self, keys):
+        """Remove one setting (its default is then used); returns an error or None."""
+        before = self.path.read_text()
+        node = self.data
+        for key in keys[:-1]:
+            node = node.get(key)
+            if not isinstance(node, dict):
+                return None
+        if keys[-1] in node:
+            del node[keys[-1]]
         return self._save(before)
 
     def set_materials(self, materials):
@@ -128,13 +149,18 @@ class Settings:
             return str(exc)
         return None
 
-    def reset_style(self):
-        """Every setting back to its default, except the materials."""
+    def reset_style(self, style=None):
+        """Every look setting back to ``style``'s default (the file's own style
+        when None). What the figures show is kept: the materials, the figures
+        drawn, the carriers, the zT direction and kappa_L (STYLE_KEEPS)."""
         before = self.path.read_text()
-        materials = self.data.get("materials", [])
-        text = zt_plot.template_text([], self.path.name)
+        current = self.merged()
+        style = style or current["style"]
+        keep = {k: self.data[k] for k in zt_plot.STYLE_KEEPS if k in self.data}
+        text = zt_plot.template_text([], self.path.name, current["kappa_lattice"], style)
         self.data = _yaml().load(text)
-        self.data["materials"] = materials
+        for key, value in keep.items():
+            self.data[key] = value
         return self._save(before)
 
 
@@ -257,7 +283,8 @@ def _size_summary(s):
 def _colour_summary(s):
     c = s["colour"]
     levels = c["levels"] if isinstance(c["levels"], int) else f"{len(c['levels'])} values"
-    return f"{c['cmap']}, {_show(c['zt_min'])} to {_show(c['zt_max'])}, {levels} bands"
+    fill = "smooth" if c["fill"] == "smooth" else f"{levels} bands"
+    return f"{c['cmap']}, {_show(c['zt_min'])} to {_show(c['zt_max'])}, {fill}"
 
 
 def _font_summary(s):
@@ -287,8 +314,7 @@ def _notes_summary(s):
         bits.append(n["panel_label_format"].format("a"))
     if n["mark_max"]:
         bits.append("max star")
-    if n["contour_lines"]:
-        bits.append("contour lines")
+    bits.append(n["label_position"])
     return ", ".join(bits)
 
 
@@ -552,10 +578,16 @@ def _fonts(settings):
     _apply(settings, ["figure", "tick_direction"],
            _choose("Ticks", [("out", "outside the panels"), ("in", "inside the panels")],
                    fig["tick_direction"]))
+    _apply(settings, ["figure", "mirror_ticks"],
+           _ask_bool("Ticks on the top and right edges too", fig["mirror_ticks"]))
 
 
 def _colour(settings):
     c = settings.merged()["colour"]
+    _apply(settings, ["colour", "fill"], _choose("Fill", [
+        ("bands", "filled bands between zT levels"),
+        ("smooth", "smooth shading between the calculated points (group style)"),
+    ], c["fill"]))
     options = list(CMAP_SUGGESTIONS)
     if c["cmap"] not in [o[0] for o in options]:
         options.append((c["cmap"], "current"))
@@ -574,18 +606,25 @@ def _colour(settings):
            _ask_number("Top of the scale (auto: the largest zT)", c["zt_max"], float,
                        allow_auto=True))
     levels = c["levels"]
-    answer = ask(
-        f"Bands: a number, or the zT values between them [{_show(levels)}]: "
-    ).strip()
-    if answer:
-        try:
-            values = [float(v) for v in answer.replace(",", " ").split()]
-            levels = int(values[0]) if len(values) == 1 else values
-        except ValueError:
-            print("ERROR: enter a number or a list of numbers.")
-        _apply(settings, ["colour", "levels"], levels)
+    if settings.get("colour", "fill") == "bands":
+        answer = ask(
+            f"Bands: a number, or the zT values between them [{_show(levels)}]: "
+        ).strip()
+        if answer:
+            try:
+                values = [float(v) for v in answer.replace(",", " ").split()]
+                levels = int(values[0]) if len(values) == 1 else values
+            except ValueError:
+                print("ERROR: enter a number or a list of numbers.")
+            _apply(settings, ["colour", "levels"], levels)
     _apply(settings, ["colour", "colorbar_ticks"],
            _ask_list("Colour bar ticks", c["colorbar_ticks"]))
+    _apply(settings, ["colour", "colorbar_ticks_position"], _choose("Colour bar tick labels", [
+        ("top", "above the bar"), ("bottom", "below the bar, between it and the panels"),
+    ], c["colorbar_ticks_position"]))
+    _apply(settings, ["colour", "colorbar_label_position"], _choose("Colour bar label", [
+        ("top", "above the bar"), ("left", "beside it on the left, upright"),
+    ], c["colorbar_label_position"]))
     _apply(settings, ["colour", "colorbar_label"],
            _ask_text("Colour bar label", c["colorbar_label"]))
     _apply(settings, ["colour", "colorbar_thickness_mm"],
@@ -617,6 +656,18 @@ def _annotations(settings):
         ("inside", "in each panel, after its letter"),
         ("none", "no material labels"),
     ], n["material_labels"]))
+    if settings.get("annotations", "material_labels") == "inside":
+        print("\n {material} and {carrier} are filled in, e.g. '{carrier} {material}'"
+              " gives 'p-type SnSe'.")
+        fmt = _ask_text("Inside label", n["label_format"])
+        if "{material}" not in fmt and "{carrier}" not in fmt:
+            print("NOTE: the label names neither {material} nor {carrier}.")
+        _apply(settings, ["annotations", "label_format"], fmt)
+    _apply(settings, ["annotations", "label_position"], _choose(
+        "Corner for the letter / label (zT figure; the line figures pick the emptiest)",
+        [(c, "") for c in zt_plot.CORNERS], n["label_position"]))
+    _apply(settings, ["annotations", "label_frame"],
+           _ask_bool("Black frame round the labels", n["label_frame"]))
     if _apply(settings, ["annotations", "panel_labels"],
               _ask_bool("Panel letters", n["panel_labels"])) and \
             settings.get("annotations", "panel_labels"):
@@ -628,11 +679,8 @@ def _annotations(settings):
         _apply(settings, ["annotations", "panel_label_order"], _choose("Lettering order", [
             ("row", "across, then down"), ("column", "down, then across"),
         ], n["panel_label_order"]))
-    _apply(settings, ["annotations", "contour_lines"],
-           _ask_bool("Contour lines at the colour bar ticks", n["contour_lines"]))
-    if settings.get("annotations", "contour_lines"):
-        _apply(settings, ["annotations", "line_labels"],
-               _ask_bool("Values on the contour lines", n["line_labels"]))
+        _apply(settings, ["annotations", "bold_letters"],
+               _ask_bool("Bold letters", n["bold_letters"]))
     _apply(settings, ["annotations", "mark_max"],
            _ask_bool("Star at each panel's largest zT", n["mark_max"]))
     _apply(settings, ["annotations", "max_value"],
@@ -643,6 +691,244 @@ def _annotations(settings):
             decimals = int(n["max_format"][3:-2])
         decimals = _ask_number("Decimal places", decimals, int, low=0)
         _apply(settings, ["annotations", "max_format"], f"{{:.{decimals}f}}")
+
+
+def _contours(settings):
+    n = settings.merged()["annotations"]
+    if not _apply(settings, ["annotations", "contour_lines"],
+                  _ask_bool("Contour lines (lines of equal zT)", n["contour_lines"])):
+        return
+    if not settings.get("annotations", "contour_lines"):
+        return
+    levels = n["contour_levels"]
+    current = levels if levels in ("ticks", "auto") else "list"
+    choice = _choose("At", [
+        ("ticks", "the colour bar ticks"),
+        ("auto", "a few round values inside the data (group style)"),
+        ("list", "zT values you give"),
+    ], current)
+    if choice == "list":
+        values = _ask_list("zT values", levels if isinstance(levels, list) else None,
+                           allow_auto=False)
+        choice = values or levels
+    _apply(settings, ["annotations", "contour_levels"], choice)
+    colour = _ask_text("Colour (a name such as red or black, or #rrggbb)", n["contour_colour"])
+    try:
+        from matplotlib.colors import to_rgba
+
+        to_rgba(colour)
+        _apply(settings, ["annotations", "contour_colour"], colour)
+    except ValueError:
+        print(f"ERROR: '{colour}' is not a colour - kept {n['contour_colour']}.")
+    _apply(settings, ["annotations", "contour_width"],
+           _ask_number("Line width in pt", n["contour_width"], float, low=0.05))
+    opacity = _ask_number("Opacity, 0-1", n["contour_opacity"], float, low=0.05)
+    _apply(settings, ["annotations", "contour_opacity"], min(opacity, 1.0))
+    _apply(settings, ["annotations", "line_labels"],
+           _ask_bool("Values written on the lines", n["line_labels"]))
+
+
+def _style(settings):
+    s = settings.merged()
+    options = [(name, zt_plot.STYLE_NAMES[name]) for name in zt_plot.STYLES]
+    style = _choose("Style", options, s["style"])
+    print(
+        "\n This rewrites every look setting (fonts, colours, labels, lines) to the\n"
+        f" {style} style's values. Kept: {', '.join(zt_plot.STYLE_KEEPS)}."
+    )
+    if ask("Go ahead? (y/n): ").strip().lower() != "y":
+        return
+    error = settings.reset_style(style)
+    if error:
+        print(f"\nNot changed - {error}")
+        return
+    after = settings.merged()
+    print(f"Now in the {style} style.")
+    preset = zt_plot.style_defaults(style)["carriers"]
+    if after["carriers"] != preset:
+        print(f"NOTE: carriers kept as {', '.join(after['carriers'])} "
+              f"(the {style} style starts from {', '.join(preset)}; option 3 changes it).")
+
+
+def _figures(settings):
+    s = settings.merged()
+    print("\n Figures drawn by 'd' and by gogophono-zt:")
+    for n, name in enumerate(zt_plot.FIGURES, 1):
+        mark = "*" if name in s["figures"] else " "
+        print(f" {mark}{n}. {name:<17} {zt_plot.FIGURE_NAMES[name]}")
+    answer = ask("Numbers to draw, e.g. 1 2 4 ('all') [Enter keeps]: ").strip().lower()
+    if not answer:
+        return
+    if answer == "all":
+        chosen = list(zt_plot.FIGURES)
+    else:
+        try:
+            picks = [int(v) for v in answer.replace(",", " ").split()]
+            chosen = [zt_plot.FIGURES[i - 1] for i in sorted(set(picks)) if i >= 1]
+        except (ValueError, IndexError):
+            print("ERROR: enter numbers from the list.")
+            return
+    _apply(settings, ["figures"], chosen or s["figures"])
+
+
+def _quantities(prompt, allowed, current):
+    print(f"\n {prompt} - from: {', '.join(allowed)}")
+    answer = ask(f"In order, space separated [{', '.join(current)}]: ").strip()
+    if not answer:
+        return current
+    chosen = answer.replace(",", " ").split()
+    bad = [q for q in chosen if q not in allowed]
+    if bad:
+        print(f"ERROR: not one of the quantities: {', '.join(bad)}")
+        return current
+    return chosen
+
+
+def _limits(settings, name, quantities, current):
+    """Fixed y limits per quantity ('auto' clears one)."""
+    for q in quantities:
+        limit = (current or {}).get(q)
+        values = _ask_list(f"y range for {q}, min max", limit, length=2)
+        if values is None:
+            settings.unset([name, "limits", q])
+        elif values != limit:
+            if values[0] >= values[1]:
+                print("ERROR: min must be below max.")
+                continue
+            _apply(settings, [name, "limits", q], values)
+
+
+def _section_size(settings, name, sec):
+    width = sec["width"]
+    answer = ask(
+        f"Width: single, onehalf, double, a width in mm, or 'auto' for the zT figure's "
+        f"[{_show(width)}]: "
+    ).strip()
+    if answer:
+        value = None if answer.lower() in ("auto", "none", "null") else answer
+        if value is not None:
+            try:
+                value = float(value)
+            except ValueError:
+                value = value.lower()
+        _apply(settings, [name, "width"], value)
+    _apply(settings, [name, "panel_aspect"],
+           _ask_number("Panel height / width", sec["panel_aspect"], float, low=0.1))
+    _apply(settings, [name, "output"],
+           _ask_text(f"File name without extension (relative to {settings.base_dir})",
+                     sec["output"]))
+
+
+def _electrical(settings, name):
+    sec = settings.merged()[name]
+    if name == "electrical_vs_n":
+        _apply(settings, [name, "temperature"],
+               _ask_number("Temperature in K (the nearest calculated one is used)",
+                           sec["temperature"], float, low=0))
+        _apply(settings, [name, "concentration_range"],
+               _ask_list("Concentration range in cm^-3, min max", sec["concentration_range"],
+                         length=2))
+    else:
+        _apply(settings, [name, "concentration"],
+               _ask_number("Concentration in cm^-3, e.g. 1e20 (the nearest is used)",
+                           sec["concentration"], float, low=0))
+        _apply(settings, [name, "temperature_range"],
+               _ask_list("Temperature range in K, min max", sec["temperature_range"], length=2))
+    quantities = _quantities("Panels", zt_plot.ELECTRICAL_QUANTITIES, sec["quantities"])
+    _apply(settings, [name, "quantities"], quantities)
+    _apply(settings, [name, "direction"], _choose("Direction", [
+        ("iso", "the axis-averaged sigma, S and kappa_e"), ("xx", "along x"),
+        ("yy", "along y"), ("zz", "along z"),
+    ], sec["direction"]))
+    _apply(settings, [name, "columns"],
+           _ask_number("Panels per row", sec["columns"], int, low=1))
+    log = _ask_text("Quantities on a log scale, space separated ('none')",
+                    " ".join(sec["log_y"]) or "none")
+    log = [] if log.lower() == "none" else log.replace(",", " ").split()
+    _apply(settings, [name, "log_y"], log)
+    if _ask_bool("Set fixed y ranges", bool(sec["limits"])):
+        _limits(settings, name, settings.get(name, "quantities"), sec["limits"])
+    _section_size(settings, name, sec)
+
+
+def _lattice(settings):
+    name = "lattice_thermal"
+    sec = settings.merged()[name]
+    print("\n kappa_over_tau and tau come from the RTA run's CRTA analysis "
+          "(kappa_crta_vs_T.csv, written by the kappa_L export or on the first draw).")
+    _apply(settings, [name, "quantities"],
+           _quantities("Rows", zt_plot.LATTICE_QUANTITIES, sec["quantities"]))
+    _apply(settings, [name, "components"],
+           _quantities("Lines per panel", zt_plot.COMPONENTS, sec["components"]))
+    _apply(settings, [name, "temperature_range"],
+           _ask_list("Temperature range in K, min max", sec["temperature_range"], length=2))
+    if _ask_bool("Set fixed y ranges", bool(sec["limits"])):
+        _limits(settings, name, settings.get(name, "quantities"), sec["limits"])
+    _section_size(settings, name, sec)
+
+
+def _lines(settings):
+    lines = settings.merged()["lines"]
+    _apply(settings, ["lines", "width"],
+           _ask_number("Line width in pt", lines["width"], float, low=0.1))
+    answer = ask(
+        f"Material colours in order, space separated [{' '.join(lines['material_colours'])}]: "
+    ).strip()
+    if answer:
+        _apply_colours(settings, ["lines", "material_colours"], answer.split())
+    axis = dict(lines["axis_colours"])
+    answer = ask(
+        "Component colours xx yy zz iso "
+        f"[{' '.join(axis.get(c, 'black') for c in zt_plot.COMPONENTS)}]: "
+    ).strip()
+    if answer:
+        values = answer.split()
+        if len(values) != 4:
+            print("ERROR: give four colours.")
+        else:
+            _apply_colours(settings, ["lines", "axis_colours"],
+                           dict(zip(zt_plot.COMPONENTS, values)))
+    styles = dict(lines["carrier_lines"])
+    for carrier in ("n", "p"):
+        styles[carrier] = _choose(f"{carrier}-type lines", [
+            (s, "") for s in zt_plot.LINE_STYLES
+        ], styles.get(carrier, "solid"))
+    _apply(settings, ["lines", "carrier_lines"], styles)
+    _apply(settings, ["lines", "grid"], _ask_bool("Grid lines", lines["grid"]))
+    _apply(settings, ["lines", "legend"], _choose("Legend", [
+        ("top", "in a strip above the panels"),
+        ("inside", "inside the first panel, in its emptiest corner"),
+    ], lines["legend"]))
+    _apply(settings, ["lines", "legend_frame"],
+           _ask_bool("Black frame round the legend", lines["legend_frame"]))
+
+
+def _apply_colours(settings, keys, values):
+    from matplotlib.colors import to_rgba
+
+    listed = values.values() if isinstance(values, dict) else values
+    bad = []
+    for colour in listed:
+        try:
+            to_rgba(colour)
+        except ValueError:
+            bad.append(colour)
+    if bad:
+        print(f"ERROR: not colours: {', '.join(bad)}")
+        return
+    _apply(settings, keys, values)
+
+
+def _labels(settings):
+    s = settings.merged()
+    print("\n Axis labels of the line figures (matplotlib maths allowed). The temperature\n"
+          " and concentration labels are under option 11.")
+    for q, label in s["quantity_labels"].items():
+        _apply(settings, ["quantity_labels", q], _ask_text(f"{q}", label))
+    labels = dict(s["lines"]["component_labels"])
+    for c in zt_plot.COMPONENTS:
+        labels[c] = _ask_text(f"Legend entry for {c}", labels.get(c, c))
+    _apply(settings, ["lines", "component_labels"], labels)
 
 
 def _output(settings):
@@ -670,13 +956,27 @@ def _row(key, label, value=None):
         item(f"{key:>2}. {label:<30}[{value}]")
 
 
-def _draw(settings):
+def _draw(settings, figures=None):
     try:
-        zt_plot.plot_from_file(settings.path)
+        zt_plot.plot_from_file(settings.path, figures=figures)
         return True
     except ValueError as exc:
         print(f"ERROR: {exc}")
         return False
+
+
+def _draw_one(settings):
+    name = _choose("Draw which figure", [(f, zt_plot.FIGURE_NAMES[f]) for f in zt_plot.FIGURES],
+                   None)
+    if name:
+        _draw(settings, [name])
+
+
+def _line_summary(s, name):
+    sec = s[name]
+    where = (f"{sec['temperature']:g} K" if name == "electrical_vs_n"
+             else f"{sec['concentration']:.2g} cm^-3")
+    return f"at {where}: {', '.join(sec['quantities'])}"
 
 
 OPTIONS = {
@@ -691,6 +991,14 @@ OPTIONS = {
     "11": _axes,
     "12": _annotations,
     "13": _output,
+    "14": _contours,
+    "15": lambda s: _electrical(s, "electrical_vs_n"),
+    "16": lambda s: _electrical(s, "electrical_vs_t"),
+    "17": _lattice,
+    "18": _lines,
+    "19": _labels,
+    "s": _style,
+    "f": _figures,
 }
 
 
@@ -717,7 +1025,7 @@ def zt_figure_menu(target=None, draw_first=False, kappa_lattice=None):
             pause()
     while True:
         clear_screen()
-        menu_title("zT Figure")
+        menu_title("zT & Transport Figures")
         if settings is None:
             print("\n No settings open: choose 1 to open a batch or structure folder.")
             s = None
@@ -732,28 +1040,42 @@ def zt_figure_menu(target=None, draw_first=False, kappa_lattice=None):
         _row("1", "Open a batch folder, structure folder or zt_plot.yaml")
         if s is not None:
             _row("2", "Materials", _material_summary(s))
+            _row("f", "Figures drawn", ", ".join(s["figures"]))
+            _row("s", "Style", f"{s['style']} ({zt_plot.STYLE_NAMES[s['style']].split(':')[0]})")
             section("Data")
             _row("3", "Carrier types", ', '.join(s['carriers']))
             _row("4", "zT direction", s['direction'])
             _row("5", "Lattice thermal conductivity", s['kappa_lattice'])
-            section("Layout & size")
-            _row("6", "Layout", f"{s['layout']}, {s['x_axis']} on x")
+            section("Every figure")
             _row("7", "Width & journal", _size_summary(s))
+            _row("9", "Fonts & ticks", _font_summary(s))
+            _row("11", "Axes", _axes_summary(s))
+            _row("12", "Labels & markers", _notes_summary(s))
+            _row("13", "Output files", _output_summary(s))
+            section("zT contour figure")
+            _row("6", "Layout", f"{s['layout']}, {s['x_axis']} on x")
             fig = s["figure"]
             height = f"{fig['height_mm']:g} mm" if fig["height_mm"] else (
                 f"auto, panel aspect {fig['panel_aspect']:g}")
             _row("8", "Height", height)
-            section("Style")
-            _row("9", "Fonts", _font_summary(s))
             _row("10", "Colour scale", _colour_summary(s))
-            _row("11", "Axes", _axes_summary(s))
-            _row("12", "Labels & markers", _notes_summary(s))
-            _row("13", "Output files", _output_summary(s))
+            notes = s["annotations"]
+            contour = "off" if not notes["contour_lines"] else (
+                f"{notes['contour_colour']}, at {_show(notes['contour_levels'])}"
+                + (", labelled" if notes["line_labels"] else ""))
+            _row("14", "Contour lines", contour)
+            section("Line figures")
+            _row("15", "Electrical vs concentration", _line_summary(s, "electrical_vs_n"))
+            _row("16", "Electrical vs temperature", _line_summary(s, "electrical_vs_t"))
+            _row("17", "Lattice thermal conductivity", ", ".join(s["lattice_thermal"]["quantities"]))
+            _row("18", "Lines & legend", f"{s['lines']['width']:g} pt, legend {s['lines']['legend']}")
+            _row("19", "Axis labels & legend text")
             section("Draw")
-            _row("d", "Draw the figure (recomputes each material's zt.csv)")
+            _row("d", "Draw the figures (recomputes each material's zt.csv)")
+            _row("e", "Draw one figure")
             _row("a", "Redraw after every change", 'on' if auto else 'off')
             _row("v", "View the settings file")
-            _row("r", "Reset every setting except the materials to its default")
+            _row("r", "Reset the look to the style's defaults (materials and data kept)")
         item("\nq. Back")
         choice = menu_choice("\nChoose an option: ")
         with cancellable():
@@ -781,6 +1103,9 @@ def zt_figure_menu(target=None, draw_first=False, kappa_lattice=None):
             elif choice == "d":
                 _draw(settings)
                 changed = False
+            elif choice == "e":
+                _draw_one(settings)
+                changed = False
             elif choice == "a":
                 auto = not auto
                 print(f"Redraw after every change: {'on' if auto else 'off'}.")
@@ -790,7 +1115,7 @@ def zt_figure_menu(target=None, draw_first=False, kappa_lattice=None):
                 print(settings.path.read_text())
                 changed = False
             elif choice == "r":
-                answer = ask("Reset every setting except the materials? (y/n): ").strip()
+                answer = ask("Reset the look to the style's defaults? (y/n): ").strip()
                 if answer.lower() != "y":
                     continue
                 error = settings.reset_style()

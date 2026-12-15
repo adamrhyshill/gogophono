@@ -1825,6 +1825,105 @@ def _write_kappa_vs_temperature(kappa_path, csv_path, mode="rta"):
     return Path(csv_path)
 
 
+# The constant relaxation-time approximation (CRTA) analysis of kappa_L
+# (J. M. Skelton, J. Mater. Chem. C 9, 11772 (2021)): kappa = (kappa / tau^CRTA)
+# x tau^CRTA, where kappa / tau^CRTA is the harmonic part (heat capacities and
+# group velocities) and tau^CRTA a weighted-average phonon lifetime. Column names
+# match the group's CRTA.py output, so its scripts read this file unchanged.
+CRTA_CSV = "kappa_crta_vs_T.csv"
+_VOIGT = ("xx", "yy", "zz", "yz", "xz", "xy")
+CRTA_COLUMNS = (
+    ["T [K]"]
+    + [f"k_{c} [W/m.K]" for c in (*_VOIGT, "iso")]
+    + [f"(k/t)_{c} [W/m.K.ps]" for c in (*_VOIGT, "iso")]
+    + [f"(t^CRTA)_{c} [ps]" for c in (*_VOIGT, "iso")]
+)
+
+
+def crta_table(kappa_path):
+    """(temperatures, kappa, kappa/tau^CRTA, tau^CRTA) from an RTA kappa file.
+
+    kappa and kappa/tau^CRTA are (n_T, 6) in phono3py's Voigt order. With
+    tau = 1 / (4 pi gamma) ps for gamma in THz, each mode's share of kappa
+    divided by its lifetime sums to kappa / tau^CRTA; the normalisation of
+    mode_kappa cancels because it is scaled to the file's own kappa. Modes
+    with no linewidth (the acoustic modes at Gamma) carry no kappa and are
+    left out. tau^CRTA = kappa / (kappa / tau^CRTA), NaN where both are zero.
+    """
+    import h5py
+    import numpy as np
+
+    with h5py.File(kappa_path, "r") as handle:
+        for name in ("mode_kappa", "gamma", "kappa", "temperature"):
+            if name not in handle:
+                raise KeyError(f"{Path(kappa_path).name} has no '{name}' (an RTA file is needed)")
+        temps = np.array(handle["temperature"][:], dtype=float)
+        kappa = np.array(handle["kappa"][:], dtype=float)
+        over_tau = np.zeros_like(kappa)
+        for i in range(temps.size):
+            mode_kappa = np.array(handle["mode_kappa"][i], dtype=float)  # (q, band, 6)
+            gamma = np.array(handle["gamma"][i], dtype=float)  # (q, band)
+            total = mode_kappa.sum(axis=(0, 1))
+            weighted = (mode_kappa * np.where(gamma > 0, 4 * np.pi * gamma, 0.0)[..., None])
+            weighted = weighted.sum(axis=(0, 1))
+            # mode_kappa sums to kappa times a fixed factor (the grid size)
+            scale = np.divide(kappa[i], total, out=np.zeros(6), where=np.abs(total) > 1e-30)
+            over_tau[i] = weighted * scale
+    with np.errstate(divide="ignore", invalid="ignore"):
+        tau = np.where(np.abs(over_tau) > 1e-30, kappa / over_tau, np.nan)
+    return temps, kappa, over_tau, tau
+
+
+def write_crta_vs_temperature(kappa_path, csv_path):
+    """Write the CRTA analysis of an RTA kappa file to ``csv_path``; returns
+    the path or None (with the reason printed)."""
+    import numpy as np
+
+    try:
+        temps, kappa, over_tau, tau = crta_table(kappa_path)
+    except (OSError, KeyError, ValueError) as exc:
+        print(f"WARNING: no CRTA analysis of {Path(kappa_path).name} ({exc}).")
+        return None
+    k_iso = kappa[:, :3].mean(axis=1)
+    o_iso = over_tau[:, :3].mean(axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t_iso = np.where(np.abs(o_iso) > 1e-30, k_iso / o_iso, np.nan)
+    table = np.column_stack([temps, kappa, k_iso, over_tau, o_iso, tau, t_iso])
+    Path(csv_path).parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(table, columns=CRTA_COLUMNS).to_csv(csv_path, index=False)
+    return Path(csv_path)
+
+
+def crta_csv_path(opt_folder_path):
+    return _analysis_folder(opt_folder_path, ANALYSIS_SUBDIRS[PHON3PY_DIR_NAME]) / CRTA_CSV
+
+
+def phono3py_crta_export(opt_folder_path, mesh=None, quiet=False):
+    """Write kappa_crta_vs_T.csv from the RTA run at ``mesh`` (default: the
+    mesh the convergence sweep selected, or the only RTA run). Returns the
+    path or None."""
+    say = (lambda *a, **k: None) if quiet else print
+    phon3 = _phon3_folder(opt_folder_path)
+    if mesh is None:
+        selection = read_kappa_selection(opt_folder_path, "rta")
+        if selection and selection.get("mesh"):
+            mesh = selection["mesh"]
+        else:
+            files = _kappa_files(phon3, "rta") if phon3.is_dir() else []
+            mesh = _mesh_of_kappa_file(files[0]) if len(files) == 1 else None
+    if mesh is None:
+        say("NOTE: no RTA kappa run selected - no CRTA analysis.")
+        return None
+    kappa_file = phon3 / _kappa_filename(mesh, "rta")
+    if not kappa_file.exists():
+        say(f"NOTE: {kappa_file} not found - no CRTA analysis.")
+        return None
+    path = write_crta_vs_temperature(kappa_file, crta_csv_path(opt_folder_path))
+    if path:
+        say(f"CRTA analysis (kappa/tau^CRTA, tau^CRTA) written to {path}.")
+    return path
+
+
 # How close (%) a mesh's kappa must be to every denser mesh's to be called
 # converged. A few percent is the usual target for kappa_L.
 DEFAULT_KAPPA_TOLERANCE_PCT = 5.0
@@ -2227,6 +2326,10 @@ def phono3py_kappa_export(opt_folder_path, mesh=None, mode="rta"):
         f"{'x'.join(str(n) for n in mesh)}) for {df['T [K]'].min():g}-"
         f"{df['T [K]'].max():g} K written to {csv_path}."
     )
+    if mode == "rta":
+        # kappa split into its harmonic part and an average lifetime, for the
+        # lattice thermal conductivity figure
+        phono3py_crta_export(opt_folder_path, mesh)
     # the same tensor in the IEEE frame and in the input's axes (the file
     # above stays in the calculation frame, which the zT stage reads)
     try:

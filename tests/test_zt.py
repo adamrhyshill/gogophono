@@ -352,12 +352,9 @@ class FigureTests(unittest.TestCase):
             plt.close(fig)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
-
-class MenuTests(unittest.TestCase):
-    """The zT figure menu, driven by scripted answers."""
+class MenuBase(unittest.TestCase):
+    """Two structures and a scripted menu (no tests of its own)."""
 
     def setUp(self):
         from gogophono.transport import zt_menu
@@ -382,12 +379,16 @@ class MenuTests(unittest.TestCase):
     def settings(self):
         return zt_plot.load_settings(self.tmp / zt_plot.SETTINGS_FILE)
 
+
+class MenuTests(MenuBase):
+    """The zT figure menu, driven by scripted answers."""
+
     def test_open_a_batch_and_set_the_width(self):
         self.run_menu(["1", "7", "q"], [str(self.tmp), "", "3"])
         text = (self.tmp / zt_plot.SETTINGS_FILE).read_text()
         self.assertEqual(self.settings()["figure"]["width"], "double")
         self.assertEqual([m["path"] for m in self.settings()["materials"]], ["A", "B"])
-        self.assertIn("# zT contour figure", text)  # the comments survive
+        self.assertIn("# zT contour and transport figures", text)  # the comments survive
         self.assertIn("# single | onehalf | double", text)
 
     def test_custom_width_and_journal(self):
@@ -403,8 +404,10 @@ class MenuTests(unittest.TestCase):
             ["6", "9", "10", "q"],
             [
                 "2", "2",                     # columns; concentration on x
-                "2", "Times New Roman", "8", "", "2",   # serif, font, 8 pt, lw, in
-                "2", "", "3", "12", "", "", "",   # viridis, min, max 3, 12 bands
+                "2", "Times New Roman", "8", "", "2", "",   # serif, font, 8 pt, lw, in, mirror
+                # bands; viridis, min, max 3, 12 bands; ticks, their side, label side,
+                # label, thickness
+                "", "2", "", "3", "12", "", "", "", "", "",
             ],
             target=self.tmp,
         )
@@ -475,3 +478,284 @@ class MenuTests(unittest.TestCase):
         s = zt_plot.load_settings(path)
         self.assertEqual(s["materials"], [{"path": "../..", "label": "A"}])
         self.assertEqual(s["kappa_lattice"], "lbte")
+
+
+class StyleTests(unittest.TestCase):
+    """The group style: a set of defaults under the file's own values."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        kappa = kappa_rows([0.0, 300.0, 600.0, 900.0])
+        make_structure(self.tmp, "A", grid_rows("n") + grid_rows("p", 0.5), kappa)
+        make_structure(self.tmp, "B", grid_rows("n", 1.5), kappa)
+
+    def write(self, data):
+        path = self.tmp / zt_plot.SETTINGS_FILE
+        path.write_text(yaml.safe_dump(data))
+        return path
+
+    def test_style_sets_the_defaults_and_the_file_still_wins(self):
+        s = zt_plot.load_settings(self.write({
+            "style": "group", "materials": [{"path": "A"}], "colour": {"cmap": "magma"},
+        }))
+        self.assertEqual(s["colour"]["fill"], "smooth")
+        self.assertEqual(s["x_axis"], "concentration")
+        self.assertEqual(s["carriers"], ["p", "n"])
+        self.assertEqual(s["annotations"]["contour_colour"], "red")
+        self.assertEqual(s["colour"]["cmap"], "magma")  # the file's own value
+
+    def test_group_template_gives_the_group_defaults(self):
+        path = self.tmp / "zt_plot.yaml"
+        path.write_text(zt_plot.template_text([("A", "A")], style="group"))
+        loaded = zt_plot.load_settings(path)
+        for key, value in zt_plot.style_defaults("group").items():
+            if key not in ("materials", "style"):
+                self.assertEqual(loaded[key], value, key)
+        self.assertEqual(loaded["style"], "group")
+
+    def test_unknown_style_and_new_settings_are_named(self):
+        with self.assertRaises(ValueError) as ctx:
+            zt_plot.load_settings(self.write({
+                "style": "fancy", "materials": [{"path": "A"}], "figures": ["zt", "pie"],
+                "colour": {"fill": "spray"}, "annotations": {"contour_levels": "some"},
+                "electrical_vs_n": {"quantities": ["mass"]},
+            }))
+        for name in ("style", "figures", "colour.fill", "contour_levels",
+                     "electrical_vs_n.quantities"):
+            self.assertIn(name, str(ctx.exception))
+
+    def draw(self, **settings):
+        base = zt_plot._merge(zt_plot.style_defaults("group"), {
+            "style": "group", "materials": [{"path": "A"}, {"path": "B"}], **settings,
+        })
+        return zt_plot.draw(base, self.tmp)
+
+    def bar_mm(self, fig):
+        height = fig.get_size_inches()[1] * 25.4
+        cax = [a for a in fig.axes if a.get_label() == "<colorbar>"][0]
+        return cax.get_position().height * height
+
+    def test_colour_bar_keeps_its_thickness_whatever_the_panels(self):
+        for extra in ({}, {"carriers": ["n"], "materials": [{"path": "A"}]},
+                      {"layout": "columns"}, {"figure": {"height_mm": 200}}):
+            fig = self.draw(**extra)
+            try:
+                self.assertAlmostEqual(self.bar_mm(fig), 4.0, delta=0.1, msg=str(extra))
+            finally:
+                plt.close(fig)
+
+    def test_smooth_fill_and_red_labelled_contours(self):
+        from matplotlib.collections import QuadMesh
+        from matplotlib.contour import ContourSet
+
+        fig = self.draw()
+        try:
+            panel = fig.axes[0]
+            self.assertTrue(any(isinstance(c, QuadMesh) for c in panel.collections))
+            lines = [c for c in panel.collections if isinstance(c, ContourSet)]
+            self.assertTrue(lines)
+            self.assertEqual(tuple(lines[0].get_edgecolor()[0][:3]), (1.0, 0.0, 0.0))
+            self.assertTrue(lines[0].labelTexts)
+            texts = [t.get_text() for t in panel.texts]
+            self.assertIn("(a) p-type A", texts)
+            cax = fig.axes[-1]
+            self.assertEqual(cax.get_ylabel(), "$ZT$")  # beside the bar
+        finally:
+            plt.close(fig)
+
+    def test_auto_contour_levels_are_round_values(self):
+        settings = zt_plot.style_defaults("group")
+        values = zt_plot.contour_values(settings, [0.0, 3.1])
+        self.assertEqual([v for v in values if 0 < v < 3.1], [0.5, 1.0, 1.5, 2.0, 2.5, 3.0])
+        settings["annotations"]["contour_levels"] = [0.25, 1]
+        self.assertEqual(zt_plot.contour_values(settings, [0, 3]), [0.25, 1.0])
+
+
+class CRTATests(unittest.TestCase):
+    """kappa / tau^CRTA and tau^CRTA from an RTA kappa file built by hand."""
+
+    def test_crta_by_hand(self):
+        import h5py
+        import numpy as np
+        from gogophono.phono3py_calcs import phono3py_process as p3
+
+        tmp = Path(tempfile.mkdtemp())
+        path = tmp / "kappa-m444.hdf5"
+        # two modes at one temperature: lifetimes 1/(4 pi gamma) = 1 ps and 0.5 ps
+        gamma = np.array([[[1 / (4 * np.pi), 2 / (4 * np.pi), 0.0]]])  # (T, q, band)
+        mode_kappa = np.zeros((1, 1, 3, 6))
+        mode_kappa[0, 0, 0, :3] = 6.0  # 3 W/mK each once divided by N = 2
+        mode_kappa[0, 0, 1, :3] = 2.0
+        with h5py.File(path, "w") as f:
+            f["temperature"] = [300.0]
+            f["kappa"] = mode_kappa.sum(axis=(1, 2)) / 2
+            f["mode_kappa"] = mode_kappa
+            f["gamma"] = gamma
+        temps, kappa, over_tau, tau = p3.crta_table(path)
+        self.assertAlmostEqual(kappa[0, 0], 4.0)
+        # (6 / 1 ps + 2 / 0.5 ps) / 2 = 5 W/(m K ps); tau = 4 / 5 ps
+        self.assertAlmostEqual(over_tau[0, 0], 5.0)
+        self.assertAlmostEqual(tau[0, 0], 0.8)
+        self.assertTrue(math.isnan(tau[0, 3]))  # no off-diagonal kappa
+        csv_path = p3.write_crta_vs_temperature(path, tmp / "crta.csv")
+        with open(csv_path) as handle:
+            header = handle.readline().strip().split(",")
+        self.assertEqual(header, p3.CRTA_COLUMNS)
+        self.assertIn("(t^CRTA)_iso [ps]", header)  # the group's CRTA.py names
+
+
+class LineFigureTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        kappa = kappa_rows([0.0, 300.0, 600.0, 900.0], (2.0, 3.0, 4.0))
+        _, self.opt_a = make_structure(self.tmp, "A", grid_rows("n") + grid_rows("p", 0.5), kappa)
+        make_structure(self.tmp, "B", grid_rows("n", 1.5), kappa)
+
+    def settings(self, style="gogophono", **extra):
+        return zt_plot._merge(zt_plot.style_defaults(style), {
+            "style": style, "materials": [{"path": "A"}, {"path": "B"}], **extra,
+        })
+
+    def visible_panels(self, fig):
+        return [ax for ax in fig.axes if ax.get_visible()]
+
+    def test_electrical_against_concentration(self):
+        from gogophono.transport import line_plots
+
+        settings = self.settings(electrical_vs_n={"temperature": 650})
+        fig = line_plots.draw_electrical(settings, self.tmp, "n")
+        try:
+            panels = self.visible_panels(fig)
+            self.assertEqual(len(panels), 4)
+            self.assertEqual(panels[0].get_xscale(), "log")
+            self.assertEqual(panels[0].get_yscale(), "log")  # conductivity
+            # A n, A p and B n: three lines in each panel
+            self.assertEqual(len(panels[0].get_lines()), 3)
+            sigma = sorted(max(line.get_ydata()) for line in panels[0].get_lines())
+            self.assertAlmostEqual(sigma[-1], 1.5 * 2e5 / 100)  # B, peak, in S/cm
+        finally:
+            plt.close(fig)
+
+    def test_electrical_against_temperature_with_zt(self):
+        from gogophono.transport import line_plots
+
+        settings = self.settings(electrical_vs_t={
+            "concentration": 2e20, "quantities": ["power_factor", "zt", "seebeck"], "columns": 2,
+        })
+        fig = line_plots.draw_electrical(settings, self.tmp, "t")
+        try:
+            panels = self.visible_panels(fig)
+            self.assertEqual(len(panels), 3)
+            pf = panels[0].get_lines()[0].get_ydata()
+            # 2e5 S/m * (200e-6)^2 = 8e-3 W/(m K^2) = 8 mW/(m K^2) at the 1e20 peak
+            self.assertAlmostEqual(max(pf), 8.0)
+        finally:
+            plt.close(fig)
+
+    def test_lattice_with_and_without_the_crta_analysis(self):
+        from gogophono.phono3py_calcs import phono3py_process as p3
+        from gogophono.transport import line_plots
+
+        settings = self.settings()
+        fig = line_plots.draw_lattice(settings, self.tmp)
+        try:
+            self.assertEqual(len(fig.axes), 6)  # 3 quantities x 2 materials
+            self.assertEqual(len(fig.axes[0].get_lines()), 4)  # xx yy zz iso
+            texts = [t.get_text() for ax in fig.axes for t in ax.texts]
+            self.assertIn("no data", texts)  # no CRTA file yet
+        finally:
+            plt.close(fig)
+        rows = [{c: 0.0 for c in p3.CRTA_COLUMNS} for _ in range(2)]
+        for row, T in zip(rows, (300.0, 600.0)):
+            row["T [K]"] = T
+            for c in ("xx", "yy", "zz", "iso"):
+                row[f"(k/t)_{c} [W/m.K.ps]"] = 2.0
+                row[f"(t^CRTA)_{c} [ps]"] = 1.5
+        write_csv(p3.crta_csv_path(self.opt_a), rows, p3.CRTA_COLUMNS)
+        fig = line_plots.draw_lattice(settings, self.tmp)
+        try:
+            tau_panel = fig.axes[4]  # third row, first material
+            self.assertAlmostEqual(tau_panel.get_lines()[0].get_ydata()[0], 1.5)
+        finally:
+            plt.close(fig)
+
+    def test_every_figure_is_written_and_a_failure_does_not_stop_the_rest(self):
+        path = self.tmp / zt_plot.SETTINGS_FILE
+        path.write_text(yaml.safe_dump({
+            "style": "group", "materials": [{"path": "A"}, {"path": "B"}],
+            "figure": {"formats": ["png"], "dpi": 50},
+            # zT on a quantity the data cannot give: only that figure fails
+            "electrical_vs_t": {"temperature_range": [2000, 3000]},
+        }))
+        paths = zt_plot.plot_from_file(path)
+        names = {p.stem for p in paths}
+        self.assertEqual(names, {"zT_contour", "electrical_vs_concentration", "kappa_lattice"})
+        only = zt_plot.plot_from_file(path, figures=["lattice_thermal"])
+        self.assertEqual([p.stem for p in only], ["kappa_lattice"])
+
+    def test_cli_draws_one_figure(self):
+        path = self.tmp / zt_plot.SETTINGS_FILE
+        path.write_text(yaml.safe_dump({
+            "materials": [{"path": "A"}], "figure": {"formats": ["png"], "dpi": 50},
+        }))
+        self.assertEqual(zt_plot.main([str(path), "--figure", "electrical_vs_n"]), 0)
+        self.assertTrue((self.tmp / "electrical_vs_concentration.png").is_file())
+        self.assertFalse((self.tmp / "zT_contour.png").exists())
+
+    def test_init_in_the_group_style(self):
+        self.assertEqual(zt_plot.main(["--init", str(self.tmp), "--style", "group"]), 0)
+        s = zt_plot.load_settings(self.tmp / zt_plot.SETTINGS_FILE)
+        self.assertEqual((s["style"], s["colour"]["fill"]), ("group", "smooth"))
+
+
+class StyleMenuTests(MenuBase):
+    """The menu's style, figures, contour and line-figure screens."""
+
+    def test_switching_style_keeps_the_data(self):
+        settings = self.menu.Settings(self.menu.settings_path_for(self.tmp))
+        settings.set(["carriers"], ["n"])
+        settings.set(["figure", "font_size"], 9)
+        self.run_menu(["s", "q"], ["2", "y"], target=self.tmp)
+        s = self.settings()
+        self.assertEqual(s["style"], "group")
+        self.assertEqual(s["carriers"], ["n"])  # kept
+        self.assertEqual(s["figure"]["font_size"], 8)  # the group's
+        self.assertEqual([m["path"] for m in s["materials"]], ["A", "B"])
+        self.run_menu(["r", "q"], ["y"], target=self.tmp)  # reset stays in the style
+        self.assertEqual(self.settings()["colour"]["fill"], "smooth")
+
+    def test_figures_and_contours(self):
+        self.run_menu(
+            ["f", "14", "q"],
+            ["1 3",                                   # zT and electrical vs T
+             "", "3", "0.5 1 2", "blue", "0.4", "", "y"],  # on, list, colour, width, opacity, labels
+            target=self.tmp,
+        )
+        s = self.settings()
+        self.assertEqual(s["figures"], ["zt", "electrical_vs_t"])
+        notes = s["annotations"]
+        self.assertEqual(notes["contour_levels"], [0.5, 1.0, 2.0])
+        self.assertEqual((notes["contour_colour"], notes["contour_width"]), ("blue", 0.4))
+        self.assertTrue(notes["line_labels"])
+
+    def test_electrical_screen_sets_limits_and_clears_them(self):
+        answers = [
+            "700", "",                       # temperature, concentration range
+            "seebeck zt",                    # quantities
+            "", "1", "none",                 # direction, columns, no log scale
+            "y", "0 500", "",                # fixed ranges: seebeck set, zt auto
+            "double", "", "",                # width, aspect, output
+        ]
+        self.run_menu(["15", "q"], answers, target=self.tmp)
+        sec = self.settings()["electrical_vs_n"]
+        self.assertEqual(sec["temperature"], 700.0)
+        self.assertEqual(sec["quantities"], ["seebeck", "zt"])
+        self.assertEqual((sec["columns"], sec["log_y"], sec["width"]), (1, [], "double"))
+        self.assertEqual(sec["limits"], {"seebeck": [0.0, 500.0]})
+        settings = self.menu.Settings(self.menu.settings_path_for(self.tmp))
+        self.assertIsNone(settings.unset(["electrical_vs_n", "limits", "seebeck"]))
+        self.assertEqual(self.settings()["electrical_vs_n"]["limits"], {})
+
+
+if __name__ == "__main__":
+    unittest.main()
