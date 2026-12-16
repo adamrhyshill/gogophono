@@ -131,7 +131,12 @@ def detect_system(all_configs):
     # 4. Nothing matched
     raise RuntimeError(
         f"Could not detect system from hostname '{hostname}'. "
-        f"Available YAML systems: {list(all_configs.keys())}"
+        f"Available YAML systems: {list(all_configs.keys())}. To add this "
+        f"cluster: in {Path.home() / '.config' / 'gogophono' / 'workflow_config.yaml'}, "
+        "copy the GENERIC_SLURM (or GENERIC_SGE) entry, rename the copy to a "
+        f"dot-separated part of the hostname (one of: {', '.join(parts)}), and "
+        "fill in its account, partition, modules, executables and "
+        "pot_dir (see 'Configuring your cluster' in the README)."
     )
 
 

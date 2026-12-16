@@ -223,7 +223,8 @@ class MenuCancelTests(PromptTestCase):
         submit = mock.Mock()
         with mock.patch.object(
             common_file_conversion, "conversion", fake_conversion
-        ), mock.patch.object(main.workflow, "POSCAR_convert_batch", submit):
+        ), mock.patch.object(main.workflow, "POSCAR_convert_batch", submit), \
+                mock.patch.object(main, "_cluster_ready", return_value=True):
             self.answer(
                 "1",  # set up & submit convergence tests
                 str(self.tmp),  # folder of CIFs
@@ -260,7 +261,8 @@ class MenuCancelTests(PromptTestCase):
 
         with mock.patch.object(
             common_file_conversion, "conversion", fake_conversion
-        ), mock.patch.object(main.output, "set_silent"):
+        ), mock.patch.object(main.output, "set_silent"), \
+                mock.patch.object(main, "_cluster_ready", return_value=True):
             self.answer(
                 "w",  # workflow menu
                 "1",  # batch convergence

@@ -93,6 +93,10 @@ PROPERTY_NAMES = {
     "deformation": "deformation potentials",
     "dielectric": "dielectric k-mesh check",
 }
+# what a batch submits unless asked for more: the HSE06 gap is left out, as it
+# can cost more than the rest of Branch B together on a large cell, and AMSET
+# runs without it (the bands are then used unscissored, which is reported)
+DEFAULT_PROPERTIES = tuple(p for p in PROPERTIES if p != "hybrid_gap")
 
 WAVEFUNCTION_SUB = "wavefunction_VASP.sub"
 HYBRID_SUB = "hybrid_gap_VASP.sub"
@@ -1047,20 +1051,29 @@ def dielectric_collect(opt_path, tol=DIELECTRIC_CONV_TOL):
         )
 
     # the BORN file (phonopy / phono3py NAC, POP frequency) is built from the
-    # BORN run's mesh; say so when that mesh is not the converged one
+    # BORN run's mesh; say so when that mesh is not the converged one, and
+    # record the check for the progress report and the rebuild option
     born_point = points[0] if points[0]["label"] == "BORN run" else None
-    if born_point is not None and chosen is not born_point:
-        change = _tensor_change(
-            born_point["tensors"]["epsilon_inf"], chosen["tensors"]["epsilon_inf"]
-        )
-        if change > tol:
+    if born_point is not None:
+        change = 0.0
+        if chosen is not born_point:
+            change = _tensor_change(
+                born_point["tensors"]["epsilon_inf"], chosen["tensors"]["epsilon_inf"]
+            )
+        _write_born_check(opt_path, chosen, change, tol)
+        if change > tol and pp.read_born_source(opt_path) == Path(chosen["folder"]).resolve():
+            say(
+                f"The BORN file is already built from the converged mesh "
+                f"({chosen['label']})."
+            )
+        elif change > tol:
             print(
                 f"WARNING: epsilon_inf on the BORN run's mesh differs by "
                 f"{100 * change:.1f}% from the converged mesh. The BORN file (NAC "
-                "and POP frequency) was built from the coarser mesh - consider "
-                f"rebuilding it from {chosen['folder']}."
+                "and POP frequency) is built from the coarser mesh - rebuild it "
+                f"from {chosen['label']}: Workflow 4 > 3."
             )
-        else:
+        elif chosen is not born_point:
             say(
                 f"epsilon_inf on the BORN run's mesh is within {100 * change:.2f}% "
                 "of the converged one, so the BORN file needs no rebuild."
@@ -1069,6 +1082,75 @@ def dielectric_collect(opt_path, tol=DIELECTRIC_CONV_TOL):
     tables = _write_dielectric_frames(out_dir / "dielectric_tensors.csv", chosen)
     print(f"Written to {conv_csv}" + (f" and {tables}" if tables else ""))
     return chosen, converged
+
+
+BORN_CHECK_NAME = "born_check.json"
+
+
+def _write_born_check(opt_path, chosen, change, tol):
+    """Record how far the BORN run's epsilon_inf is from the converged mesh's."""
+    import json
+
+    struct = Path(opt_path).parent
+    try:
+        folder = Path(chosen["folder"]).resolve().relative_to(struct.resolve())
+    except ValueError:
+        folder = Path(chosen["folder"])
+    record = {
+        "epsilon_inf_change": change, "tolerance": tol,
+        "converged_run": chosen["label"], "converged_folder": folder.as_posix(),
+    }
+    try:
+        (analysis_folder(opt_path) / BORN_CHECK_NAME).write_text(
+            json.dumps(record, indent=2)
+        )
+    except OSError:
+        pass
+
+
+def born_rebuild_state(opt_path):
+    """The converged dielectric run the BORN file should be rebuilt from, or None.
+
+    From the record the dielectric collect leaves (:func:`dielectric_collect`):
+    ``{"change", "label", "folder"}`` when the BORN run's epsilon_inf is off
+    the converged mesh's by more than the tolerance, that run has finished, and
+    the BORN file was not already built from it.
+    """
+    import json
+
+    struct = Path(opt_path).parent
+    try:
+        record = json.loads((analysis_folder(opt_path) / BORN_CHECK_NAME).read_text())
+        change, tol = float(record["epsilon_inf_change"]), float(record["tolerance"])
+        folder = (struct / record["converged_folder"]).resolve()
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if change <= tol or not _complete(folder / "OUTCAR"):
+        return None
+    if not (pp._phon_folder(opt_path) / "BORN").is_file():
+        return None
+    if pp.read_born_source(opt_path) == folder:
+        return None
+    return {"change": change, "label": record.get("converged_run", folder.name),
+            "folder": folder}
+
+
+def rebuild_born(opt_path):
+    """Build the BORN file again from the converged dielectric run.
+
+    Returns the converged run's label when BORN was rebuilt, None when no
+    rebuild was due (see :func:`born_rebuild_state`) or it failed.
+    """
+    state = born_rebuild_state(opt_path)
+    if state is None:
+        return None
+    print(
+        f"Rebuilding BORN from {state['label']} (epsilon_inf "
+        f"{100 * state['change']:.1f}% off on the BORN run's mesh)."
+    )
+    if pp.phonopy_born_generate(opt_path, source=state["folder"]) is None:
+        return None
+    return state["label"]
 
 
 def _write_dielectric_frames(path, point):

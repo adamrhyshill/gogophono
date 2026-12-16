@@ -306,6 +306,132 @@ def get_confirm(prompt, default=None):
             print("Invalid input. Please enter 'y' or 'n'.")
 
 
+def _prompt_kappa_temperatures():
+    """The temperature the kappa sweep is tabulated at, and every temperature
+    the mesh must be converged at. The defaults are 300 K, plus both ends of
+    the AMSET temperature grid (200 and 1000 K): kappa converges worst at the
+    lowest temperature, and the zT map uses the whole range."""
+    from gogophono.transport import amset_runs
+
+    t0, t1, _ = amset_runs.PROD_GRID.temperatures
+    answer = ask("Temperature for the convergence table (K) [300]: ").strip()
+    try:
+        temp = float(answer) if answer else 300.0
+    except ValueError:
+        print("Could not read that temperature - using 300 K.")
+        temp = 300.0
+    ends = f"{t0:g},{t1:g}"
+    print(
+        f"The mesh is also checked at {ends} K, the ends of the AMSET temperature "
+        "grid: kappa converges worst at low temperature, and the zT map covers "
+        "the whole range."
+    )
+    extra = ask(
+        f"Other temperatures to check, comma-separated, or 'none' [{ends}]: "
+    ).strip().lower()
+    if not extra:
+        extra = ends
+    check_temps = [temp]
+    if extra != "none":
+        try:
+            check_temps += [float(v) for v in extra.split(",") if v.strip()]
+        except ValueError:
+            print(f"Could not read those temperatures - checking {ends} K.")
+            check_temps += [float(t0), float(t1)]
+    return temp, sorted(set(check_temps))
+
+
+def _cluster_ready():
+    """True when this machine matches a system in workflow_config.yaml; if
+    not, say so and how to add it, before an option does any work."""
+    from gogophono.io_menu.config import get_config
+
+    try:
+        get_config()
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}\nNothing was set up.")
+        return False
+    return True
+
+
+def _prompt_electrical_properties():
+    """Which Branch B calculations to submit: Enter takes every one but the
+    HSE06 gap, which is costly and only asked for. None on a bad answer."""
+    keys = [str(n) for n in range(1, len(electrical.PROPERTIES) + 1)]
+    names = dict(zip(keys, electrical.PROPERTIES))
+    print("Which calculations?  [Enter] all but the HSE06 gap")
+    for key, prop in names.items():
+        note = ""
+        if prop not in electrical.DEFAULT_PROPERTIES:
+            note = (
+                "  (on request: on a large cell it can cost more than the rest "
+                "together;\n      without it AMSET uses the bands unscissored)"
+            )
+        print(f"  {key} {electrical.PROPERTY_NAMES[prop]}{note}")
+    picked = ask("Numbers (e.g. 1 3): ").replace(",", " ").split()
+    if any(p not in names for p in picked):
+        print(f"ERROR: choose from {', '.join(keys)}.")
+        return None
+    return (
+        tuple(names[p] for p in dict.fromkeys(picked))
+        or electrical.DEFAULT_PROPERTIES
+    )
+
+
+def _ask_allow_unstable(parent_dir):
+    """Before Branch B: name the structures with imaginary modes and ask
+    whether to include them (default no). False with no question when there
+    are none."""
+    unstable = workflow.unstable_structures(parent_dir)
+    if not unstable:
+        return False
+    shown = ", ".join(unstable[:8]) + (" ..." if len(unstable) > 8 else "")
+    print(
+        f"{len(unstable)} structure(s) have imaginary harmonic modes ({shown}). "
+        "phono3py stops them, so they would not reach zT; following their soft "
+        "modes (Workflow 3 > 4) gives the structures to use instead."
+    )
+    return get_confirm("Submit Branch B for them anyway? (y/N): ", default=False)
+
+
+def _ask_retire_kappa(parent_dir):
+    """Before rebuilding BORN files: list the structures due, and ask whether
+    kappa results made with the old BORN should be moved aside so the sweep
+    runs again (default yes). None when no rebuild is due."""
+    from gogophono.phono3py_calcs import phono3py_process
+
+    due = workflow.born_rebuilds_due(parent_dir)
+    if not due:
+        print(
+            "No BORN file needs rebuilding: none differs from its converged "
+            "dielectric mesh by more than the tolerance (or Branch B has not been "
+            "collected yet - Workflow 6 > 2 makes that check)."
+        )
+        return None
+    print(f"{len(due)} BORN file(s) to rebuild from the converged dielectric mesh:")
+    for struct_dir, state in due[:10]:
+        print(
+            f"  {struct_dir.name}: epsilon_inf {100 * state['change']:.1f}% off on "
+            f"the BORN run's mesh; rebuilt from {state['label']}"
+        )
+    if len(due) > 10:
+        print(f"  ... and {len(due) - 10} more")
+    with_kappa = [
+        d.name for d, _ in due
+        if phono3py_process.kappa_results_exist(find_opt_final(d))
+    ]
+    if not with_kappa:
+        return True
+    print(
+        f"\n{len(with_kappa)} of them already have kappa results, whose NAC used "
+        f"the old BORN ({', '.join(with_kappa[:6])}"
+        + (" ..." if len(with_kappa) > 6 else "") + "). Moving them into an "
+        "old_BORN_<time> folder (nothing is deleted) lets the RTA sweep run again "
+        "with the new BORN."
+    )
+    return get_confirm("Move them aside? (Y/n): ", default=True)
+
+
 def _ask_allow_partial(parent_dir, step, mode="rta"):
     """Before a batch collect step: name the structures whose runs have not all
     finished, and ask whether to collect them anyway (default no - they are
@@ -2425,19 +2551,19 @@ def workflow_amset_menu():
     while True:
         clear_screen()
         menu_title("Workflow: Batch AMSET Transport")
-        section("Inputs")
-        item(
-            "6. Batch POP frequencies (made automatically once phonons 3 + BORN 4 "
-            "are done; run\n   here to set up Phonopy-Spectroscopy or catch up)"
-        )
         section("Interpolation convergence (factors 10, 20, 30 on a coarse grid)")
         item("1. Batch submit convergence runs")
         item("2. Batch compare factors (records each structure's factor)")
         section("Production (the chosen factor on the full grid)")
         item("3. Batch submit production runs")
         item("4. Batch collect transport results")
-        section("Results")
+        section("Status and inputs")
         item("5. Status per structure")
+        item(
+            "6. Batch POP frequencies (made automatically once phonons 3 + BORN 4 "
+            "are done; run\n   here to set up Phonopy-Spectroscopy or catch up)"
+        )
+        section("Results")
         item(
             "7. Batch zT (analysis/zt/zt.csv), then the zT figure menu "
             "(needs 4, and the phono3py kappa export)"
@@ -2891,6 +3017,11 @@ def workflow_convergence_menu():
         with cancellable():
             match choice:
                 case "1":
+                    # every test is submitted at the end: check this machine
+                    # has cluster settings before converting anything
+                    if not _cluster_ready():
+                        pause()
+                        continue
                     parent_dir = get_valid_dir(
                         "dir containing CIFs, .vasp files and/or POSCARs"
                     )
@@ -3539,6 +3670,10 @@ def workflow_born_menu():
         menu_title("Workflow: Batch BORN / dielectric")
         item("1. Batch submit BORN/dielectric calculations")
         item("2. Batch generate BORN files (after the jobs finish)")
+        item(
+            "3. Rebuild BORN from the converged dielectric mesh (after Branch B's "
+            "dielectric\n   check is collected, Workflow 6 > 2)"
+        )
         item("\nq. Back to workflow menu")
         choice = menu_choice("\nChoose an option: ")
 
@@ -3571,6 +3706,19 @@ def workflow_born_menu():
                         continue
                     workflow.batch_born_generate(parent_dir)
                     _pop_after(parent_dir)
+                    pause()
+                case "3":
+                    parent_dir = get_valid_dir(
+                        "Parent dir containing collected Branch B calcs"
+                    )
+                    if parent_dir is None:
+                        pause()
+                        continue
+                    retire = _ask_retire_kappa(parent_dir)
+                    if retire is None:
+                        pause()
+                        continue
+                    workflow.batch_born_rebuild(parent_dir, retire_kappa=retire)
                     pause()
                 case "q":
                     break
@@ -3759,22 +3907,13 @@ def workflow_phono3py_menu():
                     if parent_dir is None:
                         pause()
                         continue
-                    temp = get_float("Temperature to compare at (K, e.g. 300): ")
+                    temp, check_temps = _prompt_kappa_temperatures()
                     tolerance = DEFAULT_KAPPA_TOLERANCE_PCT
                     if not get_confirm(
                         f"Converged = within {tolerance:g}% of every denser mesh. "
                         "Keep that tolerance? (y/n): "
                     ):
                         tolerance = get_float("Tolerance (%): ")
-                    extra = ask(
-                        "Also require convergence at other temperatures? Enter them "
-                        "comma-separated (e.g. 200,1000), or blank for none: "
-                    ).strip()
-                    check_temps = [temp]
-                    try:
-                        check_temps += [float(v) for v in extra.split(",") if v.strip()]
-                    except ValueError:
-                        print(f"Could not read those temperatures - using only {temp:g} K.")
                     allow_partial = _ask_allow_partial(parent_dir, "kappa")
                     workflow.batch_kappa_collect(
                         parent_dir,
@@ -3851,8 +3990,8 @@ def workflow_electrical_menu():
         menu_title("Workflow: Batch Electrical Properties (Branch B)")
         section("Calculations (each skips structures already done or queued)")
         item(
-            "1. Batch submit (band structure, HSE06 gap, elastic, deformation, "
-            "dielectric)"
+            "1. Batch submit (band structure, elastic, deformation, dielectric; "
+            "HSE06 gap\n   on request)"
         )
         section("Results")
         item("2. Batch collect + write AMSET material settings")
@@ -3873,20 +4012,10 @@ def workflow_electrical_menu():
                     if parent_dir is None:
                         pause()
                         continue
-                    keys = [str(n) for n in range(1, len(electrical.PROPERTIES) + 1)]
-                    names = dict(zip(keys, electrical.PROPERTIES))
-                    print("Which calculations?  [Enter] all of them")
-                    for key, prop in names.items():
-                        print(f"  {key} {electrical.PROPERTY_NAMES[prop]}")
-                    picked = ask("Numbers (e.g. 1 3): ").replace(",", " ").split()
-                    if any(p not in names for p in picked):
-                        print(f"ERROR: choose from {', '.join(keys)}.")
+                    properties = _prompt_electrical_properties()
+                    if properties is None:
                         pause()
                         continue
-                    properties = (
-                        tuple(names[p] for p in dict.fromkeys(picked))
-                        or electrical.PROPERTIES
-                    )
                     if "deformation" in properties and not _ensure_amset(
                         "create the strained cells for the deformation runs"
                     ):
@@ -3905,12 +4034,14 @@ def workflow_electrical_menu():
                             + ". Run this again once AMSET is set up - finished "
                             "and queued runs are skipped."
                         )
+                    allow_unstable = _ask_allow_unstable(parent_dir)
                     dry_run = get_confirm(
                         "Dry run (prepare inputs but do NOT submit)? (y/n): "
                     )
                     resources = prompt_job_resources()
                     workflow.batch_electrical_submit(
-                        parent_dir, resources, dry_run, properties
+                        parent_dir, resources, dry_run, properties,
+                        allow_unstable=allow_unstable,
                     )
                     pause()
                 case "2":

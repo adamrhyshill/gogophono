@@ -2006,6 +2006,49 @@ def kappa_files_since_selection(opt_folder_path, mode="rta"):
     return [p.name for p in _kappa_files(phon3, mode) if p.name not in known]
 
 
+def kappa_results_exist(opt_folder_path):
+    """True when any treatment has a kappa file or a mesh choice."""
+    phon3 = _phon3_folder(opt_folder_path)
+    return any(
+        _kappa_files(phon3, mode) or read_kappa_selection(opt_folder_path, mode)
+        for mode in TRANSPORT_MODES
+    )
+
+
+def retire_kappa_results(opt_folder_path, folder_name):
+    """Move every kappa result into ``folder_name`` subfolders, so the sweep
+    runs again from the start (after the BORN file has changed, say).
+
+    The kappa files and the records of which meshes were submitted move to
+    ``3_phono3py_calcs/<folder_name>/``; the mesh choices, kappa(T) exports and
+    convergence tables to ``analysis/lattice_thermal/<folder_name>/``. Nothing
+    is deleted. Returns how many files were moved.
+    """
+    phon3 = _phon3_folder(opt_folder_path)
+    analysis_dir = _analysis_folder(opt_folder_path, ANALYSIS_SUBDIRS[PHON3PY_DIR_NAME])
+    moves = []
+    for mode in TRANSPORT_MODES:
+        label = _kappa_label(mode)
+        moves += [(f, phon3) for f in _kappa_files(phon3, mode)]
+        moves += [(phon3 / _kappa_record_name(mode), phon3)]
+        moves += [
+            (analysis_dir / name, analysis_dir) for name in (
+                f"kappa_selection{label}.json", f"kappa_lattice_vs_T{label}.csv",
+                f"kappa_convergence{label}.csv", f"kappa_convergence{label}.pdf",
+            )
+        ]
+    moves.append((analysis_dir / "kappa_by_mesh", analysis_dir))
+    n = 0
+    for path, base in moves:
+        if not path.exists():
+            continue
+        target = base / folder_name
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(path), str(target / path.name))
+        n += 1
+    return n
+
+
 def phono3py_kappa_collect(
     opt_folder_path,
     temperature=300.0,

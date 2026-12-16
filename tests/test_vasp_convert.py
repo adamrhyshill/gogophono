@@ -165,6 +165,7 @@ class VaspConvertTests(unittest.TestCase):
                 mock.patch.object(main.workflow, "POSCAR_convert_batch", fake_submit), \
                 mock.patch.object(main, "pause"), \
                 mock.patch.object(main, "clear_screen"), \
+                mock.patch.object(main, "_cluster_ready", return_value=True), \
                 mock.patch("sys.stdout", io.StringIO()):
             main.workflow_convergence_menu()
         self.assertEqual(

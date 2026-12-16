@@ -63,7 +63,8 @@ recognised as well.
    `csf4` entry for the fields).
 
 If no entry matches the hostname, gogophono stops with an error that lists the
-available systems when it first writes a job script.
+available systems and says how to add yours. **Workflow → 1 → 1** checks this
+before it converts or standardises anything.
 
 ### Module or locally built VASP
 
@@ -496,7 +497,11 @@ The stages run in this order:
    (the non-analytical correction behind LO-TO splitting) is built from it. It
    only needs the phonon folder from step 2's setup, so submit it alongside
    the force calculations.
-4. Two branches, which can run in parallel:
+4. Two branches, which can run in parallel once the BORN run is set up (the
+   progress report holds Branch B back until then, since its dielectric check
+   starts from that run). A structure with imaginary harmonic modes goes no
+   further: both branches skip it until its soft modes are followed
+   (**Workflow → 3 → 4**), unless you include it when asked.
    - **phono3py**: pair displacements, then force calculations, then `fc3.hdf5`
      (`fc2.hdf5` is taken from step 2, not recomputed). Then a q-point
      convergence sweep, mesh selection, and `kappa_lattice` against
@@ -507,8 +512,12 @@ The stages run in this order:
        (Gamma-centred, `LWAVE = .TRUE.`). Its `vasprun.xml` is the band
        structure AMSET interpolates, and `amset wave` turns its `WAVECAR`
        into `wavefunction.h5`. Cleanup keeps that `WAVECAR` until then;
-     - band gap: one static HSE06 run on the optimisation's mesh, for
-       AMSET's `bandgap` (scissor). Both gaps are read with `amset plot
+     - band gap (on request): one static HSE06 run on the optimisation's mesh,
+       for AMSET's `bandgap` (scissor). Pressing Enter at **Workflow → 6 → 1**
+       submits everything but this run, because on a large cell it can cost
+       more than the rest of Branch B together; pick it by number to include
+       it. Without it AMSET uses the semi-local bands unscissored, which is
+       reported. Both gaps are read with `amset plot
        band --stats`, which interpolates between k-points. Without AMSET
        the gap on the mesh is used and marked as such: it overestimates
        when the band edges fall between k-points (SrTiO3 HSE06 on a 6x6x6
@@ -523,7 +532,14 @@ The stages run in this order:
        coarsest mesh within 2% of the next denser one is used. In the SrTiO3
        reference run the static dielectric was 287 on the optimisation's
        6x6x6 mesh and 352 on 12x12x12 and 18x18x18, so the BORN run's mesh
-       alone is not enough.
+       alone is not enough. When epsilon_inf on the BORN run's mesh is more
+       than 2% off the converged mesh's, the progress report shows BORN as
+       `TO DO` and **Workflow → 4 → 3** rebuilds `BORN` from the converged
+       run. The POP frequency is then computed again. Kappa results made with
+       the old `BORN` are moved into an `old_BORN_<time>` folder (it asks
+       first; nothing is deleted), so the RTA sweep runs again with the new
+       NAC. AMSET runs that already finished keep the old POP frequency, and
+       are named.
 
      Collecting writes `analysis/electrical/amset_material_settings.yaml`.
 5. **AMSET transport**, combining both branches (**Workflow → 7**, or the
@@ -627,11 +643,20 @@ Notes on the phono3py branch:
   phono3py drops those modes from kappa. You can override this, for example
   for a high-symmetry phase you are studying on purpose.
 - **NAC needs the BORN file.** Gapped materials need it before conductivity
-  runs will start. Metals are exempt.
+  runs will start. Metals (a semi-local gap of 0.05 eV or less) are exempt,
+  and AMSET cannot run for them. PBE closes some small gaps, so a narrow-gap
+  semiconductor can be taken for a metal. It is treated as a semiconductor
+  instead when Branch B has found an HSE06 gap, or when its folder holds an
+  empty file named `treat_as_semiconductor`. It then needs a BORN run like any
+  other gapped material. A dielectric run on gapless semi-local bands can fail
+  or give a very large epsilon_inf, so check the result, or set `born_calc` up
+  with +U or a hybrid INCAR.
 - **Choose the mesh with an RTA sweep.** The sweep keeps all meshes odd or all
   even, because the two sample the region around Gamma differently. A mesh is
   selected when it is within tolerance of every denser mesh, at every
-  temperature you ask for.
+  temperature you ask for. By default those are 300 K and both ends of the
+  AMSET temperature grid (200 and 1000 K): kappa converges worst at low
+  temperature, and the zT map uses the whole range.
 - **Run LBTE and Wigner once, at the selected mesh.** Each method writes its
   own file:
 
@@ -982,6 +1007,10 @@ v4. Older versions use the built-in `--wigner` option.
 | AMSET transport (interpolation convergence, production), single and batch | working; not yet run on a cluster through gogophono |
 | zT (AMSET + kappa_lattice) and its contour figures     | working                    |
 | Phono3py lifetime / JDOS options                       | placeholders               |
+
+Spin-orbit coupling is not included anywhere (no `LSORBIT`). For compounds of
+heavy elements such as Bi, Pb, Sb and Te it changes the band structure, so
+band gaps, transport and zT can differ from published values that include it.
 
 ## Tests
 

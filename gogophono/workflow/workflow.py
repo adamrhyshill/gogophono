@@ -578,6 +578,11 @@ def _snapshot(folder, names):
     return restore
 
 
+# magnetic elements (vasp_parse.magnetic_elements) that are usually d0 or d10
+# in compounds, so their spin-polarised start normally relaxes to no moment
+USUALLY_NONMAGNETIC = ("Sc", "Ti", "Cu")
+
+
 def standardise_structures(poscars):
     """Symmetrise each structure before its convergence test is set up.
 
@@ -588,7 +593,7 @@ def standardise_structures(poscars):
     and left out) and, for the menu to register, a function per changed
     structure that restores its files should the option be cancelled.
     """
-    ready, undo, failed, unordered = [], [], [], []
+    ready, undo, failed, unordered, usually_not = [], [], [], [], []
     names = ("POSCAR", symmetry.INPUT_CELL_NAME, symmetry.RECORD_NAME)
     for poscar in progress(poscars):
         poscar = Path(poscar)
@@ -603,6 +608,8 @@ def standardise_structures(poscars):
             undo.append((restore, poscar.parent))
         if symmetry.needs_magnetic_order(record):
             unordered.append(poscar.parent.name)
+            if set(record.get("magnetic_elements") or ()) <= set(USUALLY_NONMAGNETIC):
+                usually_not.append(poscar.parent.name)
         ready.append(poscar)
     if failed:
         print(
@@ -619,6 +626,14 @@ def standardise_structures(poscars):
             "finds each ground state (extended materials) before optimisation. To "
             "set an order yourself instead: Tools -> 'Write a structure.yaml "
             "template'."
+        )
+    if usually_not:
+        shown = ", ".join(usually_not[:8]) + (" ..." if len(usually_not) > 8 else "")
+        print(
+            f"  Of these, {shown} only contain {'/'.join(USUALLY_NONMAGNETIC)}, which "
+            "are usually non-magnetic in compounds (Ti4+ in SrTiO3, Cu+ in Cu2Se): "
+            "if the convergence test's moments vanish, they are recorded as "
+            "non-magnetic and the rest runs without spin polarisation."
         )
     return ready, undo
 
@@ -2801,6 +2816,106 @@ def batch_born_generate(parent_dir):
     batch_pop_frequencies(parent_dir, auto=True)
 
 
+def born_rebuilds_due(parent_dir):
+    """``[(struct_dir, state)]`` for every structure whose BORN file should be
+    rebuilt from a denser dielectric mesh (see
+    :func:`electrical.born_rebuild_state`). Quiet."""
+    import contextlib
+    import io
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        struct_dirs = _optimised_structure_dirs(parent_dir)
+    due = []
+    for struct_dir in struct_dirs:
+        try:
+            state = electrical.born_rebuild_state(find_opt_final(struct_dir))
+        except Exception:
+            state = None
+        if state is not None:
+            due.append((struct_dir, state))
+    return due
+
+
+def batch_born_rebuild(parent_dir, retire_kappa=True):
+    """Rebuild BORN from the converged dielectric mesh wherever it is due.
+
+    The BORN run's own k-mesh is the coarsest point of Branch B's dielectric
+    check; when its epsilon_inf is off the converged mesh's by more than the
+    tolerance (recorded by the Branch B collect), BORN is built again from the
+    converged run (:func:`electrical.rebuild_born`). Everything read from the
+    old BORN then needs redoing:
+
+    - the POP frequency is computed again here;
+    - with ``retire_kappa``, kappa results are moved into an ``old_BORN_<time>``
+      folder (:func:`phono3py_process.retire_kappa_results`), so the RTA sweep
+      (Workflow 5 > 3) runs again with the new NAC; without it they are kept
+      and named;
+    - AMSET runs that already finished used the old POP frequency: they are
+      named, and runs submitted from now on use the new one.
+
+    Returns the names of the structures rebuilt.
+    """
+    import time
+
+    say("Rebuilding BORN files from the converged dielectric meshes")
+    due = born_rebuilds_due(parent_dir)
+    if not due:
+        print(
+            "No BORN file needs rebuilding: none differs from its converged "
+            "dielectric mesh by more than the tolerance (or Branch B has not "
+            "been collected yet - Workflow 6 > 2 makes that check)."
+        )
+        return []
+    folder_name = time.strftime("old_BORN_%Y%m%d-%H%M%S")
+    rebuilt, failed, moved, kept, amset_used = [], [], [], [], []
+    for struct_dir, _state in progress(due):
+        print(f"\n=== {struct_dir.name}")
+        opt_path = find_opt_final(struct_dir)
+        try:
+            label = electrical.rebuild_born(opt_path)
+        except Exception as exc:
+            label = None
+            print(f"ERROR processing {struct_dir}: {_describe_exc(exc)}")
+        if label is None:
+            failed.append(struct_dir.name)
+            continue
+        rebuilt.append(struct_dir.name)
+        if phono3py_process.kappa_results_exist(opt_path):
+            if retire_kappa:
+                n = phono3py_process.retire_kappa_results(opt_path, folder_name)
+                print(f"  {n} kappa result file(s) moved into {folder_name}/.")
+                moved.append(struct_dir.name)
+            else:
+                kept.append(struct_dir.name)
+        amset_dir = struct_dir / amset_runs.AMSET_DIR_NAME
+        if amset_dir.is_dir() and any(amset_dir.rglob("transport_*.json")):
+            amset_used.append(struct_dir.name)
+    print(
+        f"\nBORN rebuild complete: {len(rebuilt)} rebuilt, {len(failed)} failed"
+        + (f" ({', '.join(failed)})" if failed else "") + "."
+    )
+    if moved:
+        print(
+            f"Kappa results made with the old BORN moved aside ({', '.join(moved)}): "
+            "run the RTA sweep again (Workflow 5 > 3), then collect it (5 > 4)."
+        )
+    if kept:
+        print(
+            f"Kappa results made with the old BORN were kept ({', '.join(kept)}): "
+            "their NAC used the old Born charges."
+        )
+    if amset_used:
+        print(
+            "Finished AMSET runs used the old POP frequency "
+            f"({', '.join(amset_used)}); runs submitted from now on use the new "
+            "one."
+        )
+    if rebuilt:
+        # BORN changed: the POP frequency built from it is out of date
+        batch_pop_frequencies(parent_dir, auto=True)
+    return rebuilt
+
+
 def pop_pending(parent_dir):
     """Structures under ``parent_dir`` whose POP frequency needs computing.
 
@@ -3347,24 +3462,45 @@ ELECTRICAL_SUBMIT = {
 }
 
 
+def unstable_structures(parent_dir):
+    """Names of the structures whose last recorded stability check found
+    imaginary modes (and that are not superseded). Quiet."""
+    import contextlib
+    import io
+
+    from gogophono.workflow import status_report as sr
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        struct_dirs = _optimised_structure_dirs(parent_dir)
+    return [
+        d.name for d in struct_dirs
+        if (d / PHON_DIR_NAME / "FORCE_SETS").is_file()
+        and sr.stability_status(d)["unstable"]
+    ]
+
+
 def batch_electrical_submit(
-    parent_dir, resources, dry_run=False, properties=electrical.PROPERTIES
+    parent_dir, resources, dry_run=False, properties=electrical.DEFAULT_PROPERTIES,
+    allow_unstable=False,
 ):
     """Set up and submit the chosen electrical calculations for every structure.
 
     Each property is skipped for a structure where it is already finished or
     queued (see :func:`electrical.property_states`), so the step can be re-run
     as structures are added. The dielectric check needs the structure's BORN
-    run set up first (Batch BORN / dielectric).
+    run set up first (Batch BORN / dielectric). Structures with imaginary
+    harmonic modes are skipped and listed unless ``allow_unstable``: phono3py
+    stops them too, so they would never reach zT.
     """
     say("Running batch electrical property submission")
     struct_dirs = _optimised_structure_dirs(parent_dir)
     if not struct_dirs:
         return
 
+    unstable = set() if allow_unstable else set(unstable_structures(parent_dir))
     counts = {p: [0, 0, 0] for p in properties}  # submitted, skipped, failed
     existing = {p: ([], []) for p in properties}  # done, queued
-    no_born = []
+    no_born, held = [], []
     for struct_dir in progress(struct_dirs):
         say(f"Running path {struct_dir}")
         opt_path = find_opt_final(struct_dir)
@@ -3372,6 +3508,11 @@ def batch_electrical_submit(
             for p in properties:
                 counts[p][1] += 1
             print(f"NO OPTIMISATION DATA FOR {struct_dir}! SKIPPING")
+            continue
+        if struct_dir.name in unstable:
+            for p in properties:
+                counts[p][1] += 1
+            held.append(struct_dir.name)
             continue
         states = electrical.property_states(struct_dir)
         for prop in properties:
@@ -3408,6 +3549,11 @@ def batch_electrical_submit(
         print(
             "  No BORN/dielectric run set up yet (submit it with Batch BORN / "
             f"dielectric first) - dielectric check skipped: {', '.join(no_born)}"
+        )
+    if held:
+        print(
+            "  Skipped as dynamically unstable (follow their soft modes first, "
+            f"Workflow 3 > 4, or include them when asked): {', '.join(held)}"
         )
 
 

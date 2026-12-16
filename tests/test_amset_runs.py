@@ -561,9 +561,11 @@ class ReadinessTests(_Structure):
         self.assertIn("'Workflow 6 > 2' means\noption 6 on the Workflow menu", text)
         self.assertIn("waiting  5 Phono3py (A)     after the phonons (stage 3)", text)
         self.assertIn(
-            "TO DO    6 Electrical (B)   1/5 calculations finished, 3 not submitted",
+            "TO DO    6 Electrical (B)   1/4 calculations finished, 2 not submitted",
             text,
         )
+        # the HSE06 gap is not counted until it is asked for
+        self.assertIn("optional: HSE06 gap run not run", text)
         self.assertIn("-> Workflow 6 > 1 (submit the Branch B calculations)", text)
         self.assertIn("Band structure  : COMPLETE", text)
         self.assertIn("Elastic         : queued / running", text)
@@ -611,8 +613,10 @@ class ReadinessTests(_Structure):
     def test_nothing_started_is_one_line(self):
         shutil.rmtree(electrical.elec_folder(self.opt))
         text = self._report()
+        # with no phonon setup there is no BORN run for its dielectric check
         self.assertIn(
-            "TO DO    6 Electrical (B)   not started -> Workflow 6 > 1", text
+            "waiting  6 Electrical (B)   after the BORN run is set up (Workflow 4 > 1)",
+            text,
         )
         self.assertIn(
             "waiting  7 AMSET            needs Branch B (stage 6) and the POP "

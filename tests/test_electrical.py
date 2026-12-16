@@ -282,9 +282,8 @@ class BatchTests(_Case):
         }
         with mock.patch.dict(workflow.ELECTRICAL_SUBMIT, fake):
             workflow.batch_electrical_submit(self.tmp, RES, dry_run=True)
-        self.assertEqual(
-            called, ["wavefunction", "hybrid_gap", "elastic", "deformation"]
-        )
+        # the HSE06 gap only on request
+        self.assertEqual(called, ["wavefunction", "elastic", "deformation"])
 
     def test_finished_property_is_skipped(self):
         from gogophono.workflow import workflow

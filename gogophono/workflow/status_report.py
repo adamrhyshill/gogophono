@@ -460,6 +460,7 @@ def phonopy_status(struct_dir):
         "born_calc_failed": born_calc_failed,
         "born_file_text": born_file_text,
         "born_file": born_file,
+        "born_calc_set_up": (born_calc_dir / "INCAR").is_file(),
         "stability_text": (
             stability["text"] if stability else "pending (needs FORCE_SETS)"
         ),
@@ -764,6 +765,7 @@ ACTIONS = {
     "phon_soft": ("Workflow 3 > 4", "follow soft modes"),
     "born_submit": ("Workflow 4 > 1", "submit BORN / dielectric runs"),
     "born_generate": ("Workflow 4 > 2", "generate BORN files"),
+    "born_rebuild": ("Workflow 4 > 3", "rebuild BORN from the converged mesh"),
     "p3_submit": ("Workflow 5 > 1", "phono3py displacements + force calcs"),
     "p3_fc": ("Workflow 5 > 2", "phono3py force constants"),
     "p3_sweep": ("Workflow 5 > 3", "q-point convergence sweep"),
@@ -924,15 +926,33 @@ def _stage_phonons(status, replaced):
 
 def _stage_born(status):
     ph = status["phonopy"]
+    born = status.get("born") or {}
     if not status["optimised"] or not ph["started"]:
         return Stage("wait", "4 BORN", "after the phonon setup (Workflow 3 > 1)")
     if ph["born_file"]:
+        rebuild = born.get("rebuild")
+        if rebuild:
+            return Stage(
+                "next", "4 BORN",
+                f"BORN built on a coarse mesh: epsilon_inf {100 * rebuild['change']:.1f}% "
+                f"off the converged {rebuild['label']}", "born_rebuild",
+            )
         return Stage("done", "4 BORN", "BORN file written")
     if ph["born_calc_failed"]:
         return Stage("fail", "4 BORN", "dielectric run FAILED", "born_submit")
     if ph["born_calc_done"]:
         return Stage("next", "4 BORN", "dielectric run finished", "born_generate")
     if ph["born_calc_text"].startswith("not started"):
+        if born.get("kind") == "metal":
+            return Stage("done", "4 BORN", "not needed - a metal (semi-local gap "
+                         f"{born['gap']:.3f} eV)")
+        if born.get("semiconductor"):
+            return Stage("next", "4 BORN",
+                         f"not submitted (a semiconductor: {born['semiconductor']})",
+                         "born_submit")
+        if born.get("kind") == "missing":
+            return Stage("next", "4 BORN", f"not submitted (gap {born['gap']:.3f} eV)",
+                         "born_submit")
         return Stage("next", "4 BORN", "not submitted (skip for a metal)",
                      "born_submit")
     if ph["born_calc_text"].startswith(NOT_SUBMITTED):
@@ -960,6 +980,8 @@ def _stage_phono3py(status):
     if not status["phonopy"].get("force_sets"):
         return Stage("wait", name, "after the phonons (stage 3)")
     if not p3s["started"]:
+        if status["phonopy"].get("unstable"):
+            return Stage("wait", name, _UNSTABLE_WAIT)
         return Stage("next", name, "not started", "p3_submit")
     details = [
         f"Displacements : {p3s['disp_text']}",
@@ -1019,6 +1041,23 @@ def _stage_phono3py(status):
                  "p3_collect", details=details)
 
 
+# a structure with imaginary modes goes no further until they are followed
+_UNSTABLE_WAIT = "unstable - follow its soft modes first (stage 3)"
+# Branch B calculations a structure does without unless asked for: the HSE06
+# gap is the costliest of them, and AMSET runs without it (bands unscissored)
+_OPTIONAL_ELECTRICAL = ("hybrid_gap",)
+
+
+def _branch_b_can_start(status):
+    """Branch B starts once the BORN run is set up - its dielectric check
+    starts from it - or when a metal needs none."""
+    ph = status["phonopy"]
+    return bool(
+        ph.get("born_calc_set_up") or ph.get("born_file")
+        or (status.get("born") or {}).get("kind") == "metal"
+    )
+
+
 def _stage_electrical(status):
     elec = status["electrical"]
     name = "6 Electrical (B)"
@@ -1027,11 +1066,25 @@ def _stage_electrical(status):
     if elec.get("error"):
         return Stage("fail", name, elec["text"])
     if not elec["started"]:
+        if status["phonopy"].get("unstable"):
+            return Stage("wait", name, _UNSTABLE_WAIT)
+        if not _branch_b_can_start(status):
+            return Stage("wait", name, "after the BORN run is set up (Workflow 4 > 1)"
+                         " - its dielectric check starts from it")
         return Stage("next", name, "not started", "elec_submit")
-    states = elec.get("states", {})
+    states = dict(elec.get("states", {}))
     details = [f"{label:<16}: {text}" for label, text in elec["rows"]]
     details.append(f"{'Band gaps':<16}: {elec['gaps_text']}")
-    counted = f"{elec['n_done']}/{elec['n_total']} calculations finished"
+    # an optional calculation never set up is left out of the count
+    for prop in _OPTIONAL_ELECTRICAL:
+        if states.get(prop) == "none":
+            del states[prop]
+            details.append(
+                f"optional: {_ELEC_SHORT.get(prop, prop)} not run (pick it in "
+                "Workflow 6 > 1 to scissor the bands)"
+            )
+    n_done = sum(state == "complete" for state in states.values())
+    counted = f"{n_done}/{len(states)} calculations finished"
     unsent = [s for s in states.values() if s in ("prepared", "none")]
     running = [s for s in states.values() if s in ("submitted", "unknown")]
     if unsent:
@@ -1060,6 +1113,22 @@ def _stage_amset(status):
     if not amset["ready"]:
         missing = ", ".join(m.label for m in amset["missing"])
         steps = [f"{m.label:<29} {m.step}" for m in amset["missing"]]
+        if (status.get("born") or {}).get("kind") == "metal":
+            from gogophono.phonopy_calcs.phonopy_process import SEMICONDUCTOR_MARKER
+
+            # a metal has no dielectric tensors or POP frequency to give
+            return Stage(
+                "wait", name, "treated as a metal - it has no dielectric or POP "
+                "frequency for AMSET",
+                details=[
+                    "If it is a semiconductor whose gap PBE closes: run the HSE06 "
+                    "gap (Workflow 6 > 1),",
+                    f"or create an empty file named {SEMICONDUCTOR_MARKER} in the "
+                    "structure's folder;",
+                    "then it needs a BORN run (Workflow 4 > 1) like any "
+                    "semiconductor.",
+                ],
+            )
         return Stage("wait", name, f"needs: {missing}", details=steps + optional)
     if amset.get("results"):
         return Stage("done", name, amset["progress_text"])
@@ -1327,6 +1396,24 @@ def screen_status(struct_dir, processed=True):
     return dict(result, text=f"not needed ({detail})")
 
 
+def born_facts(struct_dir):
+    """What the BORN stage needs to know beyond the files: ``kind`` (from
+    :func:`phonopy_process.born_status`), the semi-local ``gap``, the
+    ``semiconductor`` reason for a gapless one treated as gapped, and a due
+    ``rebuild`` (:func:`electrical.born_rebuild_state`)."""
+    from gogophono.phonopy_calcs import phonopy_process as pp
+    from gogophono.tensors import electrical
+
+    opt_dir = find_opt_final(Path(struct_dir))
+    kind, gap = pp.born_status(opt_dir)
+    facts = {"kind": kind, "gap": gap, "semiconductor": None, "rebuild": None}
+    if kind == "missing" and gap is not None and gap <= pp.METALLIC_GAP:
+        facts["semiconductor"] = pp.semiconductor_reason(opt_dir)
+    if kind == "present":
+        facts["rebuild"] = electrical.born_rebuild_state(opt_dir)
+    return facts
+
+
 def structure_status(struct_dir):
     """Collect the full pipeline status for a single structure folder."""
     conv_dir = Path(struct_dir) / CONV_DIR_NAME
@@ -1341,6 +1428,12 @@ def structure_status(struct_dir):
     elec = {"started": False}
     pop = {"done": False, "text": ""}
     amset = {"started": False, "ready": False, "results": False}
+    born = {}
+    if opt["optimised"] and phonopy.get("started"):
+        try:
+            born = born_facts(struct_dir)
+        except Exception:
+            born = {}
     if opt["optimised"]:
         for name, read in (
             ("electrical", electrical_status), ("pop", pop_status),
@@ -1372,6 +1465,7 @@ def structure_status(struct_dir):
         "optimised": opt["optimised"],
         "opt_failed": opt["failed"],
         "phonopy": phonopy,
+        "born": born,
         "phono3py": phono3py,
         "electrical": elec,
         "pop": pop,

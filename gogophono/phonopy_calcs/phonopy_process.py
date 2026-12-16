@@ -2959,6 +2959,39 @@ def _prepare_pead(born_folder_path, gap):
     return field
 
 
+# Semi-local functionals (PBE) close small gaps, so a narrow-gap semiconductor
+# can look metallic in the optimisation's bands - and a "metal" gets no BORN,
+# no NAC in phono3py and no POP frequency for AMSET. Either of these says it is
+# a semiconductor after all: an HSE06 gap from Branch B (band_gap.yaml), or an
+# empty file with this name in the structure's folder, made by the user.
+SEMICONDUCTOR_MARKER = "treat_as_semiconductor"
+
+
+def _hybrid_gap(opt_folder_path):
+    """The HSE06 gap Branch B recorded (band_gap.yaml), or None."""
+    import yaml
+
+    path = _analysis_folder(opt_folder_path, ANALYSIS_SUBDIRS[ELEC_DIR_NAME]) / (
+        "band_gap.yaml"
+    )
+    try:
+        record = yaml.safe_load(path.read_text()) or {}
+        return float(record["hybrid_gap"]["gap"])
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
+        return None
+
+
+def semiconductor_reason(opt_folder_path):
+    """Why a structure whose semi-local bands have no gap is still treated as
+    a semiconductor - the marker file or an HSE06 gap - or None."""
+    if (Path(opt_folder_path).parent / SEMICONDUCTOR_MARKER).exists():
+        return f"marked as a semiconductor (the {SEMICONDUCTOR_MARKER} file)"
+    hybrid = _hybrid_gap(opt_folder_path)
+    if hybrid is not None and hybrid > METALLIC_GAP:
+        return f"HSE06 gap {hybrid:.3f} eV"
+    return None
+
+
 def born_status(opt_folder_path):
     """Whether this structure has the BORN file its later stages need.
 
@@ -2974,7 +3007,9 @@ def born_status(opt_folder_path):
         "missing"  no BORN, but the material is gapped - NAC would be skipped
         "unknown"  no BORN, and the band gap could not be read to judge
 
-    ``gap_eV`` is None when the gap was not read (it is not needed when present).
+    A gap at or below METALLIC_GAP still counts as gapped ("missing") when
+    :func:`semiconductor_reason` gives a reason. ``gap_eV`` is the semi-local
+    gap, None when it was not read (it is not needed when present).
     """
     if (_phon_folder(opt_folder_path) / "BORN").exists():
         return "present", None
@@ -2982,7 +3017,21 @@ def born_status(opt_folder_path):
     if gap_result is None:
         return "unknown", None
     gap = gap_result[0]
-    return ("metal" if gap <= METALLIC_GAP else "missing"), gap
+    if gap <= METALLIC_GAP and not semiconductor_reason(opt_folder_path):
+        return "metal", gap
+    return "missing", gap
+
+
+def _gapless_semiconductor_warning(gap, reason):
+    """The caveat for a dielectric run on bands with no gap, for a structure
+    treated as a semiconductor all the same."""
+    return (
+        f"WARNING: the semi-local bands have no gap ({gap:.3f} eV), but this "
+        f"structure is treated as a semiconductor ({reason}). A dielectric run on "
+        "gapless bands can fail or give a very large epsilon_inf: check the "
+        "result before using it, or set the run up with a functional that opens "
+        "the gap (+U or a hybrid INCAR in born_calc)."
+    )
 
 
 def report_band_gap(opt_folder_path):
@@ -3005,12 +3054,18 @@ def report_band_gap(opt_folder_path):
     gap, vbm, cbm = result
     print(f"Band gap: {gap:.3f} eV  (VBM {vbm:.3f} eV, CBM {cbm:.3f} eV)")
 
-    if gap <= METALLIC_GAP:
+    reason = semiconductor_reason(opt_folder_path) if gap <= METALLIC_GAP else None
+    if reason:
+        print(_gapless_semiconductor_warning(gap, reason))
+    elif gap <= METALLIC_GAP:
         print(
             "*** METALLIC. The dielectric tensor and Born effective charges are "
             "not defined for a metal - the conduction electrons screen the field "
             "completely - so there is no BORN file to compute and no LO-TO "
-            "splitting to correct for. Run the band/DOS steps without one. ***"
+            "splitting to correct for. Run the band/DOS steps without one. ***\n"
+            "If it is a semiconductor whose gap PBE closes, run the HSE06 gap "
+            f"(Branch B) or create an empty file named {SEMICONDUCTOR_MARKER} in "
+            "the structure's folder, then submit this run again."
         )
     elif gap < NEAR_METALLIC_GAP:
         print(
@@ -3128,7 +3183,13 @@ def phonopy_born_submit(
     # quantities this computes do not exist
     gap_result = vp.get_band_gap_from_dir(opt_folder_path)
     gap = gap_result[0] if gap_result is not None else None
-    if gap is not None and gap <= METALLIC_GAP:
+    reason = (
+        semiconductor_reason(opt_folder_path)
+        if gap is not None and gap <= METALLIC_GAP else None
+    )
+    if reason:
+        print(_gapless_semiconductor_warning(gap, reason))
+    elif gap is not None and gap <= METALLIC_GAP:
         print(
             f"*** WARNING: the optimisation has no band gap ({gap:.3f} eV). "
             "The dielectric tensor and Born charges are not defined for a metal, "
@@ -3267,7 +3328,22 @@ def _primitive_matrix(disp_yaml_path):
     return rows
 
 
-def phonopy_born_generate(opt_folder_path):
+# which run the BORN file was last built from, beside it in the phonopy folder
+BORN_SOURCE_RECORD = "born_source.json"
+
+
+def read_born_source(opt_folder_path):
+    """The folder the BORN file was built from, or None when not recorded
+    (BORN files made before the record was kept came from born_calc)."""
+    struct = Path(opt_folder_path).parent
+    try:
+        data = json.loads((_phon_folder(opt_folder_path) / BORN_SOURCE_RECORD).read_text())
+        return (struct / data["folder"]).resolve()
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def phonopy_born_generate(opt_folder_path, source=None):
     """Generate the BORN file from a completed dielectric/Born-charge calculation.
 
     Runs ``phonopy-vasp-born`` on born_calc/vasprun.xml (with the primitive
@@ -3275,10 +3351,13 @@ def phonopy_born_generate(opt_folder_path):
     the displacements) and writes the result to a
     BORN file in the phonopy folder, where phonopy-load picks it up for the
     non-analytical term correction. Works for either method the run was set up
-    with (LEPSILON or LCALCEPS). Returns the BORN path, or None on failure.
+    with (LEPSILON or LCALCEPS). ``source`` reads another finished run with the
+    same inputs instead - one of Branch B's denser dielectric meshes, when the
+    BORN run's own mesh is not converged. Which run was used is recorded in
+    :data:`BORN_SOURCE_RECORD`. Returns the BORN path, or None on failure.
     """
     phon_folder_path = _phon_folder(opt_folder_path)
-    born_folder_path = Path(phon_folder_path / "born_calc")
+    born_folder_path = Path(source) if source else Path(phon_folder_path / "born_calc")
 
     vasprun_path = Path(born_folder_path / "vasprun.xml")
     if not vasprun_path.exists():
@@ -3330,6 +3409,14 @@ def phonopy_born_generate(opt_folder_path):
     born_path = Path(phon_folder_path / "BORN")
     with open(born_path, "w") as born_file:
         born_file.write(result.stdout)
+    struct = Path(opt_folder_path).parent
+    try:
+        relative = Path(os.path.relpath(born_folder_path.resolve(), struct.resolve()))
+        (phon_folder_path / BORN_SOURCE_RECORD).write_text(
+            json.dumps({"folder": relative.as_posix()}, indent=2)
+        )
+    except (OSError, ValueError):
+        pass
 
     print(
         f"BORN file written to {born_path}. It will be used automatically for "
