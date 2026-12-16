@@ -40,9 +40,13 @@ import os
 from pathlib import Path
 
 import gogophono.tools.vasp_parse as vp
-from gogophono.tools import supersede
+from gogophono.tools import submission, supersede
 from gogophono.convergence import conv_points
-from gogophono.convergence.conv_process import get_conv_val
+from gogophono.convergence.conv_process import (
+    CONV_SCRIPT_NAME,
+    get_conv_val,
+    read_processed_record,
+)
 from gogophono.io_menu.file_validation import (
     validate_conv_dir,
     validate_opt_dir,
@@ -56,6 +60,15 @@ PHON_DIR_NAME = "2_phonopy_calcs"
 PHON3PY_DIR_NAME = "3_phono3py_calcs"
 GAS_DIR_NAME = "Gas_mols"
 CONV_CSV_NAME = "convergence_test.csv"
+# how a stage whose jobs were set up but never queued (a dry run, a refused
+# submission, a setup that stopped part way) starts its status text
+NOT_SUBMITTED = "NOT submitted"
+
+# the job scripts each stage records its submission against (see
+# tools/submission.py), for telling "queued" from "never submitted"
+PHON_FORCES_SUB_GLOB = "phonopy_forces_VASP*.sub"
+BORN_SUB_NAME = "phonopy_born_VASP.sub"
+KAPPA_SUB_NAME = "phono3py_kappa_rta.sub"
 
 
 # --- Failure detection -----------------------------------------------------
@@ -207,9 +220,15 @@ def convergence_status(conv_dir):
     else:
         done = 0
     if not done:
-        # no results yet: either still queued, or died before writing any row
+        # no results yet: still queued, died before writing any row, or never
+        # handed to the scheduler at all (the submission record says which)
         if has_failure_signature(conv_dir):
             return ("FAILED (no convergence output written)", 0, None)
+        state = submission.job_state(conv_dir, CONV_SCRIPT_NAME)
+        if state == "none":
+            return (f"{NOT_SUBMITTED} (setup stopped before the job script)", 0, None)
+        if state == "prepared":
+            return (f"{NOT_SUBMITTED} (dry run or refused submission)", 0, None)
         return ("queued / no output yet", 0, None)
 
     total = convergence_total(conv_dir)
@@ -312,6 +331,18 @@ def optimisation_report(struct_dir):
     }
 
 
+def _unstarted_text(folder, script_glob, has_output=False):
+    """Status text for jobs in ``folder`` that have left no output: queued,
+    or never handed to the scheduler (from the submission record beside the
+    job script - see :func:`gogophono.tools.submission.job_state`)."""
+    state = submission.job_state(folder, script_glob, has_output=has_output)
+    if state == "prepared":
+        return f"{NOT_SUBMITTED} (dry run or refused submission)"
+    if state == "none":
+        return f"{NOT_SUBMITTED} (no job script)"
+    return "queued / no output yet"
+
+
 def _force_run_tally(phon_dir):
     """(completed, failed, total) over the disp-XXX force run folders."""
     completed = failed = total = 0
@@ -382,7 +413,10 @@ def phonopy_status(struct_dir):
     elif n_forces:
         force_text = f"running ({n_forces}/{n_disp} completed)"
     else:
-        force_text = "queued / no output yet"
+        force_text = _unstarted_text(
+            phon_dir, PHON_FORCES_SUB_GLOB,
+            has_output=any(d.is_dir() for d in phon_dir.glob("disp-*")),
+        )
     forces_done = displaced and n_forces >= n_disp
 
     # 3) FORCE_SETS
@@ -401,8 +435,7 @@ def phonopy_status(struct_dir):
             "complete": "COMPLETE",
             "failed": "FAILED",
             "running": "queued / running",
-            "not_started": "queued / no output yet",
-        }[state]
+        }.get(state) or _unstarted_text(born_calc_dir, BORN_SUB_NAME)
         born_calc_done = state == "complete"
         born_calc_failed = state == "failed"
 
@@ -554,7 +587,9 @@ def phono3py_status(struct_dir):
     elif n_forces:
         force_text = f"running ({n_forces}/{n_disp} completed)"
     else:
-        force_text = "queued / no output yet"
+        force_text = {
+            "prepared": f"{NOT_SUBMITTED} (dry run or refused submission)",
+        }.get(p3.forces_submission_state(phon3), "queued / no output yet")
 
     def _done(name):
         return "DONE" if (phon3 / name).is_file() else "pending"
@@ -575,6 +610,17 @@ def phono3py_status(struct_dir):
         )
     else:
         selection_text = "pending"
+    # the RTA sweep: meshes submitted with no result yet (queued, running or
+    # stopped), results the mesh choice has not seen, and whether the sweep's
+    # job script was ever queued
+    queued_meshes = p3._queued_kappa_meshes(phon3, "rta")
+    new_files = p3.kappa_files_since_selection(opt_dir, "rta")
+    sweep_state = submission.job_state(phon3, KAPPA_SUB_NAME)
+    # meshes the choice was made without, on purpose (a partial collect):
+    # they do not hold the stage back, but a result from one asks for the
+    # sweep to be collected again (new_files)
+    accepted = [list(m) for m in (selection or {}).get("unfinished_meshes") or []]
+    n_without = sum(list(m) in accepted for m in queued_meshes)
     analysis = Path(struct_dir) / "analysis" / "lattice_thermal"
     export_text = "DONE" if (analysis / "kappa_lattice_vs_T.csv").is_file() else (
         "pending"
@@ -588,6 +634,12 @@ def phono3py_status(struct_dir):
         "forces_done": displaced and n_forces >= n_disp,
         "fc_done": (phon3 / "fc2.hdf5").is_file() and (phon3 / "fc3.hdf5").is_file(),
         "n_kappa": sum(len(p3._kappa_files(phon3, m)) for m in p3.TRANSPORT_MODES),
+        "n_rta": len(p3._kappa_files(phon3, "rta")),
+        "n_queued": len(queued_meshes),
+        "n_without": n_without,
+        "n_new": len(new_files),
+        "sweep_unsent": sweep_state == "prepared",
+        "forces_unsent": force_text.startswith(NOT_SUBMITTED),
         "selected": bool(selection and selection.get("mesh")),
         "exported": export_text == "DONE",
         "force_text": force_text,
@@ -703,7 +755,7 @@ ACTIONS = {
     "conv_submit": ("Workflow 1 > 1", "set up + submit convergence tests"),
     "conv_process": ("Workflow 1 > 2", "compute convergence thresholds"),
     "screen": ("Workflow 1 > 3", "magnetic order screen"),
-    "conv_resubmit": ("Workflow 1 > 4", "resubmit failed convergence tests"),
+    "conv_resubmit": ("Workflow 1 > 4", "(re)submit unfinished convergence tests"),
     "opt_submit": ("Workflow 2 > 1", "submit optimisations"),
     "opt_restart": ("Workflow 2 > 5", "restart stalled optimisations"),
     "phon_submit": ("Workflow 3 > 1", "phonopy setup + force calcs"),
@@ -772,14 +824,42 @@ def _stage_convergence(status):
     conv, proc = status["conv_text"], status["proc_text"]
     screen = status["screen"]
     details = [f"Magnetic screen: {screen['text']}"] if screen["relevant"] else []
-    if status["conv_failed"]:
-        return Stage("fail", "1 Convergence", conv, "conv_resubmit", details=details)
-    if not status["conv_done"]:
-        return Stage("run", "1 Convergence", conv, then="conv_process", details=details)
-    if not status["processed"]:
-        return Stage("next", "1 Convergence", "tests finished", "conv_process")
+    record = status.get("conv_record") or {}
+    used, n_done = record.get("points_used"), status.get("conv_n_done", 0)
+    total = status.get("conv_n_total") or record.get("points_total") or "?"
+    if status["processed"] and used is not None and n_done > used:
+        # points finished after the thresholds were set from part of the sweep
+        return Stage(
+            "next", "1 Convergence",
+            f"thresholds set from {used} of {total} points; {n_done} have "
+            "finished now - compute them again", "conv_process",
+            details=details
+            + ["An optimisation already set up keeps the settings it was given."],
+        )
     k_text = proc.replace("DONE - ", "").replace("DONE", "").strip()
-    text = conv + (f"; {k_text}" if k_text else "")
+    if status["processed"] and not status["conv_done"] and used is not None:
+        # thresholds set on purpose from part of the sweep (a partial
+        # collect): done, labelled, until more points finish
+        rest = "FAILED" if status["conv_failed"] else "unfinished"
+        text = f"thresholds set from {used} of {total} points (the rest {rest})"
+    else:
+        if status["conv_failed"]:
+            return Stage("fail", "1 Convergence", conv, "conv_resubmit",
+                         details=details)
+        if conv.startswith(NOT_SUBMITTED):
+            if status["opt"]["selected_text"] != "not started":
+                # past this stage already, whatever the folder holds now
+                return Stage("done", "1 Convergence",
+                             "no test results here (the optimisation went ahead)")
+            return Stage("next", "1 Convergence", conv, "conv_resubmit",
+                         details=details)
+        if not status["conv_done"]:
+            return Stage("run", "1 Convergence", conv, then="conv_process",
+                         details=details)
+        if not status["processed"]:
+            return Stage("next", "1 Convergence", "tests finished", "conv_process")
+        text = conv
+    text += f"; {k_text}" if k_text else ""
     if screen["needed"] and not screen["done"]:
         if screen["failed"]:
             return Stage("fail", "1 Convergence", "magnetic screen failed",
@@ -835,6 +915,9 @@ def _stage_phonons(status, replaced):
                      details=details)
     if ph["forces_done"]:
         return Stage("next", "3 Phonons", "force calcs finished", "phon_sets")
+    if ph["force_text"].startswith(NOT_SUBMITTED):
+        return Stage("next", "3 Phonons", f"force calcs {ph['force_text']}",
+                     "phon_submit", details=details)
     return Stage("run", "3 Phonons", f"force calcs {ph['force_text']}",
                  then="phon_sets", details=details)
 
@@ -851,6 +934,9 @@ def _stage_born(status):
         return Stage("next", "4 BORN", "dielectric run finished", "born_generate")
     if ph["born_calc_text"].startswith("not started"):
         return Stage("next", "4 BORN", "not submitted (skip for a metal)",
+                     "born_submit")
+    if ph["born_calc_text"].startswith(NOT_SUBMITTED):
+        return Stage("next", "4 BORN", f"dielectric run {ph['born_calc_text']}",
                      "born_submit")
     return Stage("run", "4 BORN", f"dielectric run {ph['born_calc_text']}",
                  then="born_generate")
@@ -882,26 +968,55 @@ def _stage_phono3py(status):
         f"Kappa runs    : {p3s['kappa_text']}",
         f"Selected mesh : {p3s['selection_text']}",
     ]
-    if p3s["exported"]:
-        return Stage("done", name,
-                     f"kappa(T) exported (mesh {p3s['selection_text']})")
+    n_queued, n_new = p3s.get("n_queued", 0), p3s.get("n_new", 0)
+    still = f"{n_queued} mesh(es) still queued or running"
+    if p3s["selected"] or p3s["exported"]:
+        # a mesh choice made without a result it could have had asks for the
+        # sweep to be collected again; meshes it was made without on purpose
+        # (a partial collect) only label it
+        mesh = p3s["selection_text"]
+        n_without = p3s.get("n_without", 0)
+        if n_new:
+            return Stage("next", name,
+                         f"{n_new} mesh(es) finished after {mesh} was chosen",
+                         "p3_collect", details=details)
+        if n_queued > n_without:
+            return Stage("run", name,
+                         f"mesh {mesh} chosen; {n_queued - n_without} mesh(es) "
+                         "submitted since are queued or running",
+                         then="p3_collect", details=details)
+        without = (
+            f"; chosen without {n_without} unfinished mesh(es)" if n_without else ""
+        )
+        if p3s["exported"]:
+            return Stage("done", name, f"kappa(T) exported (mesh {mesh}){without}")
+        return Stage("next", name, f"mesh {mesh} selected{without}", "p3_collect")
     if p3s["failed"]:
         return Stage("fail", name, f"force calcs {p3s['force_text']}",
                      details=details)
     if not p3s["displaced"]:
         return Stage("next", name, "no displacements yet", "p3_submit")
+    if p3s.get("forces_unsent"):
+        return Stage("next", name, f"force calcs {p3s['force_text']}",
+                     "p3_submit", details=details)
     if not p3s["forces_done"]:
         return Stage("run", name, f"force calcs {p3s['force_text']}",
                      then="p3_fc", details=details)
     if not p3s["fc_done"]:
         return Stage("next", name, "force calcs finished", "p3_fc")
-    if not p3s["n_kappa"]:
+    if not p3s.get("n_rta", p3s["n_kappa"]):
+        if n_queued:
+            return Stage("run", name, f"RTA sweep: {still}, none finished yet",
+                         then="p3_collect", details=details)
+        if p3s.get("sweep_unsent"):
+            return Stage("next", name, f"RTA sweep {NOT_SUBMITTED} (dry run)",
+                         "p3_sweep", details=details)
         return Stage("next", name, "force constants done", "p3_sweep")
-    if p3s["selected"]:
-        return Stage("next", name, f"mesh {p3s['selection_text']} selected",
-                     "p3_collect")
-    return Stage("run", name, f"RTA sweep: {p3s['kappa_text']}",
-                 then="p3_collect", details=details)
+    if n_queued:
+        return Stage("run", name, f"RTA sweep: {p3s['kappa_text']}; {still}",
+                     then="p3_collect", details=details)
+    return Stage("next", name, f"RTA sweep finished ({p3s['kappa_text']})",
+                 "p3_collect", details=details)
 
 
 def _stage_electrical(status):
@@ -955,18 +1070,37 @@ def _stage_amset(status):
     return Stage("run", name, amset["progress_text"], details=optional)
 
 
-def _stage_zt(status, struct_dir):
+def _stage_zt(status, struct_dir, p3_stage=None, amset_stage=None):
     from gogophono.transport import zt
 
     name = "  zT"
     if not status["optimised"]:
         return Stage("wait", name, "after stages 5 and 7")
     opt_path = find_opt_final(Path(struct_dir))
-    if zt.zt_csv_path(opt_path).is_file():
+    zt_csv = zt.zt_csv_path(opt_path)
+    inputs = [zt.transport_csv_path(opt_path), zt.kappa_csv_path(opt_path)]
+    have_t, have_k = (p.is_file() for p in inputs)
+    # zT is built from the two stages' results; while either is being
+    # collected again (or still running after a partial collect), wait for it
+    redoing = [
+        f"{label} ({stage.name.split()[0]})"
+        for label, stage in (("kappa(T)", p3_stage), ("AMSET", amset_stage))
+        if stage is not None and stage.tag != "done"
+    ]
+    if zt_csv.is_file():
+        if redoing:
+            return Stage("wait", name, f"{zt.ZT_CSV} written, but the "
+                         f"{' and '.join(redoing)} results are being redone")
+        if have_t and have_k and zt_csv.stat().st_mtime < max(
+            p.stat().st_mtime for p in inputs
+        ):
+            return Stage("next", name, "AMSET or kappa(T) results changed since "
+                         f"{zt.ZT_CSV} was written", "zt")
         return Stage("done", name, f"{zt.ZT_CSV} written (figures: Workflow z)")
-    have_t = zt.transport_csv_path(opt_path).is_file()
-    have_k = zt.kappa_csv_path(opt_path).is_file()
     if have_t and have_k:
+        if redoing:
+            return Stage("wait", name,
+                         f"after the {' and '.join(redoing)} results are redone")
         return Stage("next", name, "AMSET and kappa(T) results ready", "zt")
     needs = [
         text for text, ok in (("AMSET results (7)", have_t),
@@ -978,16 +1112,25 @@ def _stage_zt(status, struct_dir):
 def structure_stages(status, struct_dir, replaced=None):
     """The checklist of one structure, as a list of :class:`Stage`."""
     conv = _stage_convergence(status)
+    screen = status["screen"]
+    # thresholds computed while the sweep still runs (chosen on purpose) are
+    # enough for the optimisation: it reads them, not the sweep
+    opt_ready = conv.tag == "done" or (
+        conv.tag == "run" and status["processed"]
+        and not (screen["needed"] and not screen["done"])
+    )
+    p3 = _stage_phono3py(status)
+    amset = _stage_amset(status)
     return [
         conv,
-        _stage_optimisation(status, conv.tag == "done"),
+        _stage_optimisation(status, opt_ready),
         _stage_phonons(status, replaced),
         _stage_born(status),
         _stage_pop(status),
-        _stage_phono3py(status),
+        p3,
         _stage_electrical(status),
-        _stage_amset(status),
-        _stage_zt(status, struct_dir),
+        amset,
+        _stage_zt(status, struct_dir, p3, amset),
     ]
 
 
@@ -1065,7 +1208,9 @@ def amset_status(struct_dir):
         return {"started": False, "ready": False, "results": False}
     ready = amset_runs.readiness(opt_dir, "workflow")
     text, step = amset_runs.stage_progress(opt_dir, "workflow")
-    results = (amset_runs.analysis_folder(opt_dir) / amset_runs.TRANSPORT_CSV).is_file()
+    # results count once they cover what has finished: every run, or the
+    # part collected on purpose with nothing finished since
+    results = amset_runs.results_state(opt_dir) in ("current", "partial")
     return {
         "started": True,
         "ready": ready.ready,
@@ -1215,6 +1360,9 @@ def structure_status(struct_dir):
     return {
         "name": Path(struct_dir).name,
         "conv_text": conv_text,
+        "conv_n_done": done,
+        "conv_n_total": total,
+        "conv_record": read_processed_record(conv_dir),
         "conv_done": total is not None and done >= total,
         "conv_failed": _is_failed_text(conv_text),
         "proc_text": proc_text,

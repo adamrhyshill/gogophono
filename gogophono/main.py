@@ -292,15 +292,43 @@ def _pick_numbered(count, prompt):
 
 
 # loop for user confirmation
-def get_confirm(prompt):
+def get_confirm(prompt, default=None):
+    """y/n question. With ``default`` (True / False), Enter alone answers it."""
     while True:
         response = ask(prompt).strip().lower()
         if response == "y":
             return True
         elif response == "n":
             return False
+        elif response == "" and default is not None:
+            return default
         else:
             print("Invalid input. Please enter 'y' or 'n'.")
+
+
+def _ask_allow_partial(parent_dir, step, mode="rta"):
+    """Before a batch collect step: name the structures whose runs have not all
+    finished, and ask whether to collect them anyway (default no - they are
+    held back and listed). True when they should be included."""
+    unfinished = workflow.unfinished_collects(parent_dir, step, mode)
+    if not unfinished:
+        return False
+    print(
+        f"{len(unfinished)} structure(s) have runs that have not all finished "
+        "(queued, running, or stopped part way):"
+    )
+    for name, detail in unfinished[:10]:
+        print(f"  {name}: {detail}")
+    if len(unfinished) > 10:
+        print(f"  ... and {len(unfinished) - 10} more")
+    print(
+        "Collecting them now judges them on the finished runs only, and the "
+        "next stage would build on that. Without them, they are held back and "
+        "the progress report (Workflow p) says when to collect them."
+    )
+    return get_confirm(
+        "Collect these from their finished runs anyway? (y/N): ", default=False
+    )
 
 
 def prompt_born_method():
@@ -2456,7 +2484,10 @@ def workflow_amset_menu():
                     if parent_dir is None:
                         pause()
                         continue
-                    workflow.batch_amset_collect(parent_dir, stage)
+                    allow_partial = _ask_allow_partial(parent_dir, f"amset_{stage}")
+                    workflow.batch_amset_collect(
+                        parent_dir, stage, allow_partial=allow_partial
+                    )
                     pause()
                 case "5":
                     parent_dir = get_valid_dir("Parent dir containing calculations")
@@ -2924,7 +2955,17 @@ def workflow_convergence_menu():
                     # answers are held in locals and only kept for the next
                     # run once every question is answered, so a cancel part
                     # way through leaves the menu's settings as they were
-                    run_safe = get_confirm("Run in safe mode? (y/n): ")
+                    print(
+                        "Safe mode (recommended) takes the lowest ENCUT / k-mesh "
+                        "whose energy and pressure stay within the thresholds at "
+                        "every finer setting too. Without it, the lowest setting "
+                        "within them is taken even if a finer one strays outside "
+                        "again - cheaper, but it can stop on a lucky point."
+                    )
+                    run_safe = get_confirm(
+                        f"Use safe mode? ({'Y/n' if safe_mode else 'y/N'}): ",
+                        default=safe_mode,
+                    )
                     run_k, run_cut = threshold_k, threshold_cut
                     # check if user wants to change k points conv threshold value
                     if get_confirm("Override KPOINTS convergence threshold? (y/n): "):
@@ -2936,9 +2977,11 @@ def workflow_convergence_menu():
                         run_cut = get_float(
                             "Enter a new value for planewaves cutoff (meV/atom): "
                         )
+                    allow_partial = _ask_allow_partial(parent_dir, "convergence")
                     safe_mode, threshold_k, threshold_cut = run_safe, run_k, run_cut
                     workflow.batch_convergence_param_calc(
-                        parent_dir, safe_mode, threshold_cut, threshold_k
+                        parent_dir, safe_mode, threshold_cut, threshold_k,
+                        allow_partial=allow_partial,
                     )
                     pause()
                 case "3":
@@ -3732,11 +3775,13 @@ def workflow_phono3py_menu():
                         check_temps += [float(v) for v in extra.split(",") if v.strip()]
                     except ValueError:
                         print(f"Could not read those temperatures - using only {temp:g} K.")
+                    allow_partial = _ask_allow_partial(parent_dir, "kappa")
                     workflow.batch_kappa_collect(
                         parent_dir,
                         temp,
                         tolerance_pct=tolerance,
                         check_temperatures=check_temps,
+                        allow_partial=allow_partial,
                     )
                     pause()
                 case "5":

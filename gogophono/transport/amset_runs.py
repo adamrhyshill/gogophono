@@ -242,6 +242,35 @@ def stage_states(struct_dir):
     return {stage: stage_state(struct_dir, stage) for stage in STAGES}
 
 
+def _runs_finished_after(folder, when):
+    """How many runs below ``folder`` finished (wrote their transport file)
+    after the time ``when``."""
+    return sum(
+        path is not None and path.stat().st_mtime > when
+        for path in (transport_file(r) for r in _run_dirs(folder))
+    )
+
+
+def results_state(opt_path):
+    """How amset_transport.csv stands against the production runs:
+
+        None       not collected
+        "current"  every run finished before it was written
+        "stale"    a run finished after it was written - collect again
+        "partial"  written from the runs then finished, on purpose; the rest
+                   have not finished since
+    """
+    results = analysis_folder(opt_path) / TRANSPORT_CSV
+    if not results.is_file():
+        return None
+    folder = stage_folder(opt_path, "production")
+    if _runs_finished_after(folder, results.stat().st_mtime):
+        return "stale"
+    if stage_state(Path(opt_path).parent, "production") == "complete":
+        return "current"
+    return "partial"
+
+
 # ---------------------------------------------------------------------------
 # inputs
 
@@ -491,9 +520,27 @@ def stage_progress(opt_path, route="workflow"):
 
     conv = stage_state(struct_dir, "convergence")
     prod = stage_state(struct_dir, "production")
+    collected = results_state(opt_path)
+    if collected == "current":
+        return f"transport results written ({results.name})", None
+    if collected == "stale":
+        n_after = _runs_finished_after(
+            stage_folder(opt_path, "production"), results.stat().st_mtime
+        )
+        return (
+            f"{n_after} production run(s) finished after the results were "
+            f"collected ({counted('production')})",
+            f"collect them again: {_AMSET_STEPS['collect'][i]}",
+        )
+    if collected == "partial":
+        # collected from part of the grid on purpose: done, labelled, until
+        # more runs finish
+        return (
+            f"transport results written from part of the grid "
+            f"({counted('production')}; the rest unfinished)",
+            None,
+        )
     if prod == "complete":
-        if results.is_file():
-            return f"transport results written ({results.name})", None
         return (
             f"production finished ({counted('production')})",
             f"collect the results: {_AMSET_STEPS['collect'][i]}",
@@ -507,8 +554,25 @@ def stage_progress(opt_path, route="workflow"):
         )
     if record is not None:
         state = "converged" if record.get("converged") else "NOT shown converged"
+        factor = record["interpolation_factor"]
+        finished, total = run_counts(stage_folder(opt_path, "convergence"))
+        used = record.get("finished_runs")
+        if used is not None and finished > used:
+            return (
+                f"{finished - used} convergence run(s) finished after factor "
+                f"{factor} was chosen from {used} of {total}",
+                f"compare the factors again: {_AMSET_STEPS['compare'][i]}",
+            )
+        if used is not None and used < total:
+            # chosen from a partial set on purpose: production may go ahead,
+            # but the comparison is asked for again as more runs finish
+            return (
+                f"interpolation factor {factor} chosen from {used} of {total} "
+                f"convergence runs ({state}; the rest unfinished)",
+                f"production runs: {_AMSET_STEPS['production'][i]}",
+            )
         return (
-            f"interpolation factor {record['interpolation_factor']} chosen ({state})",
+            f"interpolation factor {factor} chosen ({state})",
             f"production runs: {_AMSET_STEPS['production'][i]}",
         )
     if conv == "complete":
@@ -893,8 +957,9 @@ def convergence_collect(opt_path, tol=CONV_TOL, seebeck_floor=SEEBECK_FLOOR):
         return None
     if finished < total:
         print(
-            f"NOTE: {finished} of {total} convergence runs have finished; "
-            "comparing the points they share."
+            f"WARNING: only {finished} of {total} convergence runs have finished; "
+            "comparing the points they share. Compare again once the rest "
+            "finish - the chosen factor may change."
         )
 
     factor, converged, comparisons = choose_factor(results, tol, seebeck_floor)
@@ -930,6 +995,10 @@ def convergence_collect(opt_path, tol=CONV_TOL, seebeck_floor=SEEBECK_FLOOR):
         "seebeck_floor_uV_K": seebeck_floor,
         "factors": sorted(results),
         "runs_finished": f"{finished} of {total}",
+        # as numbers, for the progress report: runs that finish after this
+        # comparison mean it should be made again
+        "finished_runs": finished,
+        "total_runs": total,
         "comparisons": [
             {
                 "factors": [a, b],
@@ -1025,7 +1094,10 @@ def production_collect(opt_path):
         )
         return None
     if finished < total:
-        print(f"WARNING: only {finished} of {total} production runs have finished.")
+        print(
+            f"WARNING: only {finished} of {total} production runs have finished; "
+            "the results cover those only. Collect again once the rest finish."
+        )
     rows = _sorted_rows(rows)
     out_dir = analysis_folder(opt_path)
     out_dir.mkdir(parents=True, exist_ok=True)

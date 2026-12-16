@@ -249,7 +249,10 @@ def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
                 "No value meets the condition. Check convergence achieved for reference, or run without safe_mode (risky)."
             )
     else:
-        # Find the first row where column 'relative_p_ext [kbar]' is less than the threshold
+        # the first (coarsest) row within both thresholds, whatever the finer
+        # rows do. Stopping at it is the whole point: the reference row always
+        # passes (it is compared with itself), so carrying on would always
+        # end on the most expensive setting.
         for i in range(len(conv_df)):
             if (
                 conv_df.loc[i, "relative_p_ext [kbar]"] < threshold_k
@@ -261,6 +264,12 @@ def find_conv_values(conv_df, threshold_cut, threshold_k, safe_mode):
                     first_valid_row[["nk_1", "nk_2", "nk_3"]].iloc[0].tolist()
                 )
                 chosen_cutoff = float(first_valid_row.iloc[0]["Cutoff [eV]"])
+                break
+        else:
+            print(
+                "No value meets the condition. Check convergence achieved for "
+                "reference."
+            )
 
     # print(chosen_cutoff)
     # print(chosen_k_points)
@@ -271,10 +280,13 @@ def _refresh_conv_csv(conv_dir):
     """Rebuild a planned test's convergence_test.csv from its point results
     (points finishing together can race to write it), and warn when some
     points have not finished: the reference values are then taken from the
-    finest point that did run."""
+    finest point that did run.
+
+    Returns the number of planned points, or None for a test set up before
+    points were planned."""
     points = conv_points.read_plan(conv_dir)
     if points is None:
-        return
+        return None
     conv_points.adopt_finished_runs(conv_dir, points)
     conv_points.write_csv(conv_dir, points)
     missing = conv_points.missing_indices(conv_dir, points)
@@ -285,6 +297,41 @@ def _refresh_conv_csv(conv_dir):
             f"{hpc.index_ranges(missing)}). The thresholds are judged against "
             "the finest point that ran; resubmit the rest for a full sweep."
         )
+    return len(points)
+
+
+# Written beside INCAR_CONV / KPOINTS_CONV: how many of the test's points the
+# thresholds were judged from, so the progress report can say when points
+# finished after the thresholds were set (and they should be processed again).
+PROCESSED_RECORD = "thresholds_processed.json"
+
+
+def write_processed_record(conv_dir, points_used, points_total):
+    import json
+
+    try:
+        (Path(conv_dir) / PROCESSED_RECORD).write_text(
+            json.dumps(
+                {"points_used": points_used, "points_total": points_total}, indent=2
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass  # only read by the progress report
+
+
+def read_processed_record(conv_dir):
+    """``{"points_used", "points_total"}`` from the last threshold processing,
+    or None (not processed, or processed before this was recorded)."""
+    import json
+
+    try:
+        record = json.loads(
+            (Path(conv_dir) / PROCESSED_RECORD).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
 
 
 def process_conv(
@@ -299,7 +346,7 @@ def process_conv(
 
         # Path to convergence output csv
         conv_path = Path(conv_csv_path)
-        _refresh_conv_csv(conv_path.parent)
+        points_total = _refresh_conv_csv(conv_path.parent)
         conv_df = pd.read_csv(conv_path)
 
         # find max cutoff for cutoff convergence and max k_points
@@ -399,6 +446,7 @@ def process_conv(
         vp.write_incar(conv_path, encut_select, "INCAR_CONV", "conv")
         # function to write new KPOINTS file:
         vp.write_k_points(conv_path, k_point_select, "KPOINTS_CONV")
+        write_processed_record(conv_path.parent, len(conv_df), points_total)
 
     else:
         print(

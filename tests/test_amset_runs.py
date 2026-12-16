@@ -338,6 +338,77 @@ class CollectTests(_Structure):
         self.assertIsNone(ar.convergence_collect(self.opt))
         self.assertIsNone(ar.production_collect(self.opt))
 
+    def _earlier(self, path, minutes=1):
+        """Date ``path`` back, so what is written now comes after it."""
+        earlier = path.stat().st_mtime - 60 * minutes
+        os.utime(path, (earlier, earlier))
+
+    def test_partial_results_are_labelled_then_asked_for_again(self):
+        grid = ar.Grid((300, 300, 100), (18, 19, 1), ("n",))
+        self.assertTrue(ar.production_submit(self.opt, RES, factor=20, grid=grid))
+        write_transport(self.prod / "n_18.00", [-1e18], [300], 50.0, -500.0)
+        with mock.patch.object(sys.stdout, "write"):
+            ar.production_collect(self.opt)
+        # collected from 1 of 2 runs on purpose: labelled, nothing to do yet
+        self.assertEqual(ar.results_state(self.opt), "partial")
+        text, step = ar.stage_progress(self.opt, "workflow")
+        self.assertIn("part of the grid (1 of 2 runs finished", text)
+        self.assertIsNone(step)
+        # the other run finishes after the collect: collect again
+        self._earlier(next((self.prod / "n_18.00").glob("transport_*.json")), 2)
+        self._earlier(ar.analysis_folder(self.opt) / ar.TRANSPORT_CSV)
+        write_transport(self.prod / "n_19.00", [-1e19], [300], 5.0, -300.0)
+        self.assertEqual(ar.results_state(self.opt), "stale")
+        text, step = ar.stage_progress(self.opt, "workflow")
+        self.assertIn("1 production run(s) finished after the results were collected", text)
+        self.assertEqual(step, "collect them again: Workflow 7 > 4")
+        with mock.patch.object(sys.stdout, "write"):
+            ar.production_collect(self.opt)
+        self.assertEqual(ar.results_state(self.opt), "current")
+
+    def test_a_factor_chosen_early_is_compared_again(self):
+        grid = ar.Grid((300, 300, 100), (18, 18, 1), ("n",))
+        ar.convergence_submit(self.opt, RES, factors=(10, 20), grid=grid)
+        first, second = ar._run_dirs(self.conv)
+        write_transport(first, [-1e18], [300], 100.0, -300.0)
+        with mock.patch.object(sys.stdout, "write"):
+            ar.convergence_collect(self.opt)
+        record = ar.read_interpolation_record(self.opt)
+        self.assertEqual((record["finished_runs"], record["total_runs"]), (1, 2))
+        # chosen from part of the runs on purpose: production may go ahead
+        text, step = ar.stage_progress(self.opt, "workflow")
+        self.assertIn("chosen from 1 of 2 convergence runs", text)
+        self.assertEqual(step, "production runs: Workflow 7 > 3")
+        # ...until another run finishes
+        write_transport(second, [-1e18], [300], 100.0, -300.0)
+        text, step = ar.stage_progress(self.opt, "workflow")
+        self.assertIn("1 convergence run(s) finished after factor", text)
+        self.assertEqual(step, "compare the factors again: Workflow 7 > 2")
+
+    def test_the_batch_holds_back_unfinished_stages_unless_asked(self):
+        from gogophono.workflow import workflow as wf
+
+        grid = ar.Grid((300, 300, 100), (18, 19, 1), ("n",))
+        ar.production_submit(self.opt, RES, factor=20, grid=grid)
+        write_transport(self.prod / "n_18.00", [-1e18], [300], 50.0, -500.0)
+        results = ar.analysis_folder(self.opt) / ar.TRANSPORT_CSV
+        with mock.patch.object(
+            wf, "_optimised_structure_dirs", return_value=[self.struct]
+        ):
+            self.assertEqual(
+                wf.unfinished_collects(self.tmp, "amset_production"),
+                [("STO", "1 of 2 AMSET production runs finished")],
+            )
+            with mock.patch.object(sys.stdout, "write") as out:
+                wf.batch_amset_collect(self.tmp, "production")
+            self.assertFalse(results.exists())
+            printed = "".join(c.args[0] for c in out.call_args_list)
+            self.assertIn("Held back", printed)
+            self.assertIn("STO: 1 of 2 AMSET production runs finished", printed)
+            with mock.patch.object(sys.stdout, "write"):
+                wf.batch_amset_collect(self.tmp, "production", allow_partial=True)
+            self.assertTrue(results.exists())
+
     def test_stage_progress_names_the_next_option_on_each_route(self):
         def step(route="single"):
             return ar.stage_progress(self.opt, route)

@@ -300,5 +300,35 @@ class MenuCancelTests(PromptTestCase):
         self.assertEqual(threshold_cut, main.defaults.THRESHOLD_CUT)
 
 
+class PartialCollectPromptTests(PromptTestCase):
+    """Before a batch collect: asked only when some runs are unfinished, and
+    Enter keeps them held back."""
+
+    def ask(self, unfinished):
+        with mock.patch.object(
+            main.workflow, "unfinished_collects", return_value=unfinished
+        ):
+            return main._ask_allow_partial(Path("."), "kappa")
+
+    def test_no_question_when_everything_has_finished(self):
+        self.answer()  # any question would run out of answers
+        self.assertFalse(self.ask([]))
+
+    def test_enter_holds_them_back(self):
+        self.answer("")
+        self.assertFalse(self.ask([("alpha", "1 submitted mesh(es) without a result")]))
+        self.assertIn("alpha: 1 submitted mesh(es)", self.out.getvalue())
+
+    def test_y_includes_them(self):
+        self.answer("y")
+        self.assertTrue(self.ask([("alpha", "1 submitted mesh(es) without a result")]))
+
+    def test_safe_mode_defaults_on(self):
+        self.answer("")
+        self.assertTrue(main.get_confirm("Use safe mode? (Y/n): ", default=True))
+        self.answer("x", "n")  # anything else is asked again
+        self.assertFalse(main.get_confirm("Use safe mode? (Y/n): ", default=True))
+
+
 if __name__ == "__main__":
     unittest.main()

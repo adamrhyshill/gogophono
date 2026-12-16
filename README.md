@@ -602,6 +602,24 @@ The stages run in this order:
    interpolation factor and the highest n- and p-type power factors. All of
    these use the check the AMSET submission makes, so they always agree with it.
 
+   **Collecting waits for every run.** Each collect step works on whichever
+   runs have finished: the convergence thresholds (**Workflow 1 > 2**), the
+   kappa mesh choice (**5 > 4**), the AMSET factor comparison (**7 > 2**) and
+   the AMSET transport results (**7 > 4**). A structure whose runs have not all
+   finished would be judged on part of its data, and the next stage would build
+   on it. So before collecting, the menu lists those structures and asks
+   whether to include them. Press Enter (no) and they are held back and listed
+   at the end. A structure you do include is marked in the checklist (for
+   example `thresholds set from 5 of 9 points (the rest unfinished)` or
+   `kappa(T) exported (mesh 12x12x12); chosen without 1 unfinished mesh(es)`).
+   If more of its runs finish later, the step comes back as `TO DO`. The zT
+   step waits while either of its inputs is being redone, and comes back as
+   `TO DO` when they change after `zt.csv` was written.
+
+   Jobs that were set up but never queued (a dry run, a refused submission or a
+   setup that stopped part way) show as `TO DO` with the option that submits
+   them, not as `queued`.
+
 Notes on the phono3py branch:
 
 - **Unstable structures are stopped by default.** Structures with imaginary

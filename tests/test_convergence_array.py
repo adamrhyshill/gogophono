@@ -135,7 +135,23 @@ class ResultTests(ConvArrayCase):
         self.assertEqual(cp.finished_indices(self.conv, points), [2])
 
     def test_status_counts_point_results(self):
+        from gogophono.convergence.conv_process import CONV_SCRIPT_NAME
+        from gogophono.tools import submission
+
         points = self.plan()
+        # no job script: the setup stopped before it, nothing is queued
+        self.assertEqual(
+            sr.convergence_status(self.conv)[0],
+            f"{sr.NOT_SUBMITTED} (setup stopped before the job script)",
+        )
+        script = self.conv / CONV_SCRIPT_NAME
+        script.write_text("#!/bin/sh\n")
+        submission.record_submission(script, False, dry_run=True)
+        self.assertEqual(
+            sr.convergence_status(self.conv)[0],
+            f"{sr.NOT_SUBMITTED} (dry run or refused submission)",
+        )
+        submission.record_submission(script, True)
         self.assertEqual(sr.convergence_status(self.conv)[0], "queued / no output yet")
         fake_run(self.conv / points[0]["dir"], points[0]["kmesh"])
         cp.record_result(self.conv, points[0])

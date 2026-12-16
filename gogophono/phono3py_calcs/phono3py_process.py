@@ -1994,6 +1994,18 @@ def read_kappa_selection(opt_folder_path, mode="rta"):
         return None
 
 
+def kappa_files_since_selection(opt_folder_path, mode="rta"):
+    """Names of ``mode``'s kappa files the mesh choice did not compare: meshes
+    that finished after it was made, or an extended sweep. [] when the choice
+    is current, or was made before the compared files were recorded."""
+    selection = read_kappa_selection(opt_folder_path, mode)
+    if not selection or not isinstance(selection.get("files"), list):
+        return []
+    known = set(selection["files"])
+    phon3 = _phon3_folder(opt_folder_path)
+    return [p.name for p in _kappa_files(phon3, mode) if p.name not in known]
+
+
 def phono3py_kappa_collect(
     opt_folder_path,
     temperature=300.0,
@@ -2108,6 +2120,18 @@ def phono3py_kappa_collect(
     analysis_dir.mkdir(parents=True, exist_ok=True)
     label = _kappa_label(mode)
 
+    # meshes submitted but without a result: the choice was made without
+    # them, so it is only provisional (the progress report asks for the sweep
+    # to be collected again once they finish - as it does for any kappa file
+    # not in "files", e.g. an extended sweep)
+    unfinished = _queued_kappa_meshes(phon3, mode)
+    if unfinished:
+        print(
+            f"WARNING: {len(unfinished)} submitted mesh(es) have no result yet ("
+            + ", ".join("x".join(str(n) for n in m) for m in unfinished)
+            + "). The mesh is chosen from the finished ones only - collect "
+            "again once they finish."
+        )
     selection = {
         "mode": mode,
         "mesh": chosen["_mesh"],
@@ -2115,6 +2139,8 @@ def phono3py_kappa_collect(
         "converged": converged,
         "tolerance_pct": tolerance_pct,
         "checked_temperatures_K": temps,
+        "files": [r["_file"] for r in records],
+        "unfinished_meshes": unfinished,
     }
     with open(_selection_path(opt_folder_path, mode), "w") as handle:
         json.dump(selection, handle, indent=2)

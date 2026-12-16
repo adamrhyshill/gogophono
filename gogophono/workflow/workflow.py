@@ -771,15 +771,129 @@ def POSCAR_convert_batch(POSCAR_dir, resources, poscars=None):
     print(f"Convergence setup complete: {success} succeeded, {failed} failed.")
 
 
-def batch_convergence_param_calc(parent_dir, safe_mode, threshold_cut, threshold_k):
+# ---------------------------------------------------------------------------
+# Collecting from unfinished runs
+#
+# Every collect step (convergence thresholds, the kappa mesh choice, the AMSET
+# factor comparison and the AMSET transport results) can work from whichever
+# runs have finished, but what it writes is then judged on part of the data -
+# and the next stage takes it as final. So in a batch, a structure whose runs
+# have not all finished is held back unless ``allow_partial``; the menus ask
+# first (see :func:`unfinished_collects`), and the progress report asks for the
+# step again once more runs finish.
+
+COLLECT_STEPS = ("convergence", "kappa", "amset_convergence", "amset_production")
+
+
+def _unfinished_convergence(conv_dir):
+    """What is unfinished in a convergence test that has some results, or
+    None (finished, nothing finished yet, or total unknown)."""
+    from gogophono.workflow import status_report as sr
+
+    _, done, total = sr.convergence_status(conv_dir)
+    if total is not None and 0 < done < total:
+        return f"{done} of {total} convergence points finished"
+    return None
+
+
+def _unfinished_kappa(struct_dir, mode="rta"):
+    """The submitted meshes still without a result, for a structure with at
+    least one result, as text - or None."""
+    phon3 = Path(struct_dir) / PHON3PY_DIR_NAME
+    if not phono3py_process._kappa_files(phon3, mode):
+        return None
+    queued = phono3py_process._queued_kappa_meshes(phon3, mode)
+    if not queued:
+        return None
+    meshes = ", ".join("x".join(str(n) for n in m) for m in queued)
+    return f"{len(queued)} submitted mesh(es) without a result ({meshes})"
+
+
+def _unfinished_amset(struct_dir, stage):
+    """``finished of total`` for an AMSET stage with some but not all runs
+    finished, or None."""
+    finished, total = amset_runs.run_counts(
+        Path(struct_dir) / amset_runs.AMSET_DIR_NAME / stage
+    )
+    if 0 < finished < total:
+        return f"{finished} of {total} AMSET {amset_runs.STAGE_NAMES[stage]} runs finished"
+    return None
+
+
+def _unfinished(struct_or_conv_dir, step, mode="rta"):
+    if step == "convergence":
+        return _unfinished_convergence(struct_or_conv_dir)
+    if step == "kappa":
+        return _unfinished_kappa(struct_or_conv_dir, mode)
+    if step in ("amset_convergence", "amset_production"):
+        return _unfinished_amset(struct_or_conv_dir, step.split("_", 1)[1])
+    raise ValueError(f"step must be one of {COLLECT_STEPS}, not {step!r}")
+
+
+def unfinished_collects(parent_dir, step, mode="rta"):
+    """``[(structure, what is unfinished)]`` for the structures that collect
+    ``step`` (one of :data:`COLLECT_STEPS`) would hold back: some of their
+    runs have finished, but not all. Quiet - for a menu to ask about first."""
+    root = _search_root(parent_dir)
+    if step == "convergence":
+        conv_dirs = sorted(p.parent for p in root.rglob("convergence_test.csv"))
+        items = [(d.parent.name, d) for d in conv_dirs]
+    else:
+        # the structures _optimised_structure_dirs gives the batch, without
+        # its note about superseded ones
+        items = [
+            (d.name, d)
+            for d in sorted({p.parent.parent for p in root.rglob("POSCAR.Opt")})
+            if d.name != GAS_DIR_NAME and not supersede.superseded_by(d)
+        ]
+    found = []
+    for name, folder in items:
+        try:
+            detail = _unfinished(folder, step, mode)
+        except Exception:
+            detail = None  # the collect step itself reports what is wrong
+        if detail:
+            found.append((name, detail))
+    return found
+
+
+def _report_held_back(held):
+    """Name the structures a collect step held back because runs are still
+    unfinished."""
+    if not held:
+        return
+    print(
+        "\nHeld back - not every run has finished (queued, running, or stopped "
+        "part way). Collect them once the rest finish, or choose to include "
+        "unfinished ones when this step asks:"
+    )
+    for name, detail in held:
+        print(f"  {name}: {detail}")
+
+
+def batch_convergence_param_calc(
+    parent_dir, safe_mode, threshold_cut, threshold_k, allow_partial=False
+):
+    """Compute the convergence thresholds (INCAR_CONV / KPOINTS_CONV) of every
+    convergence test under ``parent_dir``.
+
+    A test whose points have not all finished is held back unless
+    ``allow_partial``: its thresholds would be judged against the finest point
+    that ran, not the reference."""
     say("Convergence calculation batch")
     conv_file_list = find_files(parent_dir, "converge")
     if not conv_file_list:
         return
     say("Processing converged simulations")
     success, failed = 0, 0
+    held = []
     for conv_file_path in progress(conv_file_list):
         say(f"Running path {conv_file_path}")
+        if not allow_partial:
+            detail = _unfinished_convergence(conv_file_path.parent)
+            if detail:
+                held.append((conv_file_path.parent.parent.name, detail))
+                continue
         try:
             poscar_file_path = conv_file_path.with_name("POSCAR")
             conv_process.process_conv(
@@ -793,7 +907,11 @@ def batch_convergence_param_calc(parent_dir, safe_mode, threshold_cut, threshold
         except Exception as exc:
             failed += 1
             print(f"ERROR processing {conv_file_path}: {_describe_exc(exc)}")
-    print(f"Convergence processing complete: {success} succeeded, {failed} failed.")
+    print(
+        f"Convergence processing complete: {success} succeeded, {failed} failed"
+        + (f", {len(held)} held back." if held else ".")
+    )
+    _report_held_back(held)
 
 
 def _last_change_age(folder):
@@ -843,11 +961,12 @@ def unfinished_convergence_tests(parent_dir, queue=None):
         script = conv / conv_process.CONV_SCRIPT_NAME
         needs_setup = not script.is_file()
         in_queue = hpc.jobs_in(conv, queue)
+        no_output = text.startswith(("queued", sr.NOT_SUBMITTED))
         if in_queue:
             status = f"in the queue (job {', '.join(in_queue)})"
         elif needs_setup:
             status = "not submitted (setup stopped before the job script)"
-        elif known and text.startswith("queued"):
+        elif known and no_output:
             state = submission.job_state(conv, conv_process.CONV_SCRIPT_NAME)
             status = (
                 "never queued (dry run or refused submission)"
@@ -856,7 +975,7 @@ def unfinished_convergence_tests(parent_dir, queue=None):
             )
         elif known and text.startswith("running"):
             status = "stopped" + text[len("running"):]
-        elif text.startswith("queued"):
+        elif no_output:
             state = submission.job_state(conv, conv_process.CONV_SCRIPT_NAME)
             status = {
                 "prepared": "never queued (dry run or refused submission)",
@@ -3040,6 +3159,7 @@ def batch_kappa_collect(
     tolerance_pct=phono3py_process.DEFAULT_KAPPA_TOLERANCE_PCT,
     check_temperatures=None,
     export=True,
+    allow_partial=False,
 ):
     """Batch phono3py stage 4: convergence table, mesh choice and kappa(T) export.
 
@@ -3050,6 +3170,10 @@ def batch_kappa_collect(
     AMSET/zT stage takes. One summary row per structure goes into
     ``kappa_summary.csv`` (``kappa_summary_<mode>.csv`` for LBTE/Wigner) under
     ``parent_dir``, so unconverged or unstable structures stand out.
+
+    A structure with submitted meshes still lacking a result is held back
+    unless ``allow_partial``: the densest meshes finish last, so a choice made
+    without them is usually only "converged" against coarser meshes.
     """
     say(f"Running batch kappa collection ({mode})")
     struct_dirs = _optimised_structure_dirs(parent_dir)
@@ -3057,12 +3181,18 @@ def batch_kappa_collect(
         return
 
     rows = []
+    held = []
     success, failed, skipped = 0, 0, 0
     for struct_dir in progress(struct_dirs):
         phon3 = struct_dir / PHON3PY_DIR_NAME
         if not phono3py_process._kappa_files(phon3, mode):
             skipped += 1
             continue
+        if not allow_partial:
+            detail = _unfinished_kappa(struct_dir, mode)
+            if detail:
+                held.append((struct_dir.name, detail))
+                continue
         say(f"Running path {struct_dir}")
         opt_path = find_opt_final(struct_dir)
         try:
@@ -3119,8 +3249,10 @@ def batch_kappa_collect(
             )
     print(
         f"Kappa collection complete: {success} succeeded, "
-        f"{skipped} skipped (no kappa files), {failed} failed."
+        f"{skipped} skipped (no kappa files), {failed} failed"
+        + (f", {len(held)} held back." if held else ".")
     )
+    _report_held_back(held)
 
 
 def batch_kappa_export(parent_dir, mode, temperature=300.0):
@@ -3440,12 +3572,16 @@ def batch_amset_submit(
         )
 
 
-def batch_amset_collect(parent_dir, stage):
+def batch_amset_collect(parent_dir, stage, allow_partial=False):
     """Collect one AMSET stage for every structure that has finished runs.
 
     Convergence: compares the factors and records the chosen one per
     structure. Production: writes each structure's amset_transport.csv. Both
     write a one-line-per-structure summary CSV in ``parent_dir``.
+
+    A structure with some runs still unfinished is held back unless
+    ``allow_partial``: the factor would be chosen, or the transport table
+    written, from part of the grid.
     """
     name = amset_runs.STAGE_NAMES[stage]
     say(f"Running batch AMSET {name} collection")
@@ -3453,12 +3589,18 @@ def batch_amset_collect(parent_dir, stage):
     if not struct_dirs:
         return
     rows = []
+    held = []
     for struct_dir in progress(struct_dirs):
         opt_path = find_opt_final(struct_dir)
         folder = struct_dir / amset_runs.AMSET_DIR_NAME / stage
         finished, total = amset_runs.run_counts(folder)
         if not total:
             continue
+        if not allow_partial:
+            detail = _unfinished_amset(struct_dir, stage)
+            if detail:
+                held.append((struct_dir.name, detail))
+                continue
         print(f"\n=== {struct_dir.name}")
         row = {"structure": struct_dir.name, "runs_finished": finished,
                "runs": total}
@@ -3480,7 +3622,11 @@ def batch_amset_collect(parent_dir, stage):
         rows.append(row)
 
     if not rows:
-        print(f"No structures with AMSET {name} runs.")
+        if held:
+            print(f"No structures collected for AMSET {name}.")
+            _report_held_back(held)
+        else:
+            print(f"No structures with AMSET {name} runs.")
         return
     fields = []
     for row in rows:
@@ -3492,6 +3638,7 @@ def batch_amset_collect(parent_dir, stage):
         writer.writerows(rows)
     print(f"\nBatch AMSET {name} collection complete ({len(rows)} structure(s)). "
           f"Summary: {summary}")
+    _report_held_back(held)
 
 
 def batch_qha_setup(parent_dir, strains, relax, resources, dry_run=False):
