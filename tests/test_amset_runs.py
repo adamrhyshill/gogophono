@@ -622,9 +622,10 @@ class ReadinessTests(_Structure):
     def test_nothing_started_is_one_line(self):
         shutil.rmtree(electrical.elec_folder(self.opt))
         text = self._report()
-        # with no phonon setup there is no BORN run for its dielectric check
+        # Branch B waits for the phonons to be shown stable
         self.assertIn(
-            "waiting  6 Electrical (B)   after the BORN run is set up (Workflow 4 > 1)",
+            "waiting  6 Electrical (B)   after the phonons (stage 3) - Branch B "
+            "starts once they are shown stable",
             text,
         )
         self.assertIn(

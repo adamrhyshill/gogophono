@@ -3463,9 +3463,46 @@ ELECTRICAL_SUBMIT = {
 }
 
 
-def unstable_structures(parent_dir):
-    """Names of the structures whose last recorded stability check found
-    imaginary modes (and that are not superseded). Quiet."""
+def refresh_stability(struct_dirs):
+    """Run the harmonic stability check wherever FORCE_SETS has none.
+
+    For each structure with FORCE_SETS but no stability verdict, or one older
+    than FORCE_SETS, samples the phonons (:func:`phonopy_process.
+    harmonic_stability`, run locally in seconds, nothing submitted), which
+    records the verdict. Quiet. Returns ``(checked, failed)`` structure names.
+    """
+    import contextlib
+    import io
+
+    from gogophono.workflow import status_report as sr
+
+    checked, failed = [], []
+    for struct_dir in struct_dirs:
+        if sr.phonon_verdict(struct_dir) != "unchecked":
+            continue
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = phonopy_process.harmonic_stability(find_opt_final(struct_dir))
+        except Exception:
+            result = None
+        (checked if result is not None else failed).append(struct_dir.name)
+    return checked, failed
+
+
+# why Branch B waits for a structure, by its phonon verdict
+_PHONON_WAIT_REASON = {
+    "no_phonons": "phonons not finished",
+    "unchecked": "stability check failed - Workflow 3 > 3 shows why",
+}
+
+
+def branch_b_holds(parent_dir):
+    """``{name: verdict}`` for the structures Branch B would hold back.
+
+    Runs the missing stability checks first (:func:`refresh_stability`). The
+    verdicts are those of :func:`status_report.phonon_verdict`: "unstable", or
+    "no_phonons" / "unchecked" for a structure with no verdict yet. Quiet.
+    """
     import contextlib
     import io
 
@@ -3473,35 +3510,47 @@ def unstable_structures(parent_dir):
 
     with contextlib.redirect_stdout(io.StringIO()):
         struct_dirs = _optimised_structure_dirs(parent_dir)
-    return [
-        d.name for d in struct_dirs
-        if (d / PHON_DIR_NAME / "FORCE_SETS").is_file()
-        and sr.stability_status(d)["unstable"]
-    ]
+    refresh_stability(struct_dirs)
+    verdicts = {d.name: sr.phonon_verdict(d) for d in struct_dirs}
+    return {name: v for name, v in verdicts.items() if v != "stable"}
 
 
 def batch_electrical_submit(
     parent_dir, resources, dry_run=False, properties=electrical.DEFAULT_PROPERTIES,
-    allow_unstable=False,
+    allow_unstable=False, allow_unchecked=False,
 ):
     """Set up and submit the chosen electrical calculations for every structure.
 
     Each property is skipped for a structure where it is already finished or
     queued (see :func:`electrical.property_states`), so the step can be re-run
     as structures are added. The dielectric check needs the structure's BORN
-    run set up first (Batch BORN / dielectric). Structures with imaginary
-    harmonic modes are skipped and listed unless ``allow_unstable``: phono3py
-    stops them too, so they would never reach zT.
+    run set up first (Batch BORN / dielectric).
+
+    Branch B starts only on a structure whose phonons are shown stable: one
+    found unstable is replaced by its distortion, and its Branch B runs would
+    be wasted. So the missing stability checks are run first
+    (:func:`refresh_stability`), and structures are skipped and listed when
+    their phonons are not finished or the check failed (unless
+    ``allow_unchecked``), or when they have imaginary harmonic modes (unless
+    ``allow_unstable``: phono3py stops them too, so they would never reach zT).
     """
+    from gogophono.workflow import status_report as sr
+
     say("Running batch electrical property submission")
     struct_dirs = _optimised_structure_dirs(parent_dir)
     if not struct_dirs:
         return
 
-    unstable = set() if allow_unstable else set(unstable_structures(parent_dir))
+    checked, _ = refresh_stability(struct_dirs)
+    if checked:
+        print(
+            f"Phonon stability checked first for {len(checked)} structure(s): "
+            f"{', '.join(checked)}"
+        )
+    verdicts = {d.name: sr.phonon_verdict(d) for d in struct_dirs}
     counts = {p: [0, 0, 0] for p in properties}  # submitted, skipped, failed
     existing = {p: ([], []) for p in properties}  # done, queued
-    no_born, held = [], []
+    no_born, held, waiting = [], [], []
     for struct_dir in progress(struct_dirs):
         say(f"Running path {struct_dir}")
         opt_path = find_opt_final(struct_dir)
@@ -3510,10 +3559,18 @@ def batch_electrical_submit(
                 counts[p][1] += 1
             print(f"NO OPTIMISATION DATA FOR {struct_dir}! SKIPPING")
             continue
-        if struct_dir.name in unstable:
+        # Branch B waits for the phonons to be shown stable
+        verdict = verdicts[struct_dir.name]
+        hold = True
+        if verdict == "unstable" and not allow_unstable:
+            held.append(struct_dir.name)
+        elif verdict in _PHONON_WAIT_REASON and not allow_unchecked:
+            waiting.append(f"{struct_dir.name} ({_PHONON_WAIT_REASON[verdict]})")
+        else:
+            hold = False
+        if hold:
             for p in properties:
                 counts[p][1] += 1
-            held.append(struct_dir.name)
             continue
         states = electrical.property_states(struct_dir)
         for prop in properties:
@@ -3555,6 +3612,12 @@ def batch_electrical_submit(
         print(
             "  Skipped as dynamically unstable (follow their soft modes first, "
             f"Workflow 3 > 4, or include them when asked): {', '.join(held)}"
+        )
+    if waiting:
+        print(
+            "  Waiting on the phonons (Branch B starts once a structure is shown "
+            "stable; Workflow 3, or include them when asked): "
+            + ", ".join(waiting)
         )
 
 

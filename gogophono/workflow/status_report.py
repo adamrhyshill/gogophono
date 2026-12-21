@@ -558,6 +558,7 @@ def stability_status(struct_dir):
             "unstable": False,
             "stale": False,
             "assessment": None,
+            "checked": False,
         }
 
     n_imag = record.get("n_imaginary", 0)
@@ -586,7 +587,24 @@ def stability_status(struct_dir):
         "unstable": bool(n_imag) and not stale,
         "stale": stale,
         "assessment": label,
+        "checked": True,
     }
+
+
+def phonon_verdict(struct_dir):
+    """What the harmonic phonons say about starting Branch B on ``struct_dir``.
+
+    ``"stable"`` - an up-to-date stability check found no imaginary modes;
+    ``"unstable"`` - it found some; ``"unchecked"`` - FORCE_SETS is there but
+    has no stability check since it was last written; ``"no_phonons"`` - no
+    FORCE_SETS yet. Read from the recorded verdict; nothing is recomputed.
+    """
+    if not (Path(struct_dir) / PHON_DIR_NAME / "FORCE_SETS").is_file():
+        return "no_phonons"
+    stability = stability_status(struct_dir)
+    if not stability["checked"] or stability["stale"]:
+        return "unchecked"
+    return "unstable" if stability["unstable"] else "stable"
 
 
 def phono3py_status(struct_dir):
@@ -977,7 +995,8 @@ def _stage_phonons(status, replaced):
             return Stage("fail", "3 Phonons", text, "phon_soft")
         if "not checked" in ph["stability_text"]:
             return Stage("done", "3 Phonons", "FORCE_SETS done; stability not "
-                         "checked (optional)", "phon_stability")
+                         "checked yet (Branch B and phono3py check it before "
+                         "they start)", "phon_stability")
         if ph.get("stability_stale"):
             return Stage("done", "3 Phonons", text, "phon_stability")
         return Stage("done", "3 Phonons", text)
@@ -1138,11 +1157,21 @@ def _stage_electrical(status):
     if elec.get("error"):
         return Stage("fail", name, elec["text"])
     if not elec["started"]:
-        if status["phonopy"].get("unstable"):
+        # Branch B starts on a structure whose phonons are stable: one that
+        # turns out unstable is replaced by its distortion, and its Branch B
+        # runs (the HSE06 gap among them) would be wasted
+        ph = status["phonopy"]
+        if not ph.get("force_sets"):
+            return Stage("wait", name, "after the phonons (stage 3) - Branch B "
+                         "starts once they are shown stable")
+        if ph.get("unstable"):
             return Stage("wait", name, _UNSTABLE_WAIT)
         if not _branch_b_can_start(status):
             return Stage("wait", name, "after the BORN run is set up (Workflow 4 > 1)"
                          " - its dielectric check starts from it")
+        if ph.get("stability_stale") or "not checked" in ph.get("stability_text", ""):
+            return Stage("next", name, "not started (submitting runs the phonon "
+                         "stability check first)", "elec_submit")
         return Stage("next", name, "not started", "elec_submit")
     states = dict(elec.get("states", {}))
     details = [f"{label:<16}: {text}" for label, text in elec["rows"]]

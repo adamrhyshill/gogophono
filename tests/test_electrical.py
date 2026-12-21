@@ -280,8 +280,11 @@ class BatchTests(_Case):
             p: (lambda prop: lambda opt, res, dry: called.append(prop) or True)(p)
             for p in electrical.PROPERTIES
         }
+        # no phonons here: included on purpose, as when asked in the menu
         with mock.patch.dict(workflow.ELECTRICAL_SUBMIT, fake):
-            workflow.batch_electrical_submit(self.tmp, RES, dry_run=True)
+            workflow.batch_electrical_submit(
+                self.tmp, RES, dry_run=True, allow_unchecked=True
+            )
         # the HSE06 gap only on request
         self.assertEqual(called, ["wavefunction", "elastic", "deformation"])
 

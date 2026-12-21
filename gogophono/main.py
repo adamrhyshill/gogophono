@@ -378,20 +378,44 @@ def _prompt_electrical_properties():
     )
 
 
-def _ask_allow_unstable(parent_dir):
-    """Before Branch B: name the structures with imaginary modes and ask
-    whether to include them (default no). False with no question when there
-    are none."""
-    unstable = workflow.unstable_structures(parent_dir)
-    if not unstable:
-        return False
-    shown = ", ".join(unstable[:8]) + (" ..." if len(unstable) > 8 else "")
-    print(
-        f"{len(unstable)} structure(s) have imaginary harmonic modes ({shown}). "
-        "phono3py stops them, so they would not reach zT; following their soft "
-        "modes (Workflow 3 > 4) gives the structures to use instead."
-    )
-    return get_confirm("Submit Branch B for them anyway? (y/N): ", default=False)
+def _name_list(names):
+    return ", ".join(names[:8]) + (" ..." if len(names) > 8 else "")
+
+
+def _ask_branch_b_holds(parent_dir):
+    """Before Branch B: ``(allow_unstable, allow_unchecked)``.
+
+    Branch B waits for a structure's phonons to be shown stable (the missing
+    stability checks are run first, see :func:`workflow.branch_b_holds`). Names
+    the structures with imaginary modes, then those with no verdict yet, and
+    asks for each group whether to include it (default no). No question for an
+    empty group.
+    """
+    holds = workflow.branch_b_holds(parent_dir)
+    unstable = [name for name, v in holds.items() if v == "unstable"]
+    waiting = [name for name, v in holds.items() if v != "unstable"]
+    allow_unstable = allow_unchecked = False
+    if unstable:
+        print(
+            f"{len(unstable)} structure(s) have imaginary harmonic modes "
+            f"({_name_list(unstable)}). phono3py stops them, so they would not reach "
+            "zT; following their soft modes (Workflow 3 > 4) gives the "
+            "structures to use instead."
+        )
+        allow_unstable = get_confirm(
+            "Submit Branch B for them anyway? (y/N): ", default=False
+        )
+    if waiting:
+        print(
+            f"{len(waiting)} structure(s) have no phonon verdict yet "
+            f"({_name_list(waiting)}): their phonons are not finished, or the "
+            "stability check failed. Branch B waits for them, as a structure "
+            "found unstable is replaced and its Branch B runs wasted."
+        )
+        allow_unchecked = get_confirm(
+            "Submit Branch B for them anyway? (y/N): ", default=False
+        )
+    return allow_unstable, allow_unchecked
 
 
 def _ask_retire_kappa(parent_dir):
@@ -4034,7 +4058,7 @@ def workflow_electrical_menu():
                             + ". Run this again once AMSET is set up - finished "
                             "and queued runs are skipped."
                         )
-                    allow_unstable = _ask_allow_unstable(parent_dir)
+                    allow_unstable, allow_unchecked = _ask_branch_b_holds(parent_dir)
                     dry_run = get_confirm(
                         "Dry run (prepare inputs but do NOT submit)? (y/n): "
                     )
@@ -4042,6 +4066,7 @@ def workflow_electrical_menu():
                     workflow.batch_electrical_submit(
                         parent_dir, resources, dry_run, properties,
                         allow_unstable=allow_unstable,
+                        allow_unchecked=allow_unchecked,
                     )
                     pause()
                 case "2":

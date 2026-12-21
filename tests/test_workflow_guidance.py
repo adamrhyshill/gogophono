@@ -15,6 +15,7 @@ asks for and when, and the menu defaults that keep a batch on track.
 
 import io
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -142,6 +143,20 @@ class UnstableStageTests(unittest.TestCase):
 
 
 class BranchBStageTests(unittest.TestCase):
+    def test_waits_for_the_phonons(self):
+        stage = sr._stage_electrical(_status(
+            phonopy={"force_sets": False, "born_calc_set_up": True},
+        ))
+        self.assertEqual((stage.tag, stage.action), ("wait", None))
+        self.assertIn("after the phonons", stage.text)
+
+    def test_an_unchecked_structure_is_checked_on_submission(self):
+        stage = sr._stage_electrical(_status(phonopy={
+            "born_calc_set_up": True, "stability_text": "not checked (Workflow 3 > 3)",
+        }))
+        self.assertEqual((stage.tag, stage.action), ("next", "elec_submit"))
+        self.assertIn("stability check first", stage.text)
+
     def test_waits_for_the_born_run(self):
         stage = sr._stage_electrical(_status())
         self.assertEqual(stage.tag, "wait")
@@ -342,18 +357,73 @@ class BatchBornRebuildTests(_Tmp):
 
 
 class BranchBSubmitTests(_Tmp):
-    def test_unstable_structures_are_held_back(self):
+    def _submit(self, verdict, checked=(), **kwargs):
         submit = mock.Mock(return_value=True)
         with mock.patch.object(wf, "_optimised_structure_dirs", return_value=[self.struct]), \
                 mock.patch.object(wf, "find_opt_final", return_value=self.opt), \
                 mock.patch.object(wf, "validate_opt_dir", return_value=True), \
-                mock.patch.object(wf, "unstable_structures", return_value=["STO"]), \
+                mock.patch.object(wf, "refresh_stability", return_value=(list(checked), [])), \
+                mock.patch.object(sr, "phonon_verdict", return_value=verdict), \
+                mock.patch.object(electrical, "property_states",
+                                  return_value={"elastic": "none"}), \
                 mock.patch.dict(wf.ELECTRICAL_SUBMIT, {"elastic": submit}), \
                 mock.patch("sys.stdout", io.StringIO()) as out:
-            wf.batch_electrical_submit(self.tmp, None, properties=("elastic",))
+            wf.batch_electrical_submit(self.tmp, None, properties=("elastic",), **kwargs)
+        return submit, out.getvalue()
+
+    def test_unstable_structures_are_held_back(self):
+        submit, out = self._submit("unstable")
         submit.assert_not_called()
-        self.assertIn("Skipped as dynamically unstable", out.getvalue())
-        self.assertIn("STO", out.getvalue())
+        self.assertIn("Skipped as dynamically unstable", out)
+        self.assertIn("STO", out)
+
+    def test_structures_without_finished_phonons_wait(self):
+        submit, out = self._submit("no_phonons")
+        submit.assert_not_called()
+        self.assertIn("Waiting on the phonons", out)
+        self.assertIn("STO (phonons not finished)", out)
+
+    def test_a_failed_stability_check_also_waits(self):
+        submit, out = self._submit("unchecked")
+        submit.assert_not_called()
+        self.assertIn("STO (stability check failed", out)
+
+    def test_they_can_be_included_on_purpose(self):
+        submit, _ = self._submit("no_phonons", allow_unchecked=True)
+        submit.assert_called_once()
+
+    def test_the_verdict_comes_from_the_stability_record(self):
+        self.assertEqual(sr.phonon_verdict(self.struct), "no_phonons")
+        force_sets = self.phon / "FORCE_SETS"
+        force_sets.write_text("forces")
+        self.assertEqual(sr.phonon_verdict(self.struct), "unchecked")
+        record = {"n_imaginary": 0, "min_freq": 0.1,
+                  "force_sets_mtime": force_sets.stat().st_mtime}
+        (self.phon / pp.PHONON_STABILITY_RECORD).write_text(json.dumps(record))
+        self.assertEqual(sr.phonon_verdict(self.struct), "stable")
+        record["n_imaginary"] = 3
+        (self.phon / pp.PHONON_STABILITY_RECORD).write_text(json.dumps(record))
+        self.assertEqual(sr.phonon_verdict(self.struct), "unstable")
+        # forces written again since the check: it no longer counts
+        os.utime(force_sets, (record["force_sets_mtime"] + 60,) * 2)
+        self.assertEqual(sr.phonon_verdict(self.struct), "unchecked")
+
+    def test_only_unchecked_structures_are_checked(self):
+        (self.phon / "FORCE_SETS").write_text("forces")
+        no_phonons = self.tmp / "MgO"
+        no_phonons.mkdir()
+        with mock.patch.object(wf, "find_opt_final", return_value=self.opt), \
+                mock.patch.object(wf.phonopy_process, "harmonic_stability",
+                                  return_value={"n_imaginary": 0}) as check:
+            self.assertEqual(
+                wf.refresh_stability([self.struct, no_phonons]), (["STO"], [])
+            )
+        check.assert_called_once_with(self.opt)
+
+    def test_a_stable_structure_is_submitted_after_its_check(self):
+        submit, out = self._submit("stable", checked=["STO"])
+        submit.assert_called_once()
+        self.assertIn("Phonon stability checked first for 1 structure(s): STO", out)
 
     def test_the_default_leaves_out_the_hse06_gap(self):
         self.assertNotIn("hybrid_gap", electrical.DEFAULT_PROPERTIES)
@@ -395,14 +465,23 @@ class ElectricalPromptTests(_Prompt):
         self.answer(key)
         self.assertEqual(main._prompt_electrical_properties(), ("hybrid_gap",))
 
-    def test_unstable_structures_are_left_out_on_enter(self):
-        self.answer("")
-        with mock.patch.object(main.workflow, "unstable_structures", return_value=["X"]):
-            self.assertFalse(main._ask_allow_unstable(self.tmp_dir()))
+    def test_held_structures_are_left_out_on_enter(self):
+        self.answer("", "")
+        holds = {"X": "unstable", "Y": "no_phonons"}
+        with mock.patch.object(main.workflow, "branch_b_holds", return_value=holds):
+            self.assertEqual(main._ask_branch_b_holds(self.tmp_dir()), (False, False))
+        self.assertIn("imaginary harmonic modes (X)", self.out.getvalue())
+        self.assertIn("no phonon verdict yet (Y)", self.out.getvalue())
 
-    def test_no_question_without_unstable_structures(self):
-        with mock.patch.object(main.workflow, "unstable_structures", return_value=[]):
-            self.assertFalse(main._ask_allow_unstable(self.tmp_dir()))
+    def test_unchecked_structures_on_request(self):
+        self.answer("y")
+        holds = {"Y": "no_phonons"}
+        with mock.patch.object(main.workflow, "branch_b_holds", return_value=holds):
+            self.assertEqual(main._ask_branch_b_holds(self.tmp_dir()), (False, True))
+
+    def test_no_question_when_every_structure_is_stable(self):
+        with mock.patch.object(main.workflow, "branch_b_holds", return_value={}):
+            self.assertEqual(main._ask_branch_b_holds(self.tmp_dir()), (False, False))
         self.assertEqual(self.out.getvalue(), "")
 
     def tmp_dir(self):
