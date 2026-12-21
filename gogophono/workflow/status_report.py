@@ -148,7 +148,7 @@ def run_state(run_dir):
       * ``"not_started"`` - no OUTCAR / job output yet
     """
     run_dir = Path(run_dir)
-    if vp.check_complete(run_dir / "OUTCAR") != -1:
+    if vp.outcar_complete(run_dir / "OUTCAR"):
         return "complete"
     started = (run_dir / "OUTCAR").is_file() or any(
         any(run_dir.glob(pattern)) for pattern in ("slurm-*", "*.out")
@@ -165,14 +165,44 @@ def _is_failed_text(text):
     return "FAIL" in text.upper()
 
 
+def _is_stage_folder(name):
+    """True for the folders a stage leaves inside a structure folder: numbered
+    (``0_convergence_test``, ``1A_structure_optimisation``, ``2_phonopy_calcs``,
+    ``3_phono3py_calcs``, ``4_amset_calcs``, ...) or ``analysis`` / ``qha_calcs``."""
+    return name[:1].isdigit() or name in ("analysis", "qha_calcs")
+
+
+def scan_tree(parent_dir):
+    """``(structures, gas_opts)`` under ``parent_dir``, from one walk of the tree.
+
+    A structure folder holds a ``0_convergence_test`` folder; a gas-phase
+    optimisation is a ``1_*_optimisation`` folder inside a ``Gas_mols`` folder.
+    The walk does not go into a structure's stage folders or a gas optimisation:
+    those hold the run folders (thousands of displacements, each with its own
+    files), and nothing being looked for lives there - derived structures are
+    written beside their parent, not inside it. Directory links are followed,
+    as ``Path.rglob`` does. Both lists are sorted by name.
+    """
+    structures, gas_opts = [], []
+    for root, dirs, _ in os.walk(parent_dir, followlinks=True):
+        here = Path(root)
+        if CONV_DIR_NAME in dirs:
+            structures.append(here)
+            dirs[:] = [d for d in dirs if not _is_stage_folder(d)]
+        if here.name == GAS_DIR_NAME:
+            found = [d for d in dirs if d.startswith("1_") and d.endswith("_optimisation")]
+            gas_opts.extend(here / d for d in found)
+            dirs[:] = [d for d in dirs if d not in found]
+    return (
+        sorted(structures, key=lambda d: d.name),
+        sorted(gas_opts, key=lambda d: d.name),
+    )
+
+
 def find_structures(parent_dir):
     """Return the structure folders under ``parent_dir`` (those containing a
     ``0_convergence_test`` directory), sorted by name."""
-    parent = Path(parent_dir)
-    struct_dirs = {
-        conv.parent for conv in parent.rglob(CONV_DIR_NAME) if conv.is_dir()
-    }
-    return sorted(struct_dirs, key=lambda d: d.name)
+    return scan_tree(parent_dir)[0]
 
 
 def _count_csv_rows(csv_path):
@@ -357,6 +387,21 @@ def _force_run_tally(phon_dir):
     return completed, failed, total
 
 
+def _forces_collected(folder, collected, disp_yaml):
+    """True when the forces of ``folder`` were collected (``collected``, i.e.
+    FORCE_SETS / FORCES_FC3) after its displacements (``disp_yaml``) were last
+    written. Collecting needs every run's forces (phonopy and phono3py reject a
+    count that does not match the displacements), so such a file says all the
+    runs finished without opening each one's output."""
+    try:
+        return (
+            (folder / collected).stat().st_mtime
+            >= (folder / disp_yaml).stat().st_mtime
+        )
+    except OSError:
+        return False
+
+
 def _count_displacements(phon_dir):
     """Number of displaced supercells (POSCAR-XXX) written by ``phonopy -d``."""
     return sum(
@@ -400,9 +445,14 @@ def phonopy_status(struct_dir):
     # 2) force single points (one completed run per displacement). A walltime /
     # OOM kill of the array shows up in the phon folder's own logs (slurm / the
     # per-displacement .out files), so fold that in as a failure signal too.
-    n_forces, n_failed, _ = _force_run_tally(phon_dir)
-    folder_failed = has_failure_signature(phon_dir)
-    forces_failed = bool(n_failed) or (folder_failed and displaced and n_forces < n_disp)
+    # Once FORCE_SETS is collected the runs are all done: skip reading them.
+    if displaced and _forces_collected(phon_dir, "FORCE_SETS", "phonopy_disp.yaml"):
+        n_forces, n_failed, forces_failed = n_disp, 0, False
+    else:
+        n_forces, n_failed, _ = _force_run_tally(phon_dir)
+        forces_failed = bool(n_failed) or (
+            displaced and n_forces < n_disp and has_failure_signature(phon_dir)
+        )
     if not displaced:
         force_text = "pending"
     elif n_forces >= n_disp:
@@ -588,7 +638,11 @@ def phono3py_status(struct_dir):
         "not generated"
     )
 
-    n_forces, n_failed, _ = _force_run_tally(phon3)
+    # once FORCES_FC3 is collected the runs are all done: skip reading them
+    if displaced and _forces_collected(phon3, "FORCES_FC3", "phono3py_disp.yaml"):
+        n_forces, n_failed = n_disp, 0
+    else:
+        n_forces, n_failed, _ = _force_run_tally(phon3)
     if not displaced:
         force_text = "pending"
     elif n_forces >= n_disp:
@@ -1312,15 +1366,7 @@ def amset_status(struct_dir):
 def find_gas_optimisations(parent_dir):
     """Return gas-phase optimisation folders (``Gas_mols/1_<mol>_optimisation``)
     under ``parent_dir``, sorted by name. These have no convergence stage."""
-    parent = Path(parent_dir)
-    gas_opts = []
-    for gas_root in parent.rglob(GAS_DIR_NAME):
-        if not gas_root.is_dir():
-            continue
-        gas_opts.extend(
-            opt_dir for opt_dir in gas_root.glob("1_*_optimisation") if opt_dir.is_dir()
-        )
-    return sorted(gas_opts, key=lambda d: d.name)
+    return scan_tree(parent_dir)[1]
 
 
 def screen_status(struct_dir, processed=True):
@@ -1531,8 +1577,7 @@ def report_progress(parent_dir):
     reported separately with only their optimisation status.
     """
     parent = Path(parent_dir)
-    structures = find_structures(parent)
-    gas_opts = find_gas_optimisations(parent)
+    structures, gas_opts = scan_tree(parent)
 
     if not structures and not gas_opts:
         print(

@@ -196,7 +196,7 @@ def born_calc_folder(opt_path):
 
 
 def _complete(outcar):
-    return Path(outcar).is_file() and vp.check_complete(outcar) != -1
+    return vp.outcar_complete(outcar)
 
 
 def _deform_runs(folder):

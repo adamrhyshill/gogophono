@@ -1313,6 +1313,29 @@ def check_complete(file_path=r"OUTCAR"):
     return -1
 
 
+# the last line VASP writes to an OUTCAR, in its closing timing block, and how
+# much of the file's end is read to look for it (the block is ~1 KB)
+_OUTCAR_END_MARKER = b"Voluntary context switches"
+_OUTCAR_TAIL_BYTES = 16384
+
+
+def outcar_complete(file_path=r"OUTCAR", tail_bytes=_OUTCAR_TAIL_BYTES):
+    """True if the OUTCAR at ``file_path`` finished cleanly.
+
+    The same test as :func:`check_complete`, VASP's closing timing block, but
+    reading only the end of the file where that block sits, not the whole
+    OUTCAR. For status checks over many runs, which need a yes or no and not
+    the ionic step count. False when the file is missing or unreadable.
+    """
+    try:
+        with open(file_path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - tail_bytes))
+            return _OUTCAR_END_MARKER in handle.read()
+    except OSError:
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run specific functions")
     parser.add_argument(
