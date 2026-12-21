@@ -357,7 +357,10 @@ def setup(struct_dir, resources, dry_run=False):
         if dry_run:
             submission.record_submission(job, False, dry_run=True)
         else:
-            submission.record_submission(job, hpc.submit_job(job) is not False)
+            result = hpc.submit_job(job)
+            submission.record_submission(
+                job, result is not False, job_id=hpc.job_id_of(result)
+            )
         manifest["candidates"].append({
             "name": candidate.name,
             "spec": candidate.spec,

@@ -192,8 +192,9 @@ def submit_conv_job(sub_job_path, indices=None):
         hpc.array_override_args(indices, CONV_ARRAY_MAX_CONCURRENT)
         if indices else ()
     )
-    queued = hpc.submit_job(sub_job_path, args) is not False
-    submission.record_submission(sub_job_path, queued)
+    result = hpc.submit_job(sub_job_path, args)
+    queued = result is not False
+    submission.record_submission(sub_job_path, queued, job_id=hpc.job_id_of(result))
     return queued
 
 

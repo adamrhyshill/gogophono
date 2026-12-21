@@ -460,8 +460,9 @@ def _submit_or_dry(sub_job_path, dry_run):
         print(f"[DRY RUN] prepared but not submitted: {sub_job_path}")
         submission.record_submission(sub_job_path, False, dry_run=True)
         return True
-    queued = hpc.submit_job(sub_job_path) is not False
-    submission.record_submission(sub_job_path, queued)
+    result = hpc.submit_job(sub_job_path)
+    queued = result is not False
+    submission.record_submission(sub_job_path, queued, job_id=hpc.job_id_of(result))
     return queued
 
 

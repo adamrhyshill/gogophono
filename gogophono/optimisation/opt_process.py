@@ -1,4 +1,3 @@
-import datetime
 import json
 import os
 import re
@@ -17,23 +16,16 @@ from gogophono.convergence import magnetic_screen
 # Written into an optimisation folder when its job is handed to the scheduler,
 # so a re-run of the batch step can tell a queued job (no output yet) from a
 # folder that was set up but never submitted.
-OPT_SUBMIT_RECORD = "optimisation_submitted.json"
+OPT_SUBMIT_RECORD = submission.OPT_RECORD_NAME
 
 
 def _record_opt_submission(opt_folder_path, submitted):
-    try:
-        (Path(opt_folder_path) / OPT_SUBMIT_RECORD).write_text(
-            json.dumps(
-                {
-                    "submitted": bool(submitted),
-                    "date": datetime.datetime.now().isoformat(timespec="seconds"),
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-    except OSError:
-        pass  # only a convenience for the batch re-run check
+    """Record :func:`hpc.submit_job`'s result for an optimisation folder,
+    with the scheduler's job ID when it gave one."""
+    submission.write_record(
+        Path(opt_folder_path) / OPT_SUBMIT_RECORD, submitted,
+        job_id=hpc.job_id_of(submitted),
+    )
 
 
 def optimisation_state(opt_folder_path):
@@ -698,7 +690,9 @@ def submit_unsym_check(opt_folder_path, resources=hpc.JobResources(12, "1-0", 1)
     )
     # recorded, so a queued check (no OUTCAR yet) is not submitted a second time
     submitted = hpc.submit_job(sub_job_path)
-    submission.record_submission(sub_job_path, submitted)
+    submission.record_submission(
+        sub_job_path, submitted, job_id=hpc.job_id_of(submitted)
+    )
     return bool(submitted)
 
 

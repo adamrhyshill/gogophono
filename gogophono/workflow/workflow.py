@@ -4077,8 +4077,8 @@ def batch_results_summary(parent_dir, check_stability=False):
     molecular-crystal lattice energy, and how far the zT stages have got
     (:data:`ZT_SUMMARY_COLUMNS`: the kappa export, Branch B, the POP frequency,
     whether AMSET can run and what it still needs, and its best power
-    factors). Writes ``batch_results_summary.csv`` in
-    ``parent_dir``. The stability check recomputes a phonon mesh per structure, so
+    factors), and the latest scheduler job ID of each of its job folders.
+    Writes ``batch_results_summary.csv`` in ``parent_dir``. The stability check recomputes a phonon mesh per structure, so
     it is off by default. Returns the csv path, or None if nothing was found.
     """
     from gogophono.workflow import status_report as sr
@@ -4149,6 +4149,12 @@ def batch_results_summary(parent_dir, check_stability=False):
         # replaced by its soft-mode distortion (the batch stages skip it)
         record = supersede.superseded_by(struct_dir)
         row["superseded_by"] = record.get("superseded_by", "?") if record else ""
+        # the latest scheduler job ID per job folder, to look a problem
+        # structure's jobs up (every submission: batch_job_ids.csv, Workflow p)
+        row["latest_job_ids"] = "; ".join(
+            f"{folder}={job}"
+            for folder, job in submission.latest_job_ids(struct_dir).items()
+        )
 
         rows.append(row)
 

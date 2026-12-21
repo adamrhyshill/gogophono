@@ -974,8 +974,35 @@ def array_override_args(indices, throttle=None):
     return [f"--array={spec}"]
 
 
+# how each scheduler reports the ID of a job it queued: SLURM's sbatch says
+# "Submitted batch job 123456", SGE's qsub 'Your job 123456 ("name") has been
+# submitted' (or "Your job-array 123456.1-10:1 ...")
+_JOB_ID_PATTERNS = (
+    re.compile(r"Submitted batch job (\d+)"),
+    re.compile(r"Your job(?:-array)? (\d+)"),
+)
+
+
+def parse_job_id(text):
+    """The job ID in a submit command's reply, or None."""
+    for pattern in _JOB_ID_PATTERNS:
+        match = pattern.search(text or "")
+        if match:
+            return match.group(1)
+    return None
+
+
+def job_id_of(result):
+    """The job ID in :func:`submit_job`'s result, or None when not known."""
+    return result if isinstance(result, str) else None
+
+
 def submit_job(job_path, extra_args=()):
-    """Submit a job script from its own folder. Returns True when it was queued.
+    """Submit a job script from its own folder.
+
+    Returns the scheduler's job ID (a string) when it was queued, True when it
+    was queued but the reply named no ID, and False when it was refused - so
+    ``result is not False`` tells a queued job, and :func:`job_id_of` its ID.
 
     ``extra_args`` are options put before the script name on the submit
     command line, where they override the script's own directives (e.g.
@@ -1013,7 +1040,7 @@ def submit_job(job_path, extra_args=()):
         # sbatch prints e.g. "Submitted batch job 123456"; surface the id if present
         detail = f" ({submit_msg})" if submit_msg else ""
         print(f"QUEUED: {job_path}{detail}")
-        return True
+        return parse_job_id(submit_msg) or True
     except FileNotFoundError:
         print(
             f"Error submitting job: '{submit_cmd}' not found. Is this a "

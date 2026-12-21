@@ -1592,6 +1592,46 @@ def _print_summary(counts, todo, total, n_superseded=0):
         print(f"    {path:<15} {what:<42} {shown}")
 
 
+JOB_TABLE_NAME = "batch_job_ids.csv"
+JOB_TABLE_COLUMNS = (
+    "structure", "folder", "script", "job_id", "status", "date", "earlier_job_ids",
+)
+
+
+def write_job_table(parent_dir, structures, gas_opts=()):
+    """Write every recorded job submission to ``batch_job_ids.csv``.
+
+    One row per job script (and optimisation folder) of each structure and
+    gas-phase optimisation: the scheduler's job ID of its latest submission,
+    whether that was queued, a dry run or refused, when, and the IDs of earlier
+    submissions of the same script - to look a problem structure's jobs up
+    (``sacct -j <id>``) after their output is gone. Returns the path, or None
+    when nothing was recorded.
+    """
+    import csv
+
+    rows = []
+    for folder in [*structures, *gas_opts]:
+        for record in submission.job_records(folder):
+            rows.append({
+                "structure": Path(folder).name,
+                **record,
+                "job_id": record["job_id"] or "",
+                "earlier_job_ids": " ".join(record["earlier_job_ids"]),
+            })
+    if not rows:
+        return None
+    path = Path(parent_dir) / JOB_TABLE_NAME
+    try:
+        with open(path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=JOB_TABLE_COLUMNS)
+            writer.writeheader()
+            writer.writerows(rows)
+    except OSError:
+        return None
+    return path
+
+
 def report_progress(parent_dir):
     """Print a progress report for everything under ``parent_dir``.
 
@@ -1669,6 +1709,13 @@ def report_progress(parent_dir):
                     names = todo.setdefault(stage.action, [])
                     if status["name"] not in names:
                         names.append(status["name"])
+            if status["failed"]:
+                # the scheduler's IDs, to look the failed jobs up (sacct)
+                ids = submission.latest_job_ids(struct)
+                if ids:
+                    print("    Job IDs: " + ", ".join(
+                        f"{folder} {job}" for folder, job in ids.items()
+                    ))
             print(f"    {_next_line(stages, replaced)}\n")
 
         if n_reported:
@@ -1704,3 +1751,7 @@ def report_progress(parent_dir):
             f"Gas summary: {n_gas}/{len(gas_opts)} optimised, "
             f"{n_gas_failed}/{len(gas_opts)} with failures."
         )
+
+    table = write_job_table(parent, structures, gas_opts)
+    if table:
+        print(f"\nJob IDs of every submission: {table}")
