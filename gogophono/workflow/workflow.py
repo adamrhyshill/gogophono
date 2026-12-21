@@ -1249,7 +1249,7 @@ def _born_state(struct_dir):
     return submission.job_state(
         born,
         "phonopy_born_VASP.sub",
-        done=(phon / "BORN").is_file(),
+        done=phonopy_process.born_ok(phon / "BORN"),
         has_output=(born / "vasprun.xml").is_file() or (born / "OUTCAR").is_file(),
     )
 
@@ -1286,10 +1286,11 @@ def _force_constants_current(struct_dir):
 
 
 def _born_current(struct_dir):
-    """True when the BORN file is already built from the current dielectric run."""
+    """True when a readable BORN file is already built from the current
+    dielectric run (an unreadable one is built again)."""
     phon = Path(struct_dir) / PHON_DIR_NAME
     born, run = phon / "BORN", phon / "born_calc" / "vasprun.xml"
-    return born.is_file() and born.stat().st_mtime >= run.stat().st_mtime
+    return phonopy_process.born_ok(born) and born.stat().st_mtime >= run.stat().st_mtime
 
 
 def batch_reopt_calc(parent_dir, incar_tag_change, incar_value_change, resources):
@@ -2323,7 +2324,7 @@ def batch_stability_check(parent_dir, mesh=None):
             "imaginary_bands": "",
             "zone_imaginary": "",
             "min_qpoint": "",
-            "BORN": "yes" if (phon / "BORN").is_file() else "no",
+            "BORN": "yes" if phonopy_process.born_ok(phon / "BORN") else "no",
             "assessment": "",
             "mesh": "",
         }

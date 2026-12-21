@@ -51,7 +51,10 @@ from gogophono.phonopy_calcs.phonopy_process import (
     _submit_or_dry,
     _valid_disp_values,
     assess_stability,
+    born_ok,
+    born_problem,
     born_status,
+    born_unreadable,
     harmonic_stability,
     print_stability_report,
 )
@@ -421,7 +424,12 @@ def report_harmonic_inheritance(opt_folder_path):
     # rather than leaving a silently un-corrected polar material to be spotted
     born = phon / "BORN"
     status, gap = born_status(opt_folder_path)
-    if status == "present":
+    if born_unreadable(born):
+        print(
+            f"  BORN             UNREADABLE ({born_problem(born)}) - build it "
+            "again from the dielectric run"
+        )
+    elif status == "present":
         print("  BORN             found - LO-TO splitting (NAC) will be applied")
     elif status == "missing":
         print(
@@ -463,7 +471,7 @@ def report_harmonic_inheritance(opt_folder_path):
         "inputs": inputs,
         "fc_hdf5": fc_hdf5 if fc_hdf5.exists() else None,
         "fc_text": fc_text if fc_text.exists() else None,
-        "born": born if born.exists() else None,
+        "born": born if born_ok(born) else None,
         "stability": stability,
     }
 
@@ -1021,7 +1029,22 @@ def phono3py_inherit_born(opt_folder_path, warn_missing=True):
         )
         return None
 
+    # phono3py reads any BORN in its folder, so an unreadable one stops the
+    # conductivity runs: name it rather than copy it or count it as no BORN
     status, gap = born_status(opt_folder_path)
+    broken = [
+        born for born in (source, target)
+        if born_unreadable(born) and not (born is target and status == "present")
+    ]
+    if broken:
+        for born in broken:
+            print(f"ERROR: {born} is unreadable ({born_problem(born)}).")
+        print(
+            "  Build the BORN file again from the dielectric run (Workflow 4 > 2, "
+            "or the BORN menu, option 3); that refreshes the "
+            "phono3py copy too."
+        )
+        return None
     if status == "present":
         shutil.copy(source, target)
         print(
@@ -1484,7 +1507,7 @@ def _kappa_command_forms(phon3_folder_path):
     fc2_dim = _supercell_dim(disp_yaml, "phonon_supercell_matrix")
     if fc2_dim and list(fc2_dim) != list(dim):
         fallback.append(f"--dim-fc2={fc2_dim[0]} {fc2_dim[1]} {fc2_dim[2]}")
-    if (phon3 / "BORN").exists():
+    if born_ok(phon3 / "BORN"):
         fallback.append("--nac")
     return primary, fallback
 
@@ -1577,8 +1600,11 @@ def phono3py_kappa_submit(
     # When the caller has already agreed to run without NAC, the long "no BORN"
     # warning has been seen (and answered), so only the one-line note follows.
     phono3py_inherit_born(opt_folder_path, warn_missing=not allow_no_nac)
+    if born_unreadable(phon3 / "BORN"):
+        print("Not submitting: phono3py would stop on the unreadable BORN file.")
+        return False
     status, _ = born_status(opt_folder_path)
-    if status == "missing" and not (phon3 / "BORN").exists():
+    if status == "missing" and not born_ok(phon3 / "BORN"):
         if not allow_no_nac:
             print(
                 "Not submitting: a gapped material needs its BORN file for the "

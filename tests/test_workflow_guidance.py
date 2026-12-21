@@ -29,6 +29,16 @@ from gogophono.transport import amset_runs
 from gogophono.workflow import status_report as sr
 from gogophono.workflow import workflow as wf
 
+
+# a BORN file phonopy can read (as phonopy-vasp-born writes it, for MgO)
+BORN_TEXT = (
+    "# epsilon and Z* of atoms 1 2\n"
+    "   3.10000000    0.00000000    0.00000000    0.00000000    3.10000000    0.00000000    0.00000000    0.00000000    3.10000000\n"
+    "   1.96000000    0.00000000    0.00000000    0.00000000    1.96000000    0.00000000    0.00000000    0.00000000    1.96000000\n"
+    "  -1.96000000    0.00000000    0.00000000    0.00000000   -1.96000000    0.00000000    0.00000000    0.00000000   -1.96000000\n"
+)
+NEW_BORN = BORN_TEXT.replace("3.10000000", "3.20000000")
+
 with mock.patch("gogophono.io_menu.config.load_workflow_config"), \
         mock.patch("gogophono.io_menu.config.ensure_user_templates"):
     from gogophono import main
@@ -186,6 +196,14 @@ class BornStageTests(unittest.TestCase):
         self.assertEqual((stage.tag, stage.action), ("next", "born_rebuild"))
         self.assertIn("8.0%", stage.text)
 
+    def test_an_unreadable_born_file_is_a_failure_not_done(self):
+        stage = sr._stage_born(_status(phonopy={
+            "born_file": False, "born_file_bad": True, "born_calc_done": True,
+            "born_calc_text": "COMPLETE",
+        }))
+        self.assertEqual((stage.tag, stage.action), ("fail", "born_generate"))
+        self.assertIn("unreadable", stage.text)
+
     def test_amset_for_a_metal_says_why_it_cannot_run(self):
         missing = [amset_runs.Missing("POP frequency", "Workflow 7 > 6", "")]
         stage = sr._stage_amset(_status(
@@ -212,7 +230,7 @@ def _complete_outcar(folder):
 class BornRebuildTests(_Tmp):
     def setUp(self):
         super().setUp()
-        (self.phon / "BORN").write_text("old\n")
+        (self.phon / "BORN").write_text(BORN_TEXT)
         self.dense = self.struct / electrical.ELEC_DIR_NAME / "dielectric" / "k_12x12x12"
         _complete_outcar(self.dense)
         patch = mock.patch.object(electrical, "_complete", return_value=True)
@@ -245,14 +263,14 @@ class BornRebuildTests(_Tmp):
     def test_generate_reads_the_converged_run_and_records_it(self):
         self.record(0.08)
         (self.dense / "vasprun.xml").write_text("<x/>")
-        ran = mock.Mock(return_value=mock.Mock(stdout="new BORN\n"))
+        ran = mock.Mock(return_value=mock.Mock(stdout=NEW_BORN))
         with mock.patch.object(pp.sp, "run", ran), \
                 mock.patch.object(pp.vp, "check_complete", return_value=1), \
                 mock.patch.object(pp.tensor_frames, "write_born_frames", return_value=None), \
                 _quiet():
             self.assertEqual(electrical.rebuild_born(self.opt), "k_12x12x12")
         self.assertEqual(ran.call_args.kwargs["cwd"], self.dense)
-        self.assertEqual((self.phon / "BORN").read_text(), "new BORN\n")
+        self.assertEqual((self.phon / "BORN").read_text(), NEW_BORN)
         self.assertEqual(pp.read_born_source(self.opt), self.dense.resolve())
         self.assertIsNone(electrical.born_rebuild_state(self.opt))
 

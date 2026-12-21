@@ -439,9 +439,18 @@ def phonopy_status(struct_dir):
         born_calc_done = state == "complete"
         born_calc_failed = state == "failed"
 
-    # 5) BORN file generated from the DFPT run
-    born_file = (phon_dir / "BORN").is_file()
-    born_file_text = "DONE" if born_file else "pending"
+    # 5) BORN file generated from the DFPT run - done only once phonopy can
+    # read it: a broken one (e.g. stray output saved into it) stops every run
+    from gogophono.phonopy_calcs import phonopy_process as pp
+
+    born_problem = pp.born_problem(phon_dir / "BORN")
+    born_file = born_problem is None
+    born_file_bad = born_problem not in (None, "not found")
+    born_file_text = (
+        "DONE" if born_file
+        else f"UNREADABLE ({born_problem})" if born_file_bad
+        else "pending"
+    )
 
     # 6) the last recorded stability verdict (never recomputed here)
     stability = stability_status(struct_dir) if force_sets else None
@@ -460,13 +469,14 @@ def phonopy_status(struct_dir):
         "born_calc_failed": born_calc_failed,
         "born_file_text": born_file_text,
         "born_file": born_file,
+        "born_file_bad": born_file_bad,
         "born_calc_set_up": (born_calc_dir / "INCAR").is_file(),
         "stability_text": (
             stability["text"] if stability else "pending (needs FORCE_SETS)"
         ),
         "unstable": bool(stability and stability["unstable"]),
         "stability_stale": bool(stability and stability["stale"]),
-        "failed": forces_failed or born_calc_failed,
+        "failed": forces_failed or born_calc_failed or born_file_bad,
     }
 
 
@@ -685,12 +695,15 @@ def pop_state(struct_dir):
 
     ``"current"`` - written after both of its inputs; ``"stale"`` - FORCE_SETS
     or BORN has changed since; ``"missing"`` - both inputs are there but it has
-    not been computed; ``"blocked"`` - FORCE_SETS or BORN is still missing.
+    not been computed; ``"blocked"`` - FORCE_SETS or BORN is still missing
+    (an unreadable BORN counts as missing).
     """
+    from gogophono.phonopy_calcs import phonopy_process as pp
+
     phon = Path(struct_dir) / PHON_DIR_NAME
     inputs = [phon / "FORCE_SETS", phon / "BORN"]
     path = pop_path(struct_dir)
-    if not all(f.is_file() for f in inputs):
+    if not (inputs[0].is_file() and pp.born_ok(inputs[1])):
         return "current" if path.is_file() else "blocked"
     if not path.is_file():
         return "missing"
@@ -721,11 +734,13 @@ def pop_status(struct_dir):
     elif state == "missing" or pop is None and state == "current":
         text = "FORCE_SETS and BORN are ready - not computed yet"
     else:
+        from gogophono.phonopy_calcs import phonopy_process as pp
+
         phon = struct_dir / PHON_DIR_NAME
         needs = [
             name for name, ok in (
                 ("FORCE_SETS (stage 3)", (phon / "FORCE_SETS").is_file()),
-                ("BORN (stage 4)", (phon / "BORN").is_file()),
+                ("BORN (stage 4)", pp.born_ok(phon / "BORN")),
             ) if not ok
         ]
         text = f"waits on {' and '.join(needs)}; computed automatically then"
@@ -938,6 +953,9 @@ def _stage_born(status):
                 f"off the converged {rebuild['label']}", "born_rebuild",
             )
         return Stage("done", "4 BORN", "BORN file written")
+    if ph.get("born_file_bad") and ph["born_calc_done"]:
+        return Stage("fail", "4 BORN", "BORN file unreadable - build it again "
+                     "from the finished dielectric run", "born_generate")
     if ph["born_calc_failed"]:
         return Stage("fail", "4 BORN", "dielectric run FAILED", "born_submit")
     if ph["born_calc_done"]:

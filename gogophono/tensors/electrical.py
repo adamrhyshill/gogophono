@@ -290,7 +290,12 @@ def report_status(opt_path):
     for run, label in (("wavefunction", "semi-local"), ("hybrid_gap", "HSE06")):
         if record.get(run):
             print(f"    {label} gap: {record[run]['gap']:.3f} eV")
-    born = "present" if (pp._phon_folder(opt_path) / "BORN").is_file() else "missing"
+    born_file = pp._phon_folder(opt_path) / "BORN"
+    born = (
+        "present" if pp.born_ok(born_file)
+        else "UNREADABLE - build it again" if pp.born_unreadable(born_file)
+        else "missing"
+    )
     pop = _read_pop_frequency(opt_path)
     print(f"  {'BORN':<38} {born}   (stage 4; the dielectric check starts from it)")
     print(
@@ -1127,7 +1132,7 @@ def born_rebuild_state(opt_path):
         return None
     if change <= tol or not _complete(folder / "OUTCAR"):
         return None
-    if not (pp._phon_folder(opt_path) / "BORN").is_file():
+    if not pp.born_ok(pp._phon_folder(opt_path) / "BORN"):
         return None
     if pp.read_born_source(opt_path) == folder:
         return None

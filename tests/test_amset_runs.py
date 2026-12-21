@@ -30,6 +30,15 @@ REFERENCE = (
 DRIVER = Path(ar.__file__).resolve().parents[1] / "templates" / "python_jobs" / ar.DRIVER
 RES = hpc.JobResources(64, "1-0", 1)
 
+
+# a BORN file phonopy can read (as phonopy-vasp-born writes it, for MgO)
+BORN_TEXT = (
+    "# epsilon and Z* of atoms 1 2\n"
+    "   3.10000000    0.00000000    0.00000000    0.00000000    3.10000000    0.00000000    0.00000000    0.00000000    3.10000000\n"
+    "   1.96000000    0.00000000    0.00000000    0.00000000    1.96000000    0.00000000    0.00000000    0.00000000    1.96000000\n"
+    "  -1.96000000    0.00000000    0.00000000    0.00000000   -1.96000000    0.00000000    0.00000000    0.00000000   -1.96000000\n"
+)
+
 MATERIAL = {
     "bandgap": 2.902,
     "wavefunction_coefficients": "/abs/wavefunction.h5",
@@ -597,8 +606,8 @@ class ReadinessTests(_Structure):
         pop = ar.pp._analysis_folder(self.opt, "phonons") / "pop_frequency.yaml"
         pop.parent.mkdir(parents=True)
         pop.write_text("pop_frequency: 4.83\n")
-        for name in ("FORCE_SETS", "BORN"):
-            (phon / name).write_text("x")
+        (phon / "FORCE_SETS").write_text("x")
+        (phon / "BORN").write_text(BORN_TEXT)
         stamp = pop.stat().st_mtime
         os.utime(phon / "BORN", (stamp + 60, stamp + 60))
         from gogophono.workflow import status_report
@@ -688,7 +697,7 @@ class PopAutoTests(_Structure):
         (self.phon / "FORCE_SETS").write_text("x")
         self.assertEqual(self.workflow.pop_pending(self.tmp), {})
         self.assertEqual(self._run(auto=True), (0, ""))
-        (self.phon / "BORN").write_text("x")
+        (self.phon / "BORN").write_text(BORN_TEXT)
         self.assertEqual(self.workflow.pop_pending(self.tmp), {self.struct: "missing"})
         n, text = self._run(auto=True)
         self.assertEqual((n, self.computed), (1, ["STO"]))
@@ -698,8 +707,8 @@ class PopAutoTests(_Structure):
         self.assertIn("nothing to compute", self._run()[1])
 
     def test_redone_when_born_changes(self):
-        for name in ("FORCE_SETS", "BORN"):
-            (self.phon / name).write_text("x")
+        (self.phon / "FORCE_SETS").write_text("x")
+        (self.phon / "BORN").write_text(BORN_TEXT)
         self._run(auto=True)
         pop = ar.pp._analysis_folder(self.opt, "phonons") / "pop_frequency.yaml"
         stamp = pop.stat().st_mtime
@@ -709,8 +718,8 @@ class PopAutoTests(_Structure):
         self.assertEqual(self.computed, ["STO", "STO"])
 
     def test_without_the_library_it_says_where_to_set_it_up(self):
-        for name in ("FORCE_SETS", "BORN"):
-            (self.phon / name).write_text("x")
+        (self.phon / "FORCE_SETS").write_text("x")
+        (self.phon / "BORN").write_text(BORN_TEXT)
         self.have_lib = False
         n, text = self._run(auto=True)
         self.assertEqual((n, self.computed), (0, []))
@@ -718,8 +727,8 @@ class PopAutoTests(_Structure):
         self.assertIn("Workflow 7 > 6", text)
 
     def test_amset_submission_makes_it_first(self):
-        for name in ("FORCE_SETS", "BORN"):
-            (self.phon / name).write_text("x")
+        (self.phon / "FORCE_SETS").write_text("x")
+        (self.phon / "BORN").write_text(BORN_TEXT)
         with mock.patch("builtins.print"):
             self.workflow.batch_amset_submit(self.tmp, "convergence", {}, dry_run=True)
         self.assertEqual(self.computed, ["STO"])

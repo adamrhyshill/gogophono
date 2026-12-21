@@ -10,6 +10,8 @@ As with test_gas_workflow, heavy third-party libraries the modules import at loa
 time are replaced with lightweight stand-ins only when they are not installed.
 """
 
+import contextlib
+import io
 import json
 import sys
 import types
@@ -74,6 +76,15 @@ def _write(path, text="stub"):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     return path
+
+
+# a BORN file phonopy can read (as phonopy-vasp-born writes it, for MgO)
+BORN_TEXT = (
+    "# epsilon and Z* of atoms 1 2\n"
+    "   3.10000000    0.00000000    0.00000000    0.00000000    3.10000000    0.00000000    0.00000000    0.00000000    3.10000000\n"
+    "   1.96000000    0.00000000    0.00000000    0.00000000    1.96000000    0.00000000    0.00000000    0.00000000    1.96000000\n"
+    "  -1.96000000    0.00000000    0.00000000    0.00000000   -1.96000000    0.00000000    0.00000000    0.00000000   -1.96000000\n"
+)
 
 
 def _make_opt(struct_dir, label="1"):
@@ -371,7 +382,7 @@ class BatchStabilityCheckTests(unittest.TestCase):
             _make_opt(self.tmp / name)
             if name != "pending":
                 _write(self.tmp / name / "2_phonopy_calcs" / "FORCE_SETS")
-        _write(self.tmp / "bad" / "2_phonopy_calcs" / "BORN")
+        _write(self.tmp / "bad" / "2_phonopy_calcs" / "BORN", BORN_TEXT)
 
         patcher = mock.patch.object(
             phonopy_process,
@@ -937,7 +948,7 @@ class BatchPhonopyAnalysisTests(unittest.TestCase):
     def test_pop_only_runs_where_born_exists(self):
         # 'a' has been through the BORN steps, 'b' has not
         struct_a = self._make_phonon_ready("a")
-        _write(struct_a / "2_phonopy_calcs" / "BORN")
+        _write(struct_a / "2_phonopy_calcs" / "BORN", BORN_TEXT)
         self._make_phonon_ready("b")
 
         workflow.batch_phonopy_analysis(self.tmp, ["band", "pop"])
@@ -973,7 +984,7 @@ class PhonopyCommandTests(unittest.TestCase):
         phonopy_process._NAC_FLAG_SUPPORTED = None
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        (self.tmp / "BORN").write_text("x")
+        (self.tmp / "BORN").write_text(BORN_TEXT)
 
     def _run(self, which, side_effect=None):
         calls = []
@@ -1497,7 +1508,7 @@ class BornGenerateTests(unittest.TestCase):
         with mock.patch.object(
             phonopy_process.vp, "check_complete", return_value=0
         ), mock.patch.object(
-            phonopy_process.sp, "run", return_value=mock.Mock(stdout="# born\n")
+            phonopy_process.sp, "run", return_value=mock.Mock(stdout=BORN_TEXT)
         ) as run:
             phonopy_process.phonopy_born_generate(self.opt_dir)
         return run.call_args[0][0]
@@ -1516,6 +1527,79 @@ class BornGenerateTests(unittest.TestCase):
     def test_no_recorded_matrix_leaves_phonopys_default(self):
         args = self._generate()
         self.assertFalse(any(a.startswith("--pa") for a in args))
+
+    def _generate_from(self, stdout):
+        out = io.StringIO()
+        with mock.patch.object(
+            phonopy_process.vp, "check_complete", return_value=0
+        ), mock.patch.object(
+            phonopy_process.sp, "run",
+            return_value=mock.Mock(stdout=stdout, stderr=""),
+        ), contextlib.redirect_stdout(out):
+            result = phonopy_process.phonopy_born_generate(self.opt_dir)
+        return result, out.getvalue()
+
+    def test_phonopys_notes_on_stdout_stay_out_of_the_born_file(self):
+        # phonopy prints this when VASP wrote vaspout.h5 beside vasprun.xml;
+        # saved into BORN it pushed the dielectric tensor to line 3
+        hint = 'Hint: "vaspout.h5" found alongside "vasprun.xml"; you can read from it instead.\n'
+        result, _ = self._generate_from(hint + BORN_TEXT)
+        self.assertEqual(result, self.phon / "BORN")
+        self.assertEqual((self.phon / "BORN").read_text(), BORN_TEXT)
+        self.assertTrue(phonopy_process.born_ok(self.phon / "BORN"))
+
+    def test_output_with_no_born_block_leaves_the_old_born_alone(self):
+        _write(self.phon / "BORN", BORN_TEXT)
+        result, printed = self._generate_from("# Symmetry broken\n")
+        self.assertIsNone(result)
+        self.assertIn("break the crystal's symmetry", printed)
+        self.assertEqual((self.phon / "BORN").read_text(), BORN_TEXT)
+
+
+class BornFileCheckTests(unittest.TestCase):
+    """A BORN file counts only once phonopy could read it."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.born = self.tmp / "BORN"
+
+    def test_readable_missing_and_broken(self):
+        self.assertEqual(phonopy_process.born_problem(self.born), "not found")
+        self.assertFalse(phonopy_process.born_unreadable(self.born))
+        self.born.write_text(BORN_TEXT)
+        self.assertIsNone(phonopy_process.born_problem(self.born))
+        self.born.write_text('Hint: "vaspout.h5" found\n' + BORN_TEXT)
+        self.assertIn("line 2", phonopy_process.born_problem(self.born))
+        self.assertTrue(phonopy_process.born_unreadable(self.born))
+        self.assertFalse(phonopy_process.born_ok(self.born))
+
+    def test_phonopy_is_not_run_on_a_broken_born(self):
+        self.born.write_text("rubbish\n")
+        out = io.StringIO()
+        with mock.patch.object(phonopy_process.sp, "run") as run, \
+                contextlib.redirect_stdout(out):
+            result = phonopy_process._run_phonopy_load(
+                self.tmp, ["--mesh", "1", "1", "1"], "write mesh.yaml"
+            )
+        self.assertIsNone(result)
+        run.assert_not_called()
+        self.assertIn("BORN file", out.getvalue())
+        self.assertIn("unreadable", out.getvalue())
+
+    def test_the_progress_report_does_not_call_a_broken_born_done(self):
+        from gogophono.workflow import status_report
+
+        struct = self.tmp / "MgO"
+        _make_opt(struct)
+        phon = struct / "2_phonopy_calcs"
+        _write(phon / "phonopy_disp.yaml")
+        _write(phon / "BORN", '"Hint" line\n' + BORN_TEXT)
+        status = status_report.phonopy_status(struct)
+        self.assertFalse(status["born_file"])
+        self.assertTrue(status["born_file_bad"])
+        self.assertIn("UNREADABLE", status["born_file_text"])
+        self.assertTrue(status["failed"])
 
 
 @unittest.skipUnless(_numpy_available(), "numpy not installed")
@@ -1597,7 +1681,7 @@ class PopFrequencyTests(unittest.TestCase):
         _write(phon / "phonopy_disp.yaml")
         _write(phon / "FORCE_SETS")
         if born:
-            _write(phon / "BORN")
+            _write(phon / "BORN", BORN_TEXT)
         return opt_dir, phon
 
     def test_weightings_skip_acoustic_and_imaginary_modes(self):
@@ -2232,7 +2316,7 @@ class BatchRerunTests(unittest.TestCase):
 
         built = self._struct("built")
         _write(built / "born_calc" / "vasprun.xml")
-        born = _write(built / "BORN")
+        born = _write(built / "BORN", BORN_TEXT)
         os.utime(born, (born.stat().st_mtime + 60,) * 2)
         _write(self._struct("running") / "born_calc" / "OUTCAR")
         self._struct("new")

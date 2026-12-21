@@ -202,15 +202,39 @@ def write_elastic_frames(csv_path, voigt, poscar_path):
     return written
 
 
+def parse_born_text(text):
+    """``(factor_line, epsilon, born_charges)`` from the text of a BORN file.
+
+    Read as phonopy reads it: line 1 is the unit-conversion factor line (or
+    phonopy-vasp-born's ``# epsilon and Z* of atoms ...`` comment, which
+    phonopy takes as "default factor"), line 2 the nine dielectric components,
+    and every following line one atom's nine Born-charge components. Raises
+    ValueError when the text does not have that shape, which is exactly when
+    phonopy itself refuses the file.
+    """
+    lines = text.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if len(lines) < 3:
+        raise ValueError(
+            f"{len(lines)} line(s); a BORN file needs the factor line, the "
+            "dielectric tensor and at least one atom's Born charges"
+        )
+    rows = []
+    for number, line in enumerate(lines[1:], start=2):
+        try:
+            values = [float(v) for v in line.split()]
+        except ValueError:
+            values = []
+        if len(values) != 9:
+            raise ValueError(f"line {number} is not nine numbers: {line.strip()[:70]!r}")
+        rows.append(np.array(values).reshape(3, 3))
+    return lines[0], rows[0], rows[1:]
+
+
 def read_born(born_path):
     """``(factor_line, epsilon, born_charges)`` from a phonopy BORN file."""
-    lines = [
-        line for line in Path(born_path).read_text().splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    ]
-    epsilon = np.array(lines[1].split(), dtype=float).reshape(3, 3)
-    charges = [np.array(line.split(), dtype=float).reshape(3, 3) for line in lines[2:]]
-    return lines[0], epsilon, charges
+    return parse_born_text(Path(born_path).read_text())
 
 
 def write_born_frames(born_path, poscar_path):

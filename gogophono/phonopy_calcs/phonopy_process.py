@@ -839,8 +839,18 @@ def _run_phonopy_load(phon_folder_path, args, action):
 
     # force a non-interactive matplotlib backend for the -p/-s plotting
     env = dict(os.environ, MPLBACKEND="Agg")
-    # LO-TO splitting is applied whenever Born charges / dielectric are available
-    born_exists = (phon_folder_path / "BORN").exists()
+    # LO-TO splitting is applied whenever Born charges / dielectric are available.
+    # phonopy v4 reads any BORN in the folder, so a broken one fails every run:
+    # say what is wrong with it rather than leave phonopy's traceback to explain
+    problem = born_problem(phon_folder_path / "BORN")
+    if problem not in (None, "not found"):
+        print(
+            f"ERROR: cannot {action}: the BORN file in {phon_folder_path} is "
+            f"unreadable ({problem}). Build it again from the dielectric run "
+            "(Workflow 4 > 2, or the BORN menu, option 3)."
+        )
+        return None
+    born_exists = problem is None
 
     while True:
         cmd = [_phonopy_post_command(), "phonopy_disp.yaml"]
@@ -1298,11 +1308,21 @@ def _compute_harmonic_stability(opt_folder_path, mesh=None):
 
 
 def _load_harmonic(phonopy, phon):
-    """The harmonic phonopy object from a phonopy folder (NAC when BORN is there)."""
+    """The harmonic phonopy object from a phonopy folder (NAC when BORN is there).
+
+    Raises ValueError for a BORN file phonopy cannot read, rather than leave
+    the polar correction out without a word.
+    """
+    problem = born_problem(phon / "BORN")
+    if problem not in (None, "not found"):
+        raise ValueError(
+            f"the BORN file is unreadable ({problem}); build it again from the "
+            "dielectric run"
+        )
     return phonopy.load(
         str(phon / "phonopy_disp.yaml"),
         force_sets_filename=str(phon / "FORCE_SETS"),
-        is_nac=(phon / "BORN").exists(),
+        is_nac=problem is None,
     )
 
 
@@ -3002,16 +3022,17 @@ def born_status(opt_folder_path):
     so this is the single place the "is it there, and does it need to be" answer
     comes from. Returns ``(status, gap_eV)`` with status one of:
 
-        "present"  BORN exists in the harmonic folder
+        "present"  a BORN file phonopy can read is in the harmonic folder
         "metal"    no BORN, and none is defined (gap <= METALLIC_GAP)
         "missing"  no BORN, but the material is gapped - NAC would be skipped
         "unknown"  no BORN, and the band gap could not be read to judge
 
     A gap at or below METALLIC_GAP still counts as gapped ("missing") when
     :func:`semiconductor_reason` gives a reason. ``gap_eV`` is the semi-local
-    gap, None when it was not read (it is not needed when present).
+    gap, None when it was not read (it is not needed when present). An
+    unreadable BORN file counts as no BORN file.
     """
-    if (_phon_folder(opt_folder_path) / "BORN").exists():
+    if born_ok(_phon_folder(opt_folder_path) / "BORN"):
         return "present", None
     gap_result = vp.get_band_gap_from_dir(opt_folder_path)
     if gap_result is None:
@@ -3331,6 +3352,53 @@ def _primitive_matrix(disp_yaml_path):
 # which run the BORN file was last built from, beside it in the phonopy folder
 BORN_SOURCE_RECORD = "born_source.json"
 
+# the first line of the BORN block phonopy-vasp-born prints
+_BORN_HEADER = "# epsilon and Z* of atoms"
+
+
+def born_problem(born_path):
+    """Why phonopy could not read the BORN file at ``born_path``, or None.
+
+    "not found" when there is no file; otherwise what is wrong with its shape
+    (see :func:`tensor_frames.parse_born_text`). A file that is there but
+    unreadable stops every phonopy run in its folder, since phonopy v4 reads
+    any BORN beside phonopy_disp.yaml.
+    """
+    born_path = Path(born_path)
+    if not born_path.is_file():
+        return "not found"
+    try:
+        tensor_frames.parse_born_text(born_path.read_text())
+    except (OSError, ValueError) as exc:
+        return str(exc)
+    return None
+
+
+def born_ok(born_path):
+    """True when ``born_path`` is a BORN file phonopy can read."""
+    return born_problem(born_path) is None
+
+
+def born_unreadable(born_path):
+    """True when a BORN file is there but phonopy could not read it."""
+    problem = born_problem(born_path)
+    return problem is not None and problem != "not found"
+
+
+def _born_from_stdout(stdout):
+    """``(born_text, other_lines)`` from phonopy-vasp-born's stdout.
+
+    phonopy also prints notes to stdout (for example "Hint: vaspout.h5 found
+    alongside vasprun.xml" when VASP wrote both), so the BORN block is taken
+    from its header line on, and the rest returned apart. ``born_text`` is None
+    when there is no BORN block.
+    """
+    lines = stdout.splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith(_BORN_HEADER):
+            return "\n".join(lines[index:]).rstrip() + "\n", lines[:index]
+    return None, lines
+
 
 def read_born_source(opt_folder_path):
     """The folder the BORN file was built from, or None when not recorded
@@ -3406,9 +3474,30 @@ def phonopy_born_generate(opt_folder_path, source=None):
         print((e.stdout or "") + (e.stderr or ""))
         return None
 
+    # keep only the BORN block, and check it reads before replacing any BORN
+    # already there: a broken file would stop every later phonopy run here
+    born_text, other = _born_from_stdout(result.stdout)
+    problem = None
+    if born_text is None:
+        problem = "no BORN block in its output"
+        if any(line.startswith("# Symmetry broken") for line in other):
+            problem = (
+                "the Born charges break the crystal's symmetry (check the "
+                "dielectric run's k-mesh and that it used the phonon POSCAR)"
+            )
+    else:
+        try:
+            tensor_frames.parse_born_text(born_text)
+        except ValueError as exc:
+            problem = str(exc)
+    if problem:
+        print(f"ERROR: phonopy-vasp-born gave no usable BORN data: {problem}.")
+        print(result.stdout + (result.stderr or ""))
+        return None
+
     born_path = Path(phon_folder_path / "BORN")
     with open(born_path, "w") as born_file:
-        born_file.write(result.stdout)
+        born_file.write(born_text)
     struct = Path(opt_folder_path).parent
     try:
         relative = Path(os.path.relpath(born_folder_path.resolve(), struct.resolve()))

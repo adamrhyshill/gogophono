@@ -914,6 +914,18 @@ class TensorFrameTests(_TmpCase):
         for trace in traces.values():
             self.assertAlmostEqual(trace, 15.0, places=6)
 
+    def test_phonopy_vasp_borns_comment_line_is_the_factor_line(self):
+        # phonopy-vasp-born's first line is a comment phonopy takes as the
+        # factor line: the dielectric tensor is the line after it
+        born = self.tmp / "BORN"
+        born.write_text(
+            "# epsilon and Z* of atoms 1 2\n4 0 0 0 5 0 0 0 6\n"
+            "2 0 0 0 2 0 0 0 2\n-2 0 0 0 -2 0 0 0 -2\n"
+        )
+        _, epsilon, charges = self.tf.read_born(born)
+        self.assertEqual(list(np.diag(epsilon)), [4.0, 5.0, 6.0])
+        self.assertEqual(len(charges), 2)
+
     def test_no_record_no_input_frame(self):
         folder = self.structure_dir("STO", _sto())
         found = self.tf.rotations(folder / "POSCAR")

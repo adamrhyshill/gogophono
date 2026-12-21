@@ -22,6 +22,15 @@ from pathlib import Path
 from unittest import mock
 
 
+# a BORN file phonopy can read (as phonopy-vasp-born writes it, for MgO)
+BORN_TEXT = (
+    "# epsilon and Z* of atoms 1 2\n"
+    "   3.10000000    0.00000000    0.00000000    0.00000000    3.10000000    0.00000000    0.00000000    0.00000000    3.10000000\n"
+    "   1.96000000    0.00000000    0.00000000    0.00000000    1.96000000    0.00000000    0.00000000    0.00000000    1.96000000\n"
+    "  -1.96000000    0.00000000    0.00000000    0.00000000   -1.96000000    0.00000000    0.00000000    0.00000000   -1.96000000\n"
+)
+
+
 def _stub_missing_dependencies():
     try:
         import tqdm  # noqa: F401
@@ -911,7 +920,7 @@ class KappaSubmitTests(InheritanceFixture):
     @unittest.skipUnless(HAVE_YAML, "PyYAML not installed")
     def test_the_v3_fallback_applies_nac_when_born_is_present(self):
         # the plain command never applies NAC unasked
-        (self.phon3 / "BORN").write_text("born", encoding="utf-8")
+        (self.phon3 / "BORN").write_text(BORN_TEXT, encoding="utf-8")
         self._submit([[7, 7, 7]])
         self.assertIn("--nac", self._config()["fallback"])
 
@@ -1111,12 +1120,12 @@ class BornInheritanceTests(InheritanceFixture):
         )
 
     def test_born_is_copied_when_the_harmonic_stage_has_one(self):
-        (self.phon / "BORN").write_text("born-data", encoding="utf-8")
+        (self.phon / "BORN").write_text(BORN_TEXT, encoding="utf-8")
         with self._gap(2.5):
             result = p3.phono3py_inherit_born(self.opt)
         self.assertEqual(result, self.phon3 / "BORN")
         self.assertEqual(
-            (self.phon3 / "BORN").read_text(encoding="utf-8"), "born-data"
+            (self.phon3 / "BORN").read_text(encoding="utf-8"), BORN_TEXT
         )
 
     def test_a_gapped_material_without_born_is_warned_about(self):
@@ -1145,11 +1154,11 @@ class BornInheritanceTests(InheritanceFixture):
 
     def test_a_missing_phono3py_folder_is_reported(self):
         shutil.rmtree(self.phon3)
-        (self.phon / "BORN").write_text("born-data", encoding="utf-8")
+        (self.phon / "BORN").write_text(BORN_TEXT, encoding="utf-8")
         self.assertIsNone(p3.phono3py_inherit_born(self.opt))
 
     def test_setup_carries_born_across(self):
-        (self.phon / "BORN").write_text("born-data", encoding="utf-8")
+        (self.phon / "BORN").write_text(BORN_TEXT, encoding="utf-8")
 
         def _fake_run(cwd, args, action):
             (Path(cwd) / "POSCAR-00001").write_text("x", encoding="utf-8")
@@ -1166,7 +1175,7 @@ class BornInheritanceTests(InheritanceFixture):
         ):
             p3.phono3py_setup([2, 2, 2], self.opt)
         self.assertEqual(
-            (self.phon3 / "BORN").read_text(encoding="utf-8"), "born-data"
+            (self.phon3 / "BORN").read_text(encoding="utf-8"), BORN_TEXT
         )
 
     def test_kappa_submit_refreshes_born_before_submitting(self):
@@ -1175,7 +1184,7 @@ class BornInheritanceTests(InheritanceFixture):
         _write_disp_yaml(self.phon3 / "phono3py_disp.yaml", _diag([2, 2, 2]))
         for name in ("fc2.hdf5", "fc3.hdf5"):
             (self.phon3 / name).write_text("x", encoding="utf-8")
-        (self.phon / "BORN").write_text("born-data", encoding="utf-8")
+        (self.phon / "BORN").write_text(BORN_TEXT, encoding="utf-8")
         self.assertFalse((self.phon3 / "BORN").exists())
 
         # the BORN copy is the thing under test, so shutil.copy has to stay real
@@ -1194,14 +1203,14 @@ class BornInheritanceTests(InheritanceFixture):
         ), mock.patch.object(p3, "_submit_or_dry"), self._gap(2.5):
             p3.phono3py_kappa_submit(self.opt, [[7, 7, 7]])
         self.assertEqual(
-            (self.phon3 / "BORN").read_text(encoding="utf-8"), "born-data"
+            (self.phon3 / "BORN").read_text(encoding="utf-8"), BORN_TEXT
         )
 
     def test_a_second_array_gets_its_own_config_while_the_first_is_pending(self):
         _write_disp_yaml(self.phon3 / "phono3py_disp.yaml", _diag([2, 2, 2]))
         for name in ("fc2.hdf5", "fc3.hdf5"):
             (self.phon3 / name).write_text("x", encoding="utf-8")
-        (self.phon3 / "BORN").write_text("born-data", encoding="utf-8")
+        (self.phon3 / "BORN").write_text(BORN_TEXT, encoding="utf-8")
 
         def submit(meshes):
             with mock.patch.object(
@@ -1584,7 +1593,7 @@ class BornSingleSourceTests(InheritanceFixture):
 
     def test_a_copy_with_no_source_is_reported_not_hidden(self):
         # phono3py WILL apply NAC from it, so it must not read as "no BORN"
-        (self.phon3 / "BORN").write_text("hand-made", encoding="utf-8")
+        (self.phon3 / "BORN").write_text(BORN_TEXT, encoding="utf-8")
         with _patch_gap(3.0), mock.patch.object(sys.stdout, "write") as out:
             result = p3.phono3py_inherit_born(self.opt)
         self.assertEqual(result, self.phon3 / "BORN")
@@ -1601,10 +1610,10 @@ class BornSingleSourceTests(InheritanceFixture):
         (self.phon3 / "BORN").write_text("stale", encoding="utf-8")
         with mock.patch.object(
             pp.vp, "check_complete", return_value=0
-        ), mock.patch.object(pp.sp, "run", return_value=mock.Mock(stdout="fresh\n")):
+        ), mock.patch.object(pp.sp, "run", return_value=mock.Mock(stdout=BORN_TEXT)):
             pp.phonopy_born_generate(self.opt)
-        self.assertEqual((self.phon / "BORN").read_text(encoding="utf-8"), "fresh\n")
-        self.assertEqual((self.phon3 / "BORN").read_text(encoding="utf-8"), "fresh\n")
+        self.assertEqual((self.phon / "BORN").read_text(encoding="utf-8"), BORN_TEXT)
+        self.assertEqual((self.phon3 / "BORN").read_text(encoding="utf-8"), BORN_TEXT)
 
 
 # ---------------------------------------------------------------------------
