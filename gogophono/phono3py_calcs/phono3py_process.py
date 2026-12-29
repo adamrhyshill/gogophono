@@ -47,9 +47,14 @@ from gogophono.phonopy_calcs.phonopy_process import (
     _phon_folder,
     _require_postprocess_inputs,
     _run_phonopy_load,
+    _QUERY_QUEUE,
     _submit_array_jobs,
     _submit_or_dry,
+    FORCE_RUN_DRIVER,
+    prepare_force_inputs,
+    resubmit_force_runs,
     _valid_disp_values,
+    displacement_files,
     assess_stability,
     born_ok,
     born_problem,
@@ -164,11 +169,15 @@ def _run_phono3py_fc(phon3_folder_path, action):
     Installs without it fall back to ``phono3py phono3py_disp.yaml --fc2``,
     with '--sym-fc' added on v3 and dropped when phono3py reports it as
     unrecognised - which also corrects a wrong seed guess for every later call.
+    v4 gets no fallback: its plain 'phono3py' already IS the load form, and it
+    rejects '--fc2'.
     The caller removes any stale fc3.hdf5 first, so its appearance is the test of
-    success.
+    success - also when phono3py exits non-zero AFTER writing it (it writes
+    phono3py.yaml last, and a failure there leaves a complete fc3.hdf5).
     """
     fc3_path = Path(phon3_folder_path) / "fc3.hdf5"
     load = _phono3py_post_command()
+    v4 = load == "phono3py"
     try:
         result = sp.run(
             [load, "phono3py_disp.yaml"],
@@ -181,20 +190,64 @@ def _run_phono3py_fc(phon3_folder_path, action):
         # an install that predates phono3py-load: use the explicit form below
         result = None
     except sp.CalledProcessError as e:
+        output = (e.stdout or "") + (e.stderr or "")
+        if _fc3_complete(fc3_path):
+            print(
+                f"WARNING: '{load} phono3py_disp.yaml' wrote a complete fc3.hdf5 "
+                "but then exited with an error - the force constants are "
+                "usable. phono3py's error:\n  " + _last_line(output)
+            )
+            if "Read-only file system" in output:
+                print(
+                    f"  Some file in {phon3_folder_path} cannot be written (often "
+                    "a leftover phono3py.yaml). Check it with 'ls -l' there, or "
+                    "the conductivity runs may stop at the same step."
+                )
+            return sp.CompletedProcess(e.cmd, e.returncode, e.stdout, e.stderr)
+        if v4:
+            print(f"ERROR: phono3py failed to {action}.")
+            print(output)
+            return None
         print(
             f"WARNING: '{load} phono3py_disp.yaml' failed to {action}; retrying "
             "with the 'phono3py --fc2' form."
         )
-        print((e.stdout or "") + (e.stderr or ""))
+        print(output)
         result = None
     if result is not None:
         if fc3_path.exists():
             return result
+        if v4:
+            print(f"ERROR: '{load} phono3py_disp.yaml' finished without writing fc3.hdf5.")
+            print((result.stdout or "") + (result.stderr or ""))
+            return None
         print(
             f"NOTE: '{load} phono3py_disp.yaml' finished without writing "
             "fc3.hdf5; retrying with the 'phono3py --fc2' form."
         )
     return _run_phono3py_fc_legacy(phon3_folder_path, action)
+
+
+def _fc3_complete(fc3_path):
+    """True when fc3_path is a readable HDF5 file holding the 'fc3' dataset.
+
+    Used when phono3py exits non-zero, to tell an fc3.hdf5 it finished writing
+    (the failure came later) from one cut off part-way.
+    """
+    try:
+        import h5py
+
+        with h5py.File(fc3_path, "r") as handle:
+            return "fc3" in handle
+    except Exception:
+        # missing, truncated, not HDF5, or no h5py to check with
+        return False
+
+
+def _last_line(text):
+    """The last non-blank line of a command's output (a traceback's message)."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else "(no output)"
 
 
 def _run_phono3py_fc_legacy(phon3_folder_path, action):
@@ -803,7 +856,6 @@ def phono3py_forces_submit(
     the same run_phon_sp.py template (the fc3 displacements follow the same
     POSCAR-<digits> naming, so the template needs no phono3py-specific variant).
     """
-    python_template_dir = files("gogophono") / "templates" / "python_jobs"
     phon3 = _phon3_folder(opt_folder_path)
 
     if not phon3.is_dir():
@@ -813,9 +865,7 @@ def phono3py_forces_submit(
         )
         return False
 
-    disp_files = sorted(
-        p for p in phon3.glob("POSCAR-*") if p.name.split("-")[-1].isdigit()
-    )
+    disp_files = displacement_files(phon3)
     if not disp_files:
         print(
             f"ERROR: no pair displacements (POSCAR-XXXXX) in {phon3}. Create "
@@ -833,26 +883,10 @@ def phono3py_forces_submit(
         )
         return False
 
-    # force a static single point at the displaced geometry - a relaxation would
-    # move the atoms off the displacement the force constants are defined by
-    incar_path = phon3 / "INCAR"
-    vp.incar_change(incar_path, ["IBRION", "NSW"], [-1, 0])
-
-    # MAGMOM was seeded from the unit cell; rewrite it from a displacement
-    # supercell so its entry count matches the supercell's NIONS
-    if "MAGMOM" in vp.parse_incar(incar_path):
-        magmom = vp.supercell_magmom(phon3 / "POSCAR", disp_files[0])
-        vp.incar_change(incar_path, ["MAGMOM"], [vp.format_magmom(magmom)])
-
-    # size cores/nodes from a displacement supercell rather than the unit cell
-    resources = hpc.resolve_resources_for_poscar(resources, disp_files[0])
-    vp.incar_change(
-        incar_path,
-        ["NCORE", "NPAR"],
-        [hpc.compute_ncore(resources.cores, resources.nodes), None],
-    )
-
-    shutil.copy(Path(python_template_dir / "run_phon_sp.py"), phon3)
+    # static single points (a relaxation would move the atoms off the
+    # displacement the force constants are defined by), MAGMOM and NCORE for
+    # the supercell, and the run_phon_sp.py driver
+    resources = prepare_force_inputs(phon3, disp_files, resources)
 
     # Pair-displacement sets routinely exceed SLURM's stock 1000-task array
     # limit, so a large set is split into several arrays (_submit_array_jobs).
@@ -863,9 +897,9 @@ def phono3py_forces_submit(
     )
     paths = _submit_array_jobs(
         phon3,
-        "run_phon_sp.py",
-        "VASP_phon3_sp",
-        "phono3py_forces_VASP",
+        FORCE_RUN_DRIVER,
+        PHON3_FORCES_JOB_NAME,
+        PHON3_FORCES_SUB_STEM,
         resources,
         n_disp,
         PHON3_ARRAY_MAX_CONCURRENT,
@@ -874,14 +908,35 @@ def phono3py_forces_submit(
     # record whether the jobs were really queued: the batch setup skips a
     # structure only when they were, so a dry run or a refused submission is
     # picked up again on the next pass instead of being taken as done
+    _write_forces_record(phon3, paths is not None and not dry_run, dry_run, n_disp)
+    return paths is not None
+
+
+def _write_forces_record(phon3, submitted, dry_run, n_disp):
     record = {
-        "submitted": paths is not None and not dry_run,
+        "submitted": bool(submitted),
         "dry_run": bool(dry_run),
         "n_displacements": n_disp,
     }
-    with open(phon3 / FORCES_SUBMIT_RECORD, "w") as handle:
+    with open(Path(phon3) / FORCES_SUBMIT_RECORD, "w") as handle:
         json.dump(record, handle, indent=2)
-    return paths is not None
+
+
+# the pair-displacement force runs' job name and job-script name stem
+PHON3_FORCES_JOB_NAME = "VASP_phon3_sp"
+PHON3_FORCES_SUB_STEM = "phono3py_forces_VASP"
+
+
+def phono3py_forces_resubmit(phon3, resources=None, dry_run=False, queue=_QUERY_QUEUE):
+    """Resubmit the pair-displacement force runs in ``phon3`` that have not
+    finished (see :func:`gogophono.phonopy_calcs.phonopy_process.resubmit_force_runs`)."""
+    queued = resubmit_force_runs(
+        phon3, PHON3_FORCES_JOB_NAME, PHON3_FORCES_SUB_STEM,
+        PHON3_ARRAY_MAX_CONCURRENT, resources, dry_run, queue,
+    )
+    if queued and not dry_run:
+        _write_forces_record(phon3, True, False, len(displacement_files(phon3)))
+    return queued
 
 
 # Written by phono3py_forces_submit: whether the pair-displacement single points

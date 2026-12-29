@@ -850,6 +850,7 @@ ACTIONS = {
     "phon_sets": ("Workflow 3 > 2", "force sets + force constants"),
     "phon_stability": ("Workflow 3 > 3", "stability check"),
     "phon_soft": ("Workflow 3 > 4", "follow soft modes"),
+    "phon_resubmit": ("Workflow 3 > 6", "resubmit unfinished phonon force calcs"),
     "born_submit": ("Workflow 4 > 1", "submit BORN / dielectric runs"),
     "born_generate": ("Workflow 4 > 2", "generate BORN files"),
     "born_rebuild": ("Workflow 4 > 3", "rebuild BORN from the converged mesh"),
@@ -857,6 +858,7 @@ ACTIONS = {
     "p3_fc": ("Workflow 5 > 2", "phono3py force constants"),
     "p3_sweep": ("Workflow 5 > 3", "q-point convergence sweep"),
     "p3_collect": ("Workflow 5 > 4", "collect the sweep + export kappa(T)"),
+    "p3_resubmit": ("Workflow 5 > 7", "resubmit unfinished phono3py force calcs"),
     "elec_submit": ("Workflow 6 > 1", "submit the Branch B calculations"),
     "elec_collect": ("Workflow 6 > 2", "collect Branch B into the AMSET settings"),
     "pop": ("Workflow 7 > 6", "compute POP frequencies"),
@@ -978,6 +980,11 @@ def _stage_optimisation(status, earlier_done):
     return Stage("run", "2 Optimisation", opt["selected_text"], details=details)
 
 
+# under a force-run stage still counted as running: the report cannot see the
+# queue, so it cannot tell runs still queued from ones whose job has stopped
+_STOPPED_HINT = "If no job is left in the queue, %s resubmits the unfinished runs"
+
+
 def _stage_phonons(status, replaced):
     ph = status["phonopy"]
     if not status["optimised"]:
@@ -1002,14 +1009,14 @@ def _stage_phonons(status, replaced):
         return Stage("done", "3 Phonons", text)
     if ph["forces_failed"]:
         return Stage("fail", "3 Phonons", f"force calcs {ph['force_text']}",
-                     details=details)
+                     "phon_resubmit", details=details)
     if ph["forces_done"]:
         return Stage("next", "3 Phonons", "force calcs finished", "phon_sets")
     if ph["force_text"].startswith(NOT_SUBMITTED):
         return Stage("next", "3 Phonons", f"force calcs {ph['force_text']}",
                      "phon_submit", details=details)
     return Stage("run", "3 Phonons", f"force calcs {ph['force_text']}",
-                 then="phon_sets", details=details)
+                 then="phon_sets", details=details + [_STOPPED_HINT % "Workflow 3 > 6"])
 
 
 def _stage_born(status):
@@ -1106,7 +1113,7 @@ def _stage_phono3py(status):
         return Stage("next", name, f"mesh {mesh} selected{without}", "p3_collect")
     if p3s["failed"]:
         return Stage("fail", name, f"force calcs {p3s['force_text']}",
-                     details=details)
+                     "p3_resubmit", details=details)
     if not p3s["displaced"]:
         return Stage("next", name, "no displacements yet", "p3_submit")
     if p3s.get("forces_unsent"):
@@ -1114,7 +1121,7 @@ def _stage_phono3py(status):
                      "p3_submit", details=details)
     if not p3s["forces_done"]:
         return Stage("run", name, f"force calcs {p3s['force_text']}",
-                     then="p3_fc", details=details)
+                     then="p3_fc", details=details + [_STOPPED_HINT % "Workflow 5 > 7"])
     if not p3s["fc_done"]:
         return Stage("next", name, "force calcs finished", "p3_fc")
     if not p3s.get("n_rta", p3s["n_kappa"]):

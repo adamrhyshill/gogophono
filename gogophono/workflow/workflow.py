@@ -1014,9 +1014,9 @@ def unfinished_convergence_tests(parent_dir, queue=None):
     return rows
 
 
-def print_unfinished_convergence_tests(rows):
-    """Print the rows of :func:`unfinished_convergence_tests` as a numbered
-    table."""
+def print_unfinished_rows(rows):
+    """Print the rows of :func:`unfinished_convergence_tests` or
+    :func:`unfinished_force_runs` as a numbered table."""
     width = max(len("structure"), *(len(r["name"]) for r in rows))
     print(f"  {'#':>3}  {'structure':<{width}}  {'last output':>11}  status")
     for i, r in enumerate(rows, 1):
@@ -1207,15 +1207,18 @@ def _skip_existing(state, name, what, folder, done, queued):
     return False
 
 
-def _report_existing(done, queued, done_text="Already finished"):
-    """Name the structures a batch step left alone, and why."""
+def _report_existing(done, queued, done_text="Already finished", stopped=None):
+    """Name the structures a batch step left alone, and why. ``stopped`` says
+    where a stopped one is carried on, when the stage has such an option."""
     if done:
         print(f"  {done_text} (left alone): {', '.join(sorted(done))}")
     if queued:
         print(
             f"  Already submitted - queued, running or stopped (left alone): "
-            f"{', '.join(sorted(queued))}. To redo one, delete its folder for this "
-            "stage and re-run."
+            f"{', '.join(sorted(queued))}. "
+            + (
+                stopped or "To redo one, delete its folder for this stage and re-run."
+            )
         )
 
 
@@ -2091,7 +2094,11 @@ def batch_phonopy_setup(
         f"Phonopy setup complete: {success} succeeded, "
         f"{skipped} skipped, {failed} failed."
     )
-    _report_existing(done, queued, "Phonons already computed")
+    _report_existing(
+        done, queued, "Phonons already computed",
+        stopped="A stopped one is carried on with Batch phonons -> 6. Resubmit "
+        "unfinished force calcs, which keeps the finished runs.",
+    )
     if outdated:
         print(
             "\nNOTE: these structures' phonons were set up from an earlier "
@@ -2148,6 +2155,112 @@ ANALYSIS_TASKS = {
 # mix polar and non-polar systems, so a structure without BORN is skipped for that
 # task rather than counted as a failure.
 TASK_REQUIRED_FILES = {"pop": "BORN"}
+
+
+# the displacement force-run stages a batch resubmission covers: the stage
+# folder, the file its forces are collected into, its displacement dataset and
+# its job scripts' name stem
+_FORCE_STAGES = {
+    "phonopy": (
+        PHON_DIR_NAME, "FORCE_SETS", "phonopy_disp.yaml",
+        phonopy_process.PHON_FORCES_SUB_STEM,
+    ),
+    "phono3py": (
+        PHON3PY_DIR_NAME, "FORCES_FC3", "phono3py_disp.yaml",
+        phono3py_process.PHON3_FORCES_SUB_STEM,
+    ),
+}
+
+
+def unfinished_force_runs(parent_dir, stage="phonopy", queue=None):
+    """The structures under ``parent_dir`` whose displacement force runs for
+    ``stage`` ("phonopy" or "phono3py") have not all finished: some failed,
+    stopped part way or never started.
+
+    ``queue`` is :func:`hpc.queued_jobs`'s answer. A structure with a job in
+    it is still returned, with its job ids in ``in_queue``, so the caller can
+    say why it is left alone. Structures whose forces were already collected
+    are not looked at.
+
+    Returns a list of dicts: ``name``, ``folder``, ``status``, ``idle`` (text,
+    or "" when unknown), ``needs_scripts`` (no job script to resubmit),
+    ``timed_out`` and ``in_queue`` (job ids, [] when none or unknown).
+    """
+    from gogophono.workflow import status_report as sr
+
+    folder_name, collected, disp_yaml, stem = _FORCE_STAGES[stage]
+    root = _search_root(parent_dir)
+    rows = []
+    for struct_dir in _optimised_structure_dirs(parent_dir):
+        folder = struct_dir / folder_name
+        if not (folder / disp_yaml).is_file():
+            continue
+        if sr._forces_collected(folder, collected, disp_yaml):
+            continue
+        report = phonopy_process.force_run_report(folder)
+        if not report["missing"]:
+            continue  # finished, waiting to be collected
+        needs_scripts = not phonopy_process.force_scripts(folder, stem)
+        in_queue = hpc.jobs_in(folder, queue)
+        if in_queue:
+            status = f"in the queue (job {', '.join(in_queue)})"
+        else:
+            status = phonopy_process.describe_force_runs(report)
+            if needs_scripts:
+                status += " (no job script)"
+            elif len(report["missing"]) == report["n_disp"] and not report["started"]:
+                state = submission.job_state(folder, f"{stem}*.sub")
+                if state == "prepared":
+                    status += " (never queued: dry run or refused submission)"
+        age = _last_change_age(folder)
+        rows.append({
+            "name": struct_dir.name if struct_dir == root else _shown(struct_dir, root),
+            "folder": folder,
+            "status": status,
+            "idle": "" if age is None else _ago(age),
+            "needs_scripts": needs_scripts,
+            "timed_out": report["timed_out"],
+            "in_queue": in_queue,
+        })
+    return rows
+
+
+def batch_resubmit_force_runs(folders, stage="phonopy", resources=None, setup_resources=None):
+    """Resubmit the unfinished displacement force runs of each folder in
+    ``folders`` (see :func:`unfinished_force_runs`).
+
+    ``resources`` None keeps each folder's job scripts as they are; otherwise
+    they are rewritten for it. ``setup_resources`` is used for a folder with no
+    job script to resubmit; with neither given such a folder is skipped. A
+    folder with a job still in the SLURM queue is skipped. Returns the number
+    queued.
+    """
+    resubmit = {
+        "phonopy": phonopy_process.phonopy_forces_resubmit,
+        "phono3py": phono3py_process.phono3py_forces_resubmit,
+    }[stage]
+    stem = _FORCE_STAGES[stage][3]
+    # asked once for the batch, just before submitting
+    queue = hpc.queued_jobs() or {}
+    queued, failed = 0, 0
+    for folder in progress(folders):
+        use = resources
+        if use is None and not phonopy_process.force_scripts(folder, stem):
+            use = setup_resources
+        try:
+            ok = resubmit(folder, use, queue=queue)
+        except Exception as exc:
+            print(f"ERROR processing {folder}: {_describe_exc(exc)}")
+            ok = False
+        if ok:
+            queued += 1
+        else:
+            failed += 1
+    print(
+        f"\nResubmission complete: {queued} queued, {failed} not queued "
+        "(reasons above)."
+    )
+    return queued
 
 
 def batch_phonopy_analysis(
@@ -3051,7 +3164,11 @@ def batch_phono3py_setup(
         state = phono3py_process.forces_submission_state(phon3)
         if skip_existing and state == "submitted":
             skipped += 1
-            print(f"{struct_dir.name}: phono3py force calcs already submitted - SKIPPING")
+            print(
+                f"{struct_dir.name}: phono3py force calcs already submitted - "
+                "SKIPPING (if they stopped, Batch phono3py -> 7 resubmits the "
+                "unfinished ones)"
+            )
             continue
         if skip_existing and state == "unknown":
             # job scripts from before submissions were recorded, and no output

@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import shutil
 
 from pathlib import Path
@@ -404,10 +405,27 @@ def _submit_array_jobs(
     could not be written or the scheduler refused one of them (a dry run counts
     as success: the scripts are written and nothing was refused).
     """
+    parts = _write_array_scripts(
+        folder, script, job_name, sub_stem, resources, n_tasks, throttle
+    )
+    if parts is None:
+        return None
+    return _submit_array_parts(parts, dry_run)
+
+
+def _write_array_scripts(
+    folder, script, job_name, sub_stem, resources, n_tasks, throttle
+):
+    """Write the job-array script(s) for ``n_tasks`` tasks (see
+    :func:`_submit_array_jobs`), without submitting them.
+
+    Returns ``[(path, offset, size, throttle), ...]``, one per part - its task
+    i handles item ``offset + i`` - or None if a script could not be written.
+    """
     limit = hpc.max_array_size()
     chunks = hpc.array_chunks(n_tasks, limit, throttle)
     n_parts = len(chunks)
-    paths = []
+    parts = []
     for part, (offset, size, chunk_throttle) in enumerate(chunks, 1):
         job_type = script if offset == 0 else f"{script} --offset={offset}"
         name = (
@@ -428,7 +446,7 @@ def _submit_array_jobs(
         path = Path(folder) / name
         with open(path, "w") as jobscript:
             jobscript.write(contents)
-        paths.append(path)
+        parts.append((path, offset, size, chunk_throttle))
 
     if n_parts > 1:
         print(
@@ -438,29 +456,59 @@ def _submit_array_jobs(
             "Raise hpc.max_array_size in workflow_config.yaml if this cluster "
             "allows bigger arrays."
         )
+    return parts
+
+
+def _submit_array_parts(parts, dry_run, indices=None):
+    """Submit the job-array parts from :func:`_write_array_scripts` (or
+    :func:`_existing_array_parts`).
+
+    With ``indices`` (1-based items, counted over the whole set) only those
+    tasks run: each part holding some of them is submitted with its array
+    range overridden (:func:`hpc.array_override_args`), and the others are
+    not submitted. Returns the paths submitted, or None if the scheduler
+    refused one.
+    """
+    submitted, results = [], []
     # every part is submitted even if an earlier one was refused, so the
     # scheduler's reasons are all reported in one go
-    results = [_submit_or_dry(path, dry_run) for path in paths]
+    for path, offset, size, throttle in parts:
+        if indices is None:
+            results.append(_submit_or_dry(path, dry_run))
+        else:
+            local = [i - offset for i in indices if offset < i <= offset + size]
+            if not local:
+                continue
+            extra = hpc.array_override_args(local, throttle)
+            results.append(_submit_or_dry(path, dry_run, extra))
+        submitted.append(path)
     if any(result is False for result in results):
         return None
-    return paths
+    return submitted
 
 
-def _submit_or_dry(sub_job_path, dry_run):
+def _submit_or_dry(sub_job_path, dry_run, extra_args=()):
     """Submit a job script, or in dry-run mode report it without submitting.
 
     Dry-run leaves all the prepared inputs (folders, INCAR/KPOINTS, job scripts,
     displacements) in place for inspection but never queues anything, so a setup
-    can be validated without spending HPC time. Returns False when a real
+    can be validated without spending HPC time. ``extra_args`` go on the submit
+    command line (see :func:`hpc.submit_job`). Returns False when a real
     submission was refused, True otherwise.
     """
     # every outcome is recorded beside the script, so a re-run of the batch step
     # can tell a queued job from one that was only prepared (tools/submission.py)
     if dry_run:
-        print(f"[DRY RUN] prepared but not submitted: {sub_job_path}")
-        submission.record_submission(sub_job_path, False, dry_run=True)
+        detail = f" (with {' '.join(extra_args)})" if extra_args else ""
+        print(f"[DRY RUN] prepared but not submitted: {sub_job_path}{detail}")
+        # a dry-run resubmission leaves the record of the real submission alone
+        if not extra_args:
+            submission.record_submission(sub_job_path, False, dry_run=True)
         return True
-    result = hpc.submit_job(sub_job_path)
+    result = (
+        hpc.submit_job(sub_job_path, extra_args) if extra_args
+        else hpc.submit_job(sub_job_path)
+    )
     queued = result is not False
     submission.record_submission(sub_job_path, queued, job_id=hpc.job_id_of(result))
     return queued
@@ -475,11 +523,9 @@ def phonopy_forces_submit(
     VASP is run once at the displaced geometry (forced static with IBRION=-1,
     NSW=0) inside its own disp-XXX subfolder. A single job script drives all of
     them via the run_phon_sp.py template; the forces are collected into
-    FORCE_SETS afterwards (Force generation, option 3).
+    FORCE_SETS afterwards (Force generation, option 3). Returns True when the
+    job(s) were queued (or prepared, in a dry run).
     """
-    # template directory for the python job script
-    python_template_dir = files("gogophono") / "templates" / "python_jobs"
-
     # phonopy folder sits alongside the optimisation folder
     parent_folder = Path(opt_folder_path).parent
     phon_folder_path = Path(parent_folder / PHON_DIR_NAME)
@@ -518,9 +564,57 @@ def phonopy_forces_submit(
         )
         return
 
+    resources = prepare_force_inputs(phon_folder_path, disp_files, resources)
+
+    # write and submit the job script. Each displacement is an independent
+    # static run, so submit them as a SLURM job array (one task per
+    # displacement) rather than looping serially in a single allocation: they
+    # run concurrently, each needing only a single-displacement walltime, with
+    # concurrency capped by PHON_ARRAY_MAX_CONCURRENT.
+    # A set larger than the scheduler's array limit is split into several arrays
+    # (see _submit_array_jobs).
+    n_disp = len(disp_files)
+    print(
+        f"Submitting {n_disp} displacement single-point calculation(s) as a job "
+        f"array (max {PHON_ARRAY_MAX_CONCURRENT} running concurrently)."
+    )
+    paths = _submit_array_jobs(
+        phon_folder_path,
+        "run_phon_sp.py",
+        PHON_FORCES_JOB_NAME,
+        PHON_FORCES_SUB_STEM,
+        resources,
+        n_disp,
+        PHON_ARRAY_MAX_CONCURRENT,
+        dry_run,
+    )
+    return paths is not None
+
+
+# the harmonic force runs' job name and job-script name stem (the scripts are
+# <stem>.sub, or <stem>_partKofN.sub when the set is split)
+PHON_FORCES_JOB_NAME = "VASP_phon_sp"
+PHON_FORCES_SUB_STEM = "phonopy_forces_VASP"
+# the driver every displacement force run uses (harmonic and pair alike)
+FORCE_RUN_DRIVER = "run_phon_sp.py"
+
+
+def displacement_files(folder):
+    """The displaced supercells (POSCAR-<digits>) in ``folder``, in the order
+    run_phon_sp.py numbers its array tasks: task i runs the i-th of them."""
+    return sorted(
+        p for p in Path(folder).glob("POSCAR-*") if p.name.split("-")[-1].isdigit()
+    )
+
+
+def prepare_force_inputs(folder, disp_files, resources):
+    """Make ``folder``'s shared INCAR right for its displacement force runs,
+    and copy in the run_phon_sp.py driver. Returns the resources, sized from a
+    displacement supercell when they are auto-configured.
+    """
     # force a static single point at the displaced geometry: IBRION=-1 and
     # NSW=0 compute forces without moving any atoms
-    incar_path = Path(phon_folder_path / "INCAR")
+    incar_path = Path(folder) / "INCAR"
     vp.incar_change(incar_path, ["IBRION", "NSW"], [-1, 0])
 
     # the shared INCAR's MAGMOM was seeded from the unit cell, but these runs
@@ -531,7 +625,7 @@ def phonopy_forces_submit(
     # share the same composition/ordering); check_magnetic returns a full
     # per-atom list regardless of whether it flags the system magnetic.
     if "MAGMOM" in vp.parse_incar(incar_path):
-        magmom = vp.supercell_magmom(phon_folder_path / "POSCAR", disp_files[0])
+        magmom = vp.supercell_magmom(Path(folder) / "POSCAR", disp_files[0])
         vp.incar_change(incar_path, ["MAGMOM"], [vp.format_magmom(magmom)])
 
     # size cores/nodes from a displacement supercell (all are the same size) -
@@ -547,31 +641,241 @@ def phonopy_forces_submit(
         [hpc.compute_ncore(resources.cores, resources.nodes), None],
     )
 
-    # copy the python driver that runs VASP for each displacement
-    python_template_path = Path(python_template_dir / "run_phon_sp.py")
-    shutil.copy(python_template_path, phon_folder_path)
+    _copy_force_driver(folder)
+    return resources
 
-    # write and submit the job script. Each displacement is an independent
-    # static run, so submit them as a SLURM job array (one task per
-    # displacement) rather than looping serially in a single allocation: they
-    # run concurrently, each needing only a single-displacement walltime, with
-    # concurrency capped by PHON_ARRAY_MAX_CONCURRENT.
-    # A set larger than the scheduler's array limit is split into several arrays
-    # (see _submit_array_jobs).
-    n_disp = len(disp_files)
-    print(
-        f"Submitting {n_disp} displacement single-point calculation(s) as a job "
-        f"array (max {PHON_ARRAY_MAX_CONCURRENT} running concurrently)."
+
+def _copy_force_driver(folder):
+    """Copy the python driver that runs VASP for each displacement."""
+    template = files("gogophono") / "templates" / "python_jobs" / FORCE_RUN_DRIVER
+    shutil.copy(Path(template), folder)
+
+
+# --- Resubmitting unfinished displacement force runs --------------------------
+# A force-run array can stop part way: a walltime or memory kill, a node
+# failure, a cancelled job, or a split array whose later part was refused. The
+# finished runs are kept and only the others are resubmitted, as the same
+# array tasks: run_phon_sp.py maps task i to the i-th displacement and skips
+# one whose OUTCAR has already finished.
+
+_QUERY_QUEUE = object()
+# a job script's own array range ('#SBATCH --array=1-N%K' or SGE's
+# '#$ -t 1-N' and '#$ -tc K'), and the offset a later part's driver is given
+_ARRAY_RANGE = re.compile(r"^#(?:SBATCH\s+--array=|\$\s+-t\s+)1-(\d+)(?:%(\d+))?", re.M)
+_SGE_THROTTLE = re.compile(r"^#\$\s+-tc\s+(\d+)", re.M)
+_DRIVER_OFFSET = re.compile(r"--offset=(\d+)")
+
+
+def force_run_report(folder):
+    """Where the displacement force runs in ``folder`` stand.
+
+    Returns a dict:
+
+        n_disp     number of displaced supercells (POSCAR-<digits>)
+        missing    1-based array-task indices (see :func:`displacement_files`)
+                   of the runs whose OUTCAR has not finished
+        started    those of them with a run folder (disp-<digits>)
+        failed     those of them whose run shows a failure
+        timed_out  True when a log in ``folder`` says a task ran out of time
+    """
+    from gogophono.workflow import status_report as sr
+
+    folder = Path(folder)
+    disp_files = displacement_files(folder)
+    missing, started, failed = [], [], []
+    for i, disp in enumerate(disp_files, 1):
+        run_dir = folder / f"disp-{disp.name.split('-')[-1]}"
+        if vp.outcar_complete(run_dir / "OUTCAR"):
+            continue
+        missing.append(i)
+        if run_dir.is_dir():
+            started.append(i)
+            if sr.run_state(run_dir) == "failed":
+                failed.append(i)
+    timed_out = any(
+        "due to time limit" in sr._file_tail_lower(log) for log in sr.failure_logs(folder)
     )
-    _submit_array_jobs(
-        phon_folder_path,
-        "run_phon_sp.py",
-        "VASP_phon_sp",
-        "phonopy_forces_VASP",
-        resources,
-        n_disp,
-        PHON_ARRAY_MAX_CONCURRENT,
-        dry_run,
+    return {
+        "n_disp": len(disp_files),
+        "missing": missing,
+        "started": started,
+        "failed": failed,
+        "timed_out": timed_out,
+    }
+
+
+def describe_force_runs(report):
+    """A line on the unfinished runs of a :func:`force_run_report`."""
+    n_missing, n_disp = len(report["missing"]), report["n_disp"]
+    n_started, n_failed = len(report["started"]), len(report["failed"])
+    detail = []
+    if n_failed:
+        detail.append(f"{n_failed} failed")
+    if n_started - n_failed:
+        detail.append(f"{n_started - n_failed} started but unfinished")
+    if n_missing - n_started:
+        detail.append(f"{n_missing - n_started} never started")
+    text = f"{n_disp - n_missing}/{n_disp} finished"
+    if detail:
+        text += "; " + ", ".join(detail)
+    if report["timed_out"]:
+        text += "; some ran out of time"
+    return text
+
+
+def force_scripts(folder, sub_stem):
+    """The force-run job scripts in ``folder`` (``<sub_stem>*.sub``)."""
+    return sorted(Path(folder).glob(f"{sub_stem}*.sub"))
+
+
+def _existing_array_parts(folder, sub_stem, n_tasks, throttle):
+    """The parts of an array already written to ``folder``, read from its job
+    scripts as :func:`_write_array_scripts` returns them, or None when they
+    cannot be read (none, or overlapping - stale scripts of an earlier split).
+
+    A script with no array range (written before force runs were arrays) runs
+    every task from its offset on.
+    """
+    parts = []
+    for path in force_scripts(folder, sub_stem):
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            return None
+        offset = _DRIVER_OFFSET.search(text)
+        offset = int(offset.group(1)) if offset else 0
+        span = _ARRAY_RANGE.search(text)
+        size = int(span.group(1)) if span else n_tasks - offset
+        own = (span and span.group(2)) or (
+            (m := _SGE_THROTTLE.search(text)) and m.group(1)
+        )
+        parts.append((path, offset, size, int(own) if own else throttle))
+    parts.sort(key=lambda part: part[1])
+    for (_, offset, size, _), (_, next_offset, _, _) in zip(parts, parts[1:]):
+        if offset + size > next_offset:
+            return None
+    return parts or None
+
+
+def _set_aside_unfinished_runs(folder, run_dirs):
+    """Move the unfinished run folders ``run_dirs`` and the failure logs in
+    ``folder`` into ``failed_logs/<date-time>/``, so the resubmitted runs
+    start clean and the progress report judges them by their own output. The
+    old files are kept for reference. Returns that folder, or None when there
+    was nothing to move."""
+    import datetime
+    from gogophono.convergence.conv_process import FAILED_LOGS_DIR_NAME
+    from gogophono.workflow import status_report as sr
+
+    folder = Path(folder)
+    moving = [d for d in run_dirs if d.is_dir()] + sr.failure_logs(folder)
+    if not moving:
+        return None
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = folder / FAILED_LOGS_DIR_NAME / stamp
+    target.mkdir(parents=True, exist_ok=True)
+    for path in moving:
+        path.rename(target / path.name)
+    return target
+
+
+def resubmit_force_runs(
+    folder, job_name, sub_stem, throttle, resources=None, dry_run=False,
+    queue=_QUERY_QUEUE,
+):
+    """Resubmit the displacement force runs in ``folder`` that have not
+    finished: failed ones, ones stopped part way and ones that never started.
+
+    Finished runs are kept; only the array tasks of the others are submitted.
+    With ``resources`` None the existing job scripts are submitted as they
+    are; otherwise they are rewritten for ``resources`` first (more walltime
+    after a walltime kill, say), with the INCAR's NCORE to match. Unfinished
+    run folders and failure logs are moved into ``failed_logs/`` (not in a dry
+    run).
+
+    A folder with a job still in the SLURM queue is left alone. ``queue`` is
+    :func:`hpc.queued_jobs`'s answer, for a caller resubmitting many folders;
+    by default the queue is asked here. Returns True when the runs were queued
+    (or, in a dry run, would have been).
+    """
+    folder = Path(folder)
+    disp_files = displacement_files(folder)
+    if not disp_files:
+        print(f"No displaced supercells (POSCAR-XXX) in {folder} - nothing to resubmit.")
+        return False
+    report = force_run_report(folder)
+    missing, n_disp = report["missing"], report["n_disp"]
+    if not missing:
+        print(f"All {n_disp} force runs in {folder} have finished - nothing to resubmit.")
+        return False
+
+    if queue is _QUERY_QUEUE:
+        queue = hpc.queued_jobs()
+    in_queue = hpc.jobs_in(folder, queue)
+    if in_queue:
+        print(
+            f"{folder}: still in the queue (job {', '.join(in_queue)}) - not "
+            "resubmitted. Cancel it first (scancel) to resubmit."
+        )
+        return False
+
+    if resources is not None:
+        resources = prepare_force_inputs(folder, disp_files, resources)
+        stale = force_scripts(folder, sub_stem)
+        parts = _write_array_scripts(
+            folder, FORCE_RUN_DRIVER, job_name, sub_stem, resources, n_disp, throttle
+        )
+        if parts is None:
+            return False
+        # scripts of an earlier split that this one no longer has would overlap
+        written = {part[0] for part in parts}
+        for path in stale:
+            if path not in written:
+                path.unlink()
+    else:
+        parts = _existing_array_parts(folder, sub_stem, n_disp, throttle)
+        if parts is None:
+            print(
+                f"{folder}: no usable force-run job script ({sub_stem}*.sub) to "
+                "resubmit - give job resources to write new ones."
+            )
+            return False
+        uncovered = [
+            i for i in missing
+            if not any(off < i <= off + size for _, off, size, _ in parts)
+        ]
+        if uncovered:
+            print(
+                f"{folder}: the job scripts do not cover task(s) "
+                f"{hpc.index_ranges(uncovered)} of {n_disp} - give job resources "
+                "to write new ones."
+            )
+            return False
+        _copy_force_driver(folder)
+
+    print(
+        f"{folder}: resubmitting {len(missing)} of {n_disp} force runs "
+        f"({describe_force_runs(report)}); the finished ones are kept."
+    )
+    if not dry_run:
+        moved = _set_aside_unfinished_runs(
+            folder,
+            [folder / f"disp-{disp_files[i - 1].name.split('-')[-1]}"
+             for i in report["started"]],
+        )
+        if moved is not None:
+            print(f"  Unfinished runs and failure logs moved to {moved}")
+    return _submit_array_parts(parts, dry_run, missing) is not None
+
+
+def phonopy_forces_resubmit(
+    phon_folder_path, resources=None, dry_run=False, queue=_QUERY_QUEUE
+):
+    """Resubmit the harmonic force runs that have not finished (see
+    :func:`resubmit_force_runs`)."""
+    return resubmit_force_runs(
+        phon_folder_path, PHON_FORCES_JOB_NAME, PHON_FORCES_SUB_STEM,
+        PHON_ARRAY_MAX_CONCURRENT, resources, dry_run, queue,
     )
 
 

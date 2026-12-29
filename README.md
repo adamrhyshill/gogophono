@@ -492,7 +492,17 @@ The stages run in this order:
    only), then **optimisation**. In series: each waits for the previous
    stage's jobs to finish.
 2. **Harmonic phonons**: displaced supercells, then force calculations, then
-   `FORCE_SETS` and force constants.
+   `FORCE_SETS` and force constants. The force calculations are one job-array
+   task per displacement. If the array stops before every displacement has
+   run (a walltime or memory kill, a cancelled job, a split array whose later
+   part was refused), **Workflow → 3 → 6** (phono3py: **Workflow → 5 → 7**)
+   resubmits only the unfinished displacements as the same array tasks, and
+   keeps the finished ones. It lists each structure's finished, failed and
+   never-started runs, leaves alone any structure with a job still in the
+   queue, and moves the unfinished run folders and failure logs into
+   `failed_logs/` first. You can keep the job scripts or rewrite them, for
+   example with a longer walltime after a timeout. The single-structure Force
+   generation menus have the same option.
 3. **BORN / dielectric**. Needed for any gapped (polar) material, because NAC
    (the non-analytical correction behind LO-TO splitting) is built from it. It
    only needs the phonon folder from step 2's setup, so submit it alongside

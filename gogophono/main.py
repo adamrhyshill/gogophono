@@ -62,6 +62,7 @@ from gogophono.phonopy_calcs.phonopy_process import (
     phonopy_setup,
     reduce_to_primitive,
     phonopy_forces_submit,
+    phonopy_forces_resubmit,
     phonopy_force_sets,
     phonopy_force_constants,
     phonopy_band_plot,
@@ -92,6 +93,7 @@ from gogophono.phono3py_calcs.phono3py_process import (
     report_harmonic_inheritance,
     phono3py_setup,
     phono3py_forces_submit,
+    phono3py_forces_resubmit,
     phono3py_force_sets,
     phono3py_inherit_fc2,
     phono3py_force_constants,
@@ -108,6 +110,15 @@ from gogophono.phono3py_calcs.phono3py_process import (
 from gogophono.phonopy_calcs.phonopy_process import (
     born_status,
     working_folder_opt_path,
+    describe_force_runs,
+    force_run_report,
+    force_scripts,
+    _phon_folder,
+    PHON_FORCES_SUB_STEM,
+)
+from gogophono.phono3py_calcs.phono3py_process import (
+    _phon3_folder,
+    PHON3_FORCES_SUB_STEM,
 )
 import gogophono.workflow.workflow as workflow
 from gogophono.io_menu.hpc_scripts import prompt_job_resources
@@ -1112,6 +1123,7 @@ def phonopy_force_menu(opt_path, opt_exists, dry_run=False):
         item("2. Submit force calculations")
         item("3. Create force sets")
         item("4. Write force constants (FORCE_CONSTANTS + hdf5)")
+        item("5. Resubmit unfinished force calculations (failed, stopped or never started)")
         item("\nq. Back to phonopy menu")
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
@@ -1181,6 +1193,10 @@ def phonopy_force_menu(opt_path, opt_exists, dry_run=False):
                     # them in both the text and HDF5 formats phonopy / downstream
                     # tools read
                     phonopy_force_constants(opt_path)
+                    pause()
+                case "5":
+                    # only the displacements without a finished run go back in
+                    _resubmit_force_runs_here(_phon_folder(opt_path), "phonopy", dry_run)
                     pause()
                 case "q":
                     break
@@ -1344,6 +1360,7 @@ def phono3py_force_menu(opt_path, dry_run=False):
         item("3. Create force sets (FORCES_FC3)")
         item(f"4. Build fc2.hdf5 from the {PHON_DIR_NAME} force constants")
         item("5. Write third-order force constants (fc3.hdf5)")
+        item("6. Resubmit unfinished force calculations (failed, stopped or never started)")
         item("\nq. Back to phono3py menu")
         if dry_run:
             print("\n[DRY RUN] job steps will prepare inputs but NOT submit.")
@@ -1422,6 +1439,10 @@ def phono3py_force_menu(opt_path, dry_run=False):
                 case "5":
                     # symmetrise FORCES_FC3 into fc3.hdf5, alongside the inherited fc2
                     phono3py_force_constants(opt_path)
+                    pause()
+                case "6":
+                    # only the pair displacements without a finished run go back in
+                    _resubmit_force_runs_here(_phon3_folder(opt_path), "phono3py", dry_run)
                     pause()
                 case "q":
                     break
@@ -2976,7 +2997,7 @@ def _resubmit_convergence_tests(parent_dir, rows, in_queue=(), queue_known=False
         print("Nothing else to resubmit.")
         return
     print(f"Convergence tests under {parent_dir} that have not finished:\n")
-    workflow.print_unfinished_convergence_tests(rows)
+    workflow.print_unfinished_rows(rows)
     print()
     if queue_known:
         print(output.wrap(
@@ -3015,6 +3036,128 @@ def _resubmit_convergence_tests(parent_dir, rows, in_queue=(), queue_known=False
         setup_resources = prompt_job_resources()
     workflow.batch_resubmit_convergence(
         [r["conv_dir"] for r in chosen], resources, setup_resources
+    )
+
+
+# the displacement force-run stages that can be resubmitted: what they are
+# called, their resubmit function and their job scripts' name stem
+_FORCE_RESUBMIT = {
+    "phonopy": ("phonon", phonopy_forces_resubmit, PHON_FORCES_SUB_STEM),
+    "phono3py": ("phono3py pair-displacement", phono3py_forces_resubmit,
+                 PHON3_FORCES_SUB_STEM),
+}
+
+_FORCE_RESUBMIT_NOTE = (
+    "Only the displacement runs that have not finished are resubmitted, as the "
+    "same array tasks; the finished ones are kept. Unfinished run folders and "
+    "failure logs are moved into failed_logs/ first."
+)
+
+
+def _force_resubmit_resources(scripts, timed_out):
+    """Job resources for resubmitting force runs: None keeps ``scripts``."""
+    if timed_out:
+        print(output.wrap(
+            "Some of these runs ran out of time: rewrite the job scripts with a "
+            "longer walltime, or they will stop again."
+        ))
+    return _ask_rewrite_job_scripts(scripts)
+
+
+def _resubmit_force_runs_here(folder, stage, dry_run=False):
+    """Resubmit the unfinished displacement force runs of one structure."""
+    label, resubmit, stem = _FORCE_RESUBMIT[stage]
+    report = force_run_report(folder)
+    if not report["n_disp"]:
+        print(f"No displaced supercells in {folder} - create them first (option 1).")
+        return
+    if not report["missing"]:
+        print(
+            f"All {report['n_disp']} {label} force runs have finished - nothing to "
+            "resubmit. Create the force sets next."
+        )
+        return
+    print(f"{label.capitalize()} force runs in {folder}: {describe_force_runs(report)}.")
+    queue = hpc.queued_jobs()
+    in_queue = hpc.jobs_in(folder, queue)
+    if in_queue:
+        print(
+            f"Still in the queue (job {', '.join(in_queue)}) - not resubmitted. "
+            "Cancel it first (scancel) to resubmit."
+        )
+        return
+    print(output.wrap(_FORCE_RESUBMIT_NOTE))
+    if queue is None:
+        print(output.wrap(
+            "The queue could not be read here, so check these runs are not still "
+            "queued or running - they would then run twice."
+        ))
+        if not get_confirm("Resubmit the unfinished runs? (y/n): "):
+            return
+    scripts = force_scripts(folder, stem)
+    if scripts:
+        resources = _force_resubmit_resources(scripts, report["timed_out"])
+    else:
+        print("There is no job script to resubmit - give job resources to write one.")
+        resources = prompt_job_resources()
+    resubmit(folder, resources, dry_run, queue)
+
+
+def _resubmit_force_runs_batch(stage):
+    """List the structures whose displacement force runs for ``stage`` have
+    not all finished, and resubmit the unfinished runs of the ones picked."""
+    label, _, stem = _FORCE_RESUBMIT[stage]
+    parent_dir = get_valid_dir(f"Parent dir containing {label} force calcs")
+    if parent_dir is None:
+        return
+    queue = hpc.queued_jobs()
+    rows = workflow.unfinished_force_runs(parent_dir, stage, queue)
+    in_queue = [r for r in rows if r["in_queue"]]
+    rows = [r for r in rows if not r["in_queue"]]
+    if in_queue:
+        print(output.wrap(
+            "Left alone - still in the queue: "
+            + ", ".join(f"{r['name']} ({r['status']})" for r in in_queue)
+        ))
+        print()
+    if not rows:
+        print(f"No unfinished {label} force calcs to resubmit.")
+        return
+    print(f"Structures under {parent_dir} whose {label} force calcs have not finished:\n")
+    workflow.print_unfinished_rows(rows)
+    print()
+    if queue is not None:
+        print(output.wrap(
+            "None of these has a job in the queue, so their unfinished runs have "
+            "stopped or never ran. " + _FORCE_RESUBMIT_NOTE
+        ))
+    else:
+        print(output.wrap(
+            "The queue could not be read here, so check these are not still "
+            "queued or running before resubmitting them - the same runs would "
+            "then run twice. A long time since the last output usually means a "
+            "job has stopped. " + _FORCE_RESUBMIT_NOTE
+        ))
+    picked = _pick_numbered(
+        len(rows),
+        "\nResubmit which? Numbers (e.g. 1,3 or 2-4), 'all', or blank for none: ",
+    )
+    if not picked:
+        print("Nothing resubmitted.")
+        return
+    chosen = [rows[i] for i in picked]
+    scripts = [s for r in chosen for s in force_scripts(r["folder"], stem)]
+    resources = setup_resources = None
+    if scripts:
+        resources = _force_resubmit_resources(
+            scripts, any(r["timed_out"] for r in chosen)
+        )
+    n_setup = sum(r["needs_scripts"] for r in chosen)
+    if n_setup and resources is None:
+        print(f"{n_setup} of these have no job script; give job resources to write one.")
+        setup_resources = prompt_job_resources()
+    workflow.batch_resubmit_force_runs(
+        [r["folder"] for r in chosen], stage, resources, setup_resources
     )
 
 
@@ -3430,6 +3573,8 @@ def workflow_phonon_menu():
         item("3. Batch stability check (find structures with imaginary modes)")
         item("4. Follow soft modes (write distorted structures for unstable ones)")
         item("5. Superseded structures (list / restore / exclude again)")
+        section("Recovery")
+        item("6. Resubmit unfinished force calcs (failed, stopped or never started)")
         item("\nq. Back to workflow menu")
         choice = menu_choice("\nChoose an option: ")
 
@@ -3567,6 +3712,11 @@ def workflow_phonon_menu():
                         workflow.batch_superseded(
                             parent_dir, restore=restore, exclude=exclude
                         )
+                    pause()
+                case "6":
+                    # carry on force runs that stopped part way: only the
+                    # unfinished displacements are resubmitted
+                    _resubmit_force_runs_batch("phonopy")
                     pause()
                 case "q":
                     break
@@ -3850,6 +4000,8 @@ def workflow_phono3py_menu():
         section("Production runs")
         item("5. Production run at the selected mesh (RTA / LBTE / Wigner)")
         item("6. Export production kappa(T) (LBTE / Wigner)")
+        section("Recovery")
+        item("7. Resubmit unfinished force calcs (failed, stopped or never started)")
         item("\nq. Back to workflow menu")
         choice = menu_choice("\nChoose an option: ")
 
@@ -3997,6 +4149,11 @@ def workflow_phono3py_menu():
                         continue
                     temp = get_float("Temperature for the summary column (K, e.g. 300): ")
                     workflow.batch_kappa_export(parent_dir, mode, temp)
+                    pause()
+                case "7":
+                    # carry on pair-displacement force runs that stopped part
+                    # way: only the unfinished displacements are resubmitted
+                    _resubmit_force_runs_batch("phono3py")
                     pause()
                 case "q":
                     break
