@@ -4,8 +4,16 @@
 # work - it is the post-processing sweep that shows whether the q-point sampling
 # is converged. phono3py names its output after the mesh (kappa-mNNN.hdf5), so
 # the meshes do not overwrite each other and can be collected afterwards; a
-# treatment other than RTA adds its own name ('-o lbte' -> kappa-mNNN.lbte.hdf5)
+# treatment other than RTA is stored under its own name (kappa-mNNN.lbte.hdf5)
 # so treatments do not overwrite each other either.
+#
+# Each mesh runs in its own work folder, kappa_work/<mode>-m<NNN>/, holding links
+# to the shared inputs, and its kappa file is moved up under that name when it is
+# done. phono3py's own '-o NAME' cannot do the renaming: up to v3 it added
+# '.NAME' to the kappa file, but from v4 it only renames phono3py.yaml. The work
+# folder also gives each array task its own phono3py.yaml (phono3py writes it
+# last, every run), so concurrent tasks - or a leftover phono3py.yaml that cannot
+# be overwritten - cannot fail a run whose kappa file was already written.
 #
 # The meshes and the command to run them are read from the job config named on
 # the command line (kappa_job_<mode>.json), written by
@@ -23,21 +31,100 @@
 #
 # Submitted as a job array (one task per mesh) so the independent meshes run
 # concurrently; outside an array it falls back to running them all serially.
+import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
 
 DEFAULT_CONFIG = "kappa_job.json"
 
+# where each mesh runs (see the header), relative to the phono3py folder
+WORK_ROOT = "kappa_work"
+
+# the files any of the command forms may read from the phono3py folder
+KAPPA_INPUTS = (
+    "phono3py_disp.yaml",
+    "fc2.hdf5",
+    "fc3.hdf5",
+    "BORN",
+    "POSCAR",
+    "FORCES_FC3",
+    "FORCES_FC2",
+)
+
 
 def kappa_filename(mesh, suffix=None):
-    """phono3py's output name for a mesh, e.g. [11, 11, 11] -> kappa-m111111.hdf5.
+    """The stored name for a mesh, e.g. [11, 11, 11] -> kappa-m111111.hdf5.
 
-    An '-o NAME' run appends '.NAME' before the extension.
+    A treatment other than RTA has '.NAME' before the extension.
     """
     base = "kappa-m%d%d%d" % tuple(mesh)
     return "{0}.{1}.hdf5".format(base, suffix) if suffix else base + ".hdf5"
+
+
+def work_dir(mesh, config):
+    """This mesh's work folder, e.g. kappa_work/lbte-m111111."""
+    mode = config.get("mode") or config.get("output_suffix") or "rta"
+    return os.path.join(WORK_ROOT, "{0}-m{1}".format(mode, "%d%d%d" % tuple(mesh)))
+
+
+def prepare_work_dir(work):
+    """Create the work folder, linking (or, failing that, copying) the inputs."""
+    if not os.path.isdir(work):
+        os.makedirs(work)
+    for name in KAPPA_INPUTS:
+        if not os.path.isfile(name):
+            continue
+        target = os.path.join(work, name)
+        if os.path.lexists(target):
+            os.remove(target)
+        try:
+            os.symlink(os.path.abspath(name), target)
+        except (OSError, NotImplementedError, AttributeError):
+            shutil.copy2(name, target)
+
+
+def clear_outputs(work):
+    """Remove kappa files left in the work folder by an earlier attempt, so a
+    part-written one is never taken for this attempt's result."""
+    for path in glob.glob(os.path.join(work, "kappa-m*.hdf5")):
+        os.remove(path)
+
+
+def find_output(work, mesh):
+    """The kappa file phono3py wrote for this mesh in the work folder, or None.
+
+    phono3py's plain name first; otherwise a single other kappa-mNNN*.hdf5 (a
+    plugin solver may add its own tag), never a per-grid-point '-gp' file.
+    """
+    base = "kappa-m%d%d%d" % tuple(mesh)
+    plain = os.path.join(work, base + ".hdf5")
+    if os.path.isfile(plain):
+        return plain
+    found = [
+        path
+        for path in glob.glob(os.path.join(work, base + "*.hdf5"))
+        if "-gp" not in os.path.basename(path)
+    ]
+    return found[0] if len(found) == 1 else None
+
+
+def kappa_complete(path):
+    """True when path is a readable HDF5 kappa file (not one cut off part-way).
+
+    Only needed when phono3py exits non-zero; without h5py the file cannot be
+    checked, and is not trusted.
+    """
+    try:
+        import h5py
+
+        with h5py.File(path, "r") as handle:
+            keys = list(handle.keys())
+    except Exception:
+        return False
+    return "temperature" in keys and any(k.startswith("kappa") for k in keys)
 
 
 def parse_args(argv):
@@ -76,6 +163,11 @@ def run_mesh(mesh, config, env):
     'phono3py-load phono3py_disp.yaml' before; the explicit older form
     (--fc2 --fc3 [--nac]) is tried only if that is missing or fails, so a mixed
     cluster does not need configuring up front.
+
+    The run happens in the mesh's work folder (see the header). A non-zero exit
+    still counts when the kappa file it left is complete: phono3py writes
+    phono3py.yaml after the kappa file, and a failure there loses nothing. The
+    work folder is removed on success and kept on failure, for inspection.
     """
     suffix = config.get("output_suffix")
     out_file = kappa_filename(mesh, suffix)
@@ -83,8 +175,10 @@ def run_mesh(mesh, config, env):
         print("INFO: {0} already present - skipping.".format(out_file))
         return True
 
+    work = work_dir(mesh, config)
+    prepare_work_dir(work)
+
     mesh_args = ["--mesh"] + [str(n) for n in mesh]
-    output_args = ["-o", suffix] if suffix else []
     forms = [config["primary"]]
     if config.get("fallback"):
         forms.append(config["fallback"])
@@ -93,28 +187,43 @@ def run_mesh(mesh, config, env):
         cmd = (
             list(form)
             + list(config.get("mode_args", []))
-            + output_args
             + list(config.get("temperature_args", []))
             + mesh_args
         )
-        print("INFO: running {0}".format(" ".join(cmd)))
+        clear_outputs(work)
+        print("INFO: running {0} (in {1})".format(" ".join(cmd), work))
         try:
-            result = subprocess.run(cmd, env=env)
+            result = subprocess.run(cmd, env=env, cwd=work)
         except OSError:
             # an install without this entry point (phono3py-load is missing on some
             # clusters' modules) - move on to the next form instead of crashing
             print("INFO: '{0}' is not available here.".format(cmd[0]))
             continue
-        if result.returncode == 0 and os.path.isfile(out_file):
+        produced = find_output(work, mesh)
+        if produced and (result.returncode == 0 or kappa_complete(produced)):
+            if result.returncode != 0:
+                print(
+                    "WARNING: phono3py exited {0} for mesh {1} after writing a "
+                    "complete kappa file - keeping it (the error came after; see "
+                    "the traceback above).".format(result.returncode, mesh)
+                )
+            os.replace(produced, out_file)
+            shutil.rmtree(work, ignore_errors=True)
             print("INFO: {0} written.".format(out_file))
             return True
         print(
-            "WARNING: command failed (exit {0}) for mesh {1}.".format(
-                result.returncode, mesh
+            "WARNING: command failed (exit {0}) for mesh {1}{2}.".format(
+                result.returncode,
+                mesh,
+                " - its kappa file is incomplete" if produced else "",
             )
         )
 
-    print("ERROR: no command form produced {0}.".format(out_file))
+    clear_outputs(work)
+    print(
+        "ERROR: no command form produced {0}. The work folder {1} is kept for "
+        "inspection.".format(out_file, work)
+    )
     return False
 
 

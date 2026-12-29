@@ -200,8 +200,7 @@ def _run_phono3py_fc(phon3_folder_path, action):
             if "Read-only file system" in output:
                 print(
                     f"  Some file in {phon3_folder_path} cannot be written (often "
-                    "a leftover phono3py.yaml). Check it with 'ls -l' there, or "
-                    "the conductivity runs may stop at the same step."
+                    "a leftover phono3py.yaml). Check it with 'ls -l' there."
                 )
             return sp.CompletedProcess(e.cmd, e.returncode, e.stdout, e.stderr)
         if v4:
@@ -1331,24 +1330,27 @@ def _phono3py_post_command():
 
 
 def _kappa_suffix(mode):
-    """The phono3py '-o' name a transport treatment writes under, or None.
+    """The name a transport treatment's kappa files are stored under, or None.
 
     phono3py names its output after the mesh alone (kappa-m111111.hdf5), so an
     RTA sweep and an LBTE run at the same mesh would write the SAME file - and
     the job runner skips a mesh whose file is already there, so the second
     treatment would silently never run (and the convergence table would mix the
-    two). '-o NAME' makes phono3py append '.NAME' before the extension
-    (kappa-m111111.lbte.hdf5), which keeps them apart. RTA, the convergence
-    workhorse, keeps phono3py's plain name.
+    two). The job runner (run_phon3_kappa.py) therefore runs each mesh in its own
+    work folder and stores the result with '.NAME' before the extension
+    (kappa-m111111.lbte.hdf5). phono3py's '-o NAME' is not used for this: it
+    did the same up to v3, but from v4 it only renames phono3py.yaml. RTA, the
+    convergence workhorse, keeps phono3py's plain name.
     """
     return None if mode == "rta" else mode
 
 
 def _kappa_filename(mesh, mode="rta"):
-    """phono3py's output name for a mesh and treatment.
+    """The stored kappa file name for a mesh and treatment.
 
-    phono3py builds the suffix as '-m%d%d%d' from the three mesh numbers, then
-    '.NAME' for an '-o NAME' (see :func:`_kappa_suffix`):
+    phono3py builds the suffix as '-m%d%d%d' from the three mesh numbers; the
+    job runner adds '.NAME' for a treatment other than RTA (see
+    :func:`_kappa_suffix`):
     (11, 11, 11) -> kappa-m111111.hdf5 under RTA, kappa-m111111.lbte.hdf5 under
     LBTE.
     """
@@ -1375,7 +1377,7 @@ def _kappa_config_name(mode, n=1):
     return f"kappa_job_{mode}.json" if n == 1 else f"kappa_job_{mode}_{n}.json"
 
 
-# kappa-m<digits>[.<name>].hdf5 - phono3py's naming, with the optional '-o' name
+# kappa-m<digits>[.<name>].hdf5 - phono3py's naming, with the treatment's name
 _KAPPA_NAME = re.compile(r"^kappa-m(\d+)(?:\.([A-Za-z0-9_]+))?\.hdf5$")
 
 

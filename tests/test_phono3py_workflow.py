@@ -752,11 +752,67 @@ class VersionDispatchTests(unittest.TestCase):
         self.assertIn("--sym-fc", calls[-1])
 
     def test_v4_omits_the_sym_fc_flag(self):
+        # v4 runs only the load form, which takes neither '--sym-fc' nor '--fc2'
         calls = []
+
+        def _run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return mock.Mock(stdout="", stderr="")
+
         with mock.patch.object(p3.shutil, "which", return_value="/usr/bin/x"):
-            with mock.patch.object(p3.sp, "run", side_effect=self._no_load(calls)):
+            with mock.patch.object(p3.sp, "run", side_effect=_run):
                 p3._run_phono3py_fc("cwd", "write fc3.hdf5")
-        self.assertNotIn("--sym-fc", calls[-1])
+        self.assertEqual(calls, [["phono3py", "phono3py_disp.yaml"]])
+
+    def test_an_error_after_a_complete_fc3_is_a_success(self):
+        # phono3py writes phono3py.yaml AFTER fc3.hdf5; a failure there (seen on
+        # a read-only phono3py.yaml) must not throw the force constants away
+        def _run(cmd, **kwargs):
+            raise p3.sp.CalledProcessError(
+                1, cmd, output='fc3 was written into "fc3.hdf5".\n',
+                stderr="OSError: [Errno 30] Read-only file system: 'phono3py.yaml'",
+            )
+
+        for v4 in (True, False):
+            with self.subTest(v4=v4), \
+                    mock.patch.object(p3, "_phono3py_is_v4", return_value=v4), \
+                    mock.patch.object(p3, "_fc3_complete", return_value=True), \
+                    mock.patch.object(p3.sp, "run", side_effect=_run) as run, \
+                    mock.patch("builtins.print") as out:
+                result = p3._run_phono3py_fc("cwd", "write fc3.hdf5")
+                self.assertIsNotNone(result)
+                self.assertEqual(run.call_count, 1)
+                printed = " ".join(str(c.args[0]) for c in out.call_args_list)
+                self.assertIn("Read-only file system", printed)
+
+    def test_a_truncated_fc3_after_an_error_is_a_failure(self):
+        def _run(cmd, **kwargs):
+            raise p3.sp.CalledProcessError(1, cmd, output="", stderr="killed")
+
+        with mock.patch.object(p3, "_phono3py_is_v4", return_value=True), \
+                mock.patch.object(p3, "_fc3_complete", return_value=False), \
+                mock.patch.object(p3.sp, "run", side_effect=_run):
+            self.assertIsNone(p3._run_phono3py_fc("cwd", "write fc3.hdf5"))
+
+    def test_v4_never_falls_back_to_the_fc2_form(self):
+        # v4's plain 'phono3py' is the load form and rejects '--fc2'
+        calls = []
+
+        def _fail(cmd, **kwargs):
+            calls.append(list(cmd))
+            raise p3.sp.CalledProcessError(1, cmd, output="", stderr="boom")
+
+        def _no_fc3(cmd, **kwargs):
+            calls.append(list(cmd))
+            return mock.Mock(stdout="", stderr="")
+
+        for run in (_fail, _no_fc3):
+            calls.clear()
+            with self.subTest(run=run.__name__), \
+                    mock.patch.object(p3, "_phono3py_is_v4", return_value=True), \
+                    mock.patch.object(p3.sp, "run", side_effect=run):
+                self.assertIsNone(p3._run_phono3py_fc("no-such-dir", "write fc3.hdf5"))
+            self.assertEqual(calls, [["phono3py", "phono3py_disp.yaml"]])
 
     def test_a_rejected_sym_fc_is_retried_without_it(self):
         # a v4 phono3py reached through a wrong seed guess: it rejects the flag,
@@ -1826,11 +1882,11 @@ class KappaRunnerTests(unittest.TestCase):
         cwd = os.getcwd()
         seen = []
 
-        def _run(cmd, env=None):
+        def _run(cmd, env=None, cwd=None):
             seen.append(cmd[0])
             if cmd[0] == "phono3py-load":
                 raise FileNotFoundError(cmd[0])
-            open("kappa-m444.hdf5", "w").close()
+            open(os.path.join(cwd, "kappa-m444.hdf5"), "w").close()
             return mock.Mock(returncode=0)
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
@@ -1843,6 +1899,109 @@ class KappaRunnerTests(unittest.TestCase):
                 os.chdir(cwd)
         self.assertTrue(ok)
         self.assertEqual(seen, ["phono3py-load", "phono3py"])
+
+    def _run_in(self, tmp, mesh, config, fake_run):
+        """run_mesh in a phono3py folder at tmp with sp.run replaced."""
+        cwd = os.getcwd()
+        with mock.patch.object(self.runner.subprocess, "run", side_effect=fake_run):
+            os.chdir(tmp)
+            try:
+                return self.runner.run_mesh(mesh, config, {})
+            finally:
+                os.chdir(cwd)
+
+    def test_a_treatment_is_stored_under_its_name_without_dash_o(self):
+        # phono3py v4's '-o' renames phono3py.yaml, not the kappa file, so the
+        # runner must not pass it: the plain file is renamed instead, and an RTA
+        # result at the same mesh is left alone
+        config = {"primary": ["phono3py", "phono3py_disp.yaml"], "mode": "lbte",
+                  "mode_args": ["--lbte"], "output_suffix": "lbte"}
+        seen = []
+
+        def _run(cmd, env=None, cwd=None):
+            seen.append(list(cmd))
+            open(os.path.join(cwd, "kappa-m444.hdf5"), "w").close()
+            open(os.path.join(cwd, "phono3py.yaml"), "w").close()
+            return mock.Mock(returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "kappa-m444.hdf5").write_text("rta", encoding="utf-8")
+            Path(tmp, "fc3.hdf5").write_text("fc3", encoding="utf-8")
+            self.assertTrue(self._run_in(tmp, [4, 4, 4], config, _run))
+            self.assertTrue(Path(tmp, "kappa-m444.lbte.hdf5").is_file())
+            self.assertEqual(
+                Path(tmp, "kappa-m444.hdf5").read_text(encoding="utf-8"), "rta"
+            )
+            # the work folder (and its phono3py.yaml) is gone after a success
+            self.assertFalse(Path(tmp, self.runner.WORK_ROOT, "lbte-m444").exists())
+        self.assertNotIn("-o", seen[0])
+
+    def test_the_run_sees_the_inputs_in_its_work_folder(self):
+        config = {"primary": ["phono3py", "phono3py_disp.yaml"], "mode_args": [],
+                  "output_suffix": None}
+        found = {}
+
+        def _run(cmd, env=None, cwd=None):
+            found["fc3"] = Path(cwd, "fc3.hdf5").read_text(encoding="utf-8")
+            open(os.path.join(cwd, "kappa-m444.hdf5"), "w").close()
+            return mock.Mock(returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "fc3.hdf5").write_text("fc3", encoding="utf-8")
+            self.assertTrue(self._run_in(tmp, [4, 4, 4], config, _run))
+        self.assertEqual(found["fc3"], "fc3")
+
+    def test_an_error_after_a_complete_kappa_file_is_a_success(self):
+        # phono3py writes phono3py.yaml after the kappa file; failing there
+        # must not throw away the mesh
+        config = {"primary": ["phono3py", "phono3py_disp.yaml"], "mode_args": [],
+                  "output_suffix": None}
+
+        def _run(cmd, env=None, cwd=None):
+            open(os.path.join(cwd, "kappa-m444.hdf5"), "w").close()
+            return mock.Mock(returncode=1)
+
+        for complete in (True, False):
+            with self.subTest(complete=complete), \
+                    tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(self.runner, "kappa_complete",
+                                      return_value=complete):
+                self.assertEqual(self._run_in(tmp, [4, 4, 4], config, _run), complete)
+                self.assertEqual(Path(tmp, "kappa-m444.hdf5").is_file(), complete)
+                # a failed mesh keeps its work folder for inspection, minus the
+                # part-written kappa file
+                work = Path(tmp, self.runner.WORK_ROOT, "rta-m444")
+                self.assertEqual(work.is_dir(), not complete)
+                self.assertFalse((work / "kappa-m444.hdf5").exists())
+
+    def test_a_fallback_never_takes_the_primary_forms_partial_file(self):
+        config = {"primary": ["phono3py-load", "phono3py_disp.yaml"],
+                  "fallback": ["phono3py", "--fc2", "--fc3"], "mode_args": [],
+                  "output_suffix": None}
+
+        def _run(cmd, env=None, cwd=None):
+            if cmd[0] == "phono3py-load":
+                open(os.path.join(cwd, "kappa-m444.hdf5"), "w").close()
+            return mock.Mock(returncode=1)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(self.runner, "kappa_complete", return_value=False):
+            self.assertFalse(self._run_in(tmp, [4, 4, 4], config, _run))
+            self.assertFalse(Path(tmp, "kappa-m444.hdf5").exists())
+
+    @unittest.skipUnless(_importable("h5py"), "h5py not installed")
+    def test_kappa_complete_reads_the_file(self):
+        import h5py
+
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp, "good.hdf5")
+            with h5py.File(good, "w") as handle:
+                handle["temperature"] = [300.0]
+                handle["kappa"] = [[1.0] * 6]
+            bad = Path(tmp, "bad.hdf5")
+            bad.write_bytes(b"\x89HDF\r\n\x1a\n")  # a header and nothing else
+            self.assertTrue(self.runner.kappa_complete(str(good)))
+            self.assertFalse(self.runner.kappa_complete(str(bad)))
 
 
 class BatchBornGenerateTests(unittest.TestCase):
